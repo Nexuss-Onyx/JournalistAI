@@ -1,0 +1,142 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  createEmptyWorkspaceState,
+  mergeWorkspaceStates,
+  resolveEffectiveTelegramSession,
+  sanitizeAdminsForRole,
+} from './workspaceSync';
+import type { TelegramUserProfile } from '../types';
+
+test('sanitizeAdminsForRole exposes invitationCode only to owner', () => {
+  const admins: TelegramUserProfile[] = [
+    {
+      id: 'admin-one',
+      name: 'Abebe',
+      username: '@abebe_news',
+      bio: '',
+      lastSeen: 'online',
+      verified: true,
+      role: 'admin',
+      invitationCode: 'ABCD2345',
+      addedAt: 1000,
+    },
+  ];
+
+  const ownerView = sanitizeAdminsForRole(admins, 'owner');
+  assert.equal(ownerView[0].invitationCode, 'ABCD2345');
+
+  const adminView = sanitizeAdminsForRole(admins, 'admin');
+  assert.equal('invitationCode' in adminView[0], false);
+  assert.equal(adminView[0].username, '@abebe_news');
+});
+
+test('resolveEffectiveTelegramSession suppresses wiped or duplicated env sessions until re-authenticated', () => {
+  // Active env session works normally
+  assert.equal(
+    resolveEffectiveTelegramSession({
+      runtimeSessionString: null,
+      envSessionString: 'env-session-1',
+      invalidatedEnvSession: null,
+      sessionWiped: false,
+      loggedOutManually: false,
+    }),
+    'env-session-1'
+  );
+
+  // Wiped session blocks both runtime and env session
+  assert.equal(
+    resolveEffectiveTelegramSession({
+      runtimeSessionString: 'runtime-1',
+      envSessionString: 'env-session-1',
+      invalidatedEnvSession: null,
+      sessionWiped: true,
+      loggedOutManually: true,
+    }),
+    ''
+  );
+
+  // Duplicated env session is suppressed even before manual wipe
+  assert.equal(
+    resolveEffectiveTelegramSession({
+      runtimeSessionString: null,
+      envSessionString: 'env-session-1',
+      invalidatedEnvSession: 'env-session-1',
+      sessionWiped: false,
+      loggedOutManually: false,
+    }),
+    ''
+  );
+
+  // Re-authenticating with a fresh runtime session restores connectivity immediately
+  assert.equal(
+    resolveEffectiveTelegramSession({
+      runtimeSessionString: 'fresh-runtime-session',
+      envSessionString: 'env-session-1',
+      invalidatedEnvSession: 'env-session-1',
+      sessionWiped: false,
+      loggedOutManually: false,
+    }),
+    'fresh-runtime-session'
+  );
+});
+
+test('mergeWorkspaceStates shares channels and posts across devices while guarding admins replacement', () => {
+  const initial = createEmptyWorkspaceState();
+  const afterOwnerUpdate = mergeWorkspaceStates(
+    initial,
+    {
+      admins: [
+        {
+          id: 'admin-dawit',
+          name: 'Dawit',
+          username: '@dawit',
+          bio: '',
+          lastSeen: 'online',
+          verified: false,
+          role: 'admin',
+          invitationCode: 'WXYZ6789',
+          addedAt: 1000,
+        },
+      ],
+      channels: [
+        {
+          id: 'ch-trustedpay1',
+          name: 'TrustedPay',
+          handle: '@trustedpay1',
+          verified: true,
+          active: true,
+          postCount: 2,
+        },
+      ],
+    },
+    { allowAdminsReplace: true }
+  );
+
+  assert.equal(afterOwnerUpdate.admins.length, 1);
+  assert.equal(afterOwnerUpdate.channels.length, 1);
+
+  // Non-owner device cannot overwrite admins even if payload tries
+  const afterAdminSync = mergeWorkspaceStates(
+    afterOwnerUpdate,
+    {
+      admins: [],
+      groupMessages: [
+        {
+          id: 'gm-1',
+          senderId: 'admin-dawit',
+          senderName: 'Dawit',
+          senderRole: 'admin',
+          text: 'Ready to translate',
+          timestamp: '10:00 AM',
+          dateLabel: 'Today',
+          createdAt: 2000,
+        },
+      ],
+    },
+    { allowAdminsReplace: false }
+  );
+
+  assert.equal(afterAdminSync.admins.length, 1);
+  assert.equal(afterAdminSync.groupMessages.length, 1);
+});

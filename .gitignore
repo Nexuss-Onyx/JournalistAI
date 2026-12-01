@@ -7,3 +7,6 @@ coverage/
 .env*
 !.env.example
 env.txt
+.aistudio/
+.playwright-cli/
+public/

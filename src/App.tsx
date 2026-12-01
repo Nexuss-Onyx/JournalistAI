@@ -77,7 +77,9 @@ import { DraftsView } from './components/DraftsView';
 import { ExploreView } from './components/ExploreView';
 import { ProfileView } from './components/ProfileView';
 import { InvitationGate } from './components/InvitationGate';
+import { TelegramSessionGate } from './components/TelegramSessionGate';
 import { BrandMark } from './components/BrandMark';
+import { mergeWorkspaceStates, type SharedWorkspaceState } from './utils/workspaceSync';
 
 const STORAGE_KEY_POSTS = 'journalist_ai_posts_v4';
 const STORAGE_KEY_DRAFTS = 'journalist_ai_drafts_v2';
@@ -497,6 +499,173 @@ export default function App() {
     }
   }, [groupMessages]);
 
+  const workspaceHydratedRef = useRef(false);
+  const lastWorkspacePushJsonRef = useRef('');
+
+  // Hydrate and periodically sync shared workspace state across devices via invitation code
+  useEffect(() => {
+    if (!inviteSession?.code) {
+      workspaceHydratedRef.current = false;
+      return;
+    }
+    let cancelled = false;
+
+    async function pullWorkspaceState() {
+      if (!inviteSession?.code) return;
+      try {
+        const res = await fetch('/api/workspace/state', {
+          cache: 'no-store',
+          headers: { 'x-invite-code': inviteSession.code },
+        });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as {
+          ok?: boolean;
+          workspace?: Partial<SharedWorkspaceState>;
+        };
+        if (!data.ok || !data.workspace || cancelled) return;
+
+        const remote = data.workspace;
+        const remoteHasData = Boolean(
+          (remote.admins && remote.admins.length > 0) ||
+            (remote.channels && remote.channels.length > 0) ||
+            (remote.posts && remote.posts.length > 0) ||
+            (remote.groupMessages && remote.groupMessages.length > 0)
+        );
+
+        if (remoteHasData) {
+          const merged = mergeWorkspaceStates(
+            {
+              admins,
+              channels: channelsRef.current,
+              posts: postsRef.current,
+              drafts,
+              adminGroup,
+              groupMessages,
+              messagesByAdmin,
+              pinnedByAdmin,
+              updatedAt: 0,
+            },
+            remote,
+            {
+              allowAdminsReplace: Boolean(remote.admins && remote.admins.length > 0),
+              preferIncomingCollections: !isOwnerSession || (remote.updatedAt ?? 0) > 0,
+            }
+          );
+
+          if (remote.admins && remote.admins.length > 0) {
+            setAdmins(
+              isOwnerSession
+                ? ensureAdminsHaveInvitationCodes(merged.admins)
+                : merged.admins
+            );
+          }
+          if (merged.channels.length > 0 || channelsRef.current.length === 0) {
+            channelsRef.current = merged.channels;
+            setChannels(merged.channels);
+          }
+          if (merged.posts.length > 0) {
+            postsRef.current = merged.posts;
+            setPosts(merged.posts);
+          }
+          if (merged.drafts.length > 0) {
+            setDrafts(merged.drafts);
+          }
+          setAdminGroup(merged.adminGroup);
+          if (merged.groupMessages.length > 0) {
+            setGroupMessages(merged.groupMessages);
+          }
+          if (Object.keys(merged.messagesByAdmin).length > 0) {
+            setMessagesByAdmin(merged.messagesByAdmin);
+          }
+          if (Object.keys(merged.pinnedByAdmin).length > 0) {
+            setPinnedByAdmin(merged.pinnedByAdmin);
+          }
+        }
+      } catch {
+        // Ignore transient workspace sync failures
+      } finally {
+        if (!cancelled) {
+          workspaceHydratedRef.current = true;
+        }
+      }
+    }
+
+    void pullWorkspaceState();
+    const timer = window.setInterval(() => {
+      void pullWorkspaceState();
+    }, 20_000);
+    const onFocus = () => {
+      void pullWorkspaceState();
+    };
+    window.addEventListener('focus', onFocus);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inviteSession?.code, inviteSession?.role]);
+
+  // Push local workspace updates so other invited devices stay synced
+  useEffect(() => {
+    if (!inviteSession?.code || !workspaceHydratedRef.current) return;
+    if (inviteSession.role === 'admin' && inviteSession.adminProfile?.muted) return;
+
+    const payload: Partial<SharedWorkspaceState> = {
+      ...(isOwnerSession ? { admins } : {}),
+      channels,
+      posts: posts.slice(0, 120),
+      drafts,
+      adminGroup,
+      groupMessages,
+      messagesByAdmin,
+      pinnedByAdmin,
+      updatedAt: Date.now(),
+    };
+
+    const snapshotKey = JSON.stringify({
+      admins: isOwnerSession ? admins : undefined,
+      channels,
+      postsCount: posts.length,
+      topPostId: posts[0]?.id,
+      drafts,
+      adminGroup,
+      groupMessages,
+      messagesByAdmin,
+      pinnedByAdmin,
+    });
+
+    if (snapshotKey === lastWorkspacePushJsonRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      lastWorkspacePushJsonRef.current = snapshotKey;
+      void fetch('/api/workspace/state', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-invite-code': inviteSession.code,
+        },
+        body: JSON.stringify({ workspace: payload }),
+      }).catch(() => {});
+    }, 500);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    inviteSession?.code,
+    inviteSession?.role,
+    inviteSession?.adminProfile?.muted,
+    isOwnerSession,
+    admins,
+    channels,
+    posts,
+    drafts,
+    adminGroup,
+    groupMessages,
+    messagesByAdmin,
+    pinnedByAdmin,
+  ]);
+
   const fetchSessionStatus = useCallback(async (isRetry = false): Promise<boolean> => {
     try {
       const res = await fetch('/api/telegram/auth/status', { cache: 'no-store' });
@@ -518,9 +687,11 @@ export default function App() {
         setOwnerProfile(EMPTY_OWNER_PROFILE);
         setAuthError(
           data.error ||
-            (!data.apiConfigured || !data.sessionConfigured
-              ? 'Vercel Telegram environment variables (TELEGRAM_API_ID, TELEGRAM_API_HASH, SESSION_STRING) are not configured.'
-              : 'Configured Telegram session could not connect.')
+            (!data.apiConfigured
+              ? 'Telegram API credentials (TELEGRAM_API_ID, TELEGRAM_API_HASH) are not configured in Secrets.'
+              : !data.sessionConfigured
+                ? 'No active shared Telegram session. Sign in once to connect all invited devices.'
+                : 'Configured Telegram session could not connect.')
         );
       }
       return true;
@@ -1075,6 +1246,22 @@ export default function App() {
     setActiveTab('feed');
   }
 
+  async function handleWipeTelegramSession(): Promise<void> {
+    if (!isOwnerSession || !inviteSession?.code) return;
+    try {
+      await fetch('/api/telegram/auth/wipe', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-invite-code': inviteSession.code,
+        },
+        body: JSON.stringify({ ownerCode: inviteSession.code }),
+      });
+    } finally {
+      await fetchSessionStatus(false);
+    }
+  }
+
   async function handleAddAdminByUsername(
     usernameInput: string
   ): Promise<{ added: boolean; error?: string }> {
@@ -1403,44 +1590,27 @@ export default function App() {
 
   if (!hasConnectedTelegramEnv) {
     return (
-      <div
-        data-testid="telegram-env-gate"
-        className="min-h-screen bg-white text-neutral-950 dark:bg-black dark:text-neutral-50 flex items-center justify-center px-4 transition-colors"
-      >
-        <div className="w-full max-w-[380px] flex flex-col items-center text-center">
-          <BrandMark className="w-14 h-14 text-neutral-950 dark:text-white mb-6" />
-          <h1 className="text-xl font-bold tracking-tight text-neutral-950 dark:text-white">
-            Telegram session unavailable
-          </h1>
-          <p className="mt-2 text-xs text-neutral-500 leading-relaxed">
-            {authError ||
-              'Waiting for the configured Vercel Telegram environment session.'}
-          </p>
-          <div className="mt-6 w-full flex flex-col gap-2.5">
-            <button
-              type="button"
-              disabled={retryingEnvSession}
-              data-testid="retry-env-session-btn"
-              onClick={() => {
-                if (retryingEnvSession) return;
-                setRetryingEnvSession(true);
-                void fetchSessionStatus(false).finally(() => setRetryingEnvSession(false));
-              }}
-              className="w-full h-11 px-5 rounded-full bg-neutral-950 text-white dark:bg-white dark:text-black text-sm font-semibold hover:opacity-90 disabled:opacity-45 transition-opacity cursor-pointer"
-            >
-              {retryingEnvSession ? 'Checking...' : 'Retry'}
-            </button>
-            <button
-              type="button"
-              data-testid="env-gate-signout-btn"
-              onClick={() => void handleSignOut()}
-              className="w-full h-11 px-5 rounded-full border border-neutral-200 dark:border-neutral-800 text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-900 transition-colors cursor-pointer"
-            >
-              Sign out
-            </button>
-          </div>
-        </div>
-      </div>
+      <TelegramSessionGate
+        role={inviteSession.role}
+        inviteCode={inviteSession.code}
+        authError={authError}
+        apiConfigured={telegramStatus.apiIdConfigured}
+        sessionConfigured={telegramStatus.sessionConfigured}
+        retrying={retryingEnvSession}
+        onRetry={async () => {
+          if (retryingEnvSession) return;
+          setRetryingEnvSession(true);
+          try {
+            await fetchSessionStatus(false);
+          } finally {
+            setRetryingEnvSession(false);
+          }
+        }}
+        onSignOut={handleSignOut}
+        onSessionConnected={async () => {
+          await fetchSessionStatus(false);
+        }}
+      />
     );
   }
 
@@ -1501,6 +1671,7 @@ export default function App() {
               onSelectAdmin={setSelectedAdminId}
               onRefreshOwner={handleRefreshOwner}
               onSignOut={handleSignOut}
+              onWipeTelegramSession={isOwnerSession ? handleWipeTelegramSession : undefined}
               onAddAdminByUsername={handleAddAdminByUsername}
               onRefreshAdmin={handleRefreshAdmin}
               onToggleAdminMute={handleToggleAdminMute}

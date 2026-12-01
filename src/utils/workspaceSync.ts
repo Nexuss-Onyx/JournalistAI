@@ -1,0 +1,166 @@
+import type {
+  AdminGroupConfig,
+  DirectMessage,
+  DraftPost,
+  GroupMessage,
+  NewsPost,
+  PinnedMessageInfo,
+  TelegramChannel,
+  TelegramUserProfile,
+} from '../types.js';
+import { ensureAdminsHaveInvitationCodes } from './profileLogic.js';
+
+export interface SharedWorkspaceState {
+  admins: TelegramUserProfile[];
+  channels: TelegramChannel[];
+  posts: NewsPost[];
+  drafts: DraftPost[];
+  adminGroup: AdminGroupConfig;
+  groupMessages: GroupMessage[];
+  messagesByAdmin: Record<string, DirectMessage[]>;
+  pinnedByAdmin: Record<string, PinnedMessageInfo | null>;
+  updatedAt: number;
+}
+
+export function createEmptyWorkspaceState(): SharedWorkspaceState {
+  return {
+    admins: [],
+    channels: [],
+    posts: [],
+    drafts: [],
+    adminGroup: { name: 'Admins Group', avatarUrl: null, pinnedMessage: null },
+    groupMessages: [],
+    messagesByAdmin: {},
+    pinnedByAdmin: {},
+    updatedAt: 0,
+  };
+}
+
+export function sanitizeAdminsForRole(
+  admins: TelegramUserProfile[],
+  role: 'owner' | 'admin'
+): TelegramUserProfile[] {
+  const normalized = ensureAdminsHaveInvitationCodes(admins);
+  if (role === 'owner') {
+    return normalized;
+  }
+  return normalized.map((admin) => {
+    const { invitationCode: _omitted, ...safeProfile } = admin;
+    return safeProfile;
+  });
+}
+
+function mergeById<T extends { id: string }>(primary: T[], secondary: T[]): T[] {
+  const seen = new Set<string>();
+  const result: T[] = [];
+  for (const item of primary) {
+    if (!item || typeof item.id !== 'string' || seen.has(item.id)) continue;
+    seen.add(item.id);
+    result.push(item);
+  }
+  for (const item of secondary) {
+    if (!item || typeof item.id !== 'string' || seen.has(item.id)) continue;
+    seen.add(item.id);
+    result.push(item);
+  }
+  return result;
+}
+
+export function mergeWorkspaceStates(
+  base: SharedWorkspaceState,
+  incoming: Partial<SharedWorkspaceState>,
+  options: {
+    allowAdminsReplace?: boolean;
+    preferIncomingCollections?: boolean;
+  } = {}
+): SharedWorkspaceState {
+  const preferIncoming = options.preferIncomingCollections ?? true;
+
+  const nextAdmins =
+    options.allowAdminsReplace && Array.isArray(incoming.admins)
+      ? ensureAdminsHaveInvitationCodes(incoming.admins)
+      : base.admins;
+
+  const nextChannels = Array.isArray(incoming.channels)
+    ? preferIncoming
+      ? incoming.channels
+      : mergeById(incoming.channels, base.channels)
+    : base.channels;
+
+  const nextPosts = Array.isArray(incoming.posts)
+    ? preferIncoming
+      ? mergeById(incoming.posts, base.posts)
+      : mergeById(base.posts, incoming.posts)
+    : base.posts;
+
+  const nextDrafts = Array.isArray(incoming.drafts)
+    ? preferIncoming
+      ? incoming.drafts
+      : mergeById(incoming.drafts, base.drafts)
+    : base.drafts;
+
+  const nextAdminGroup =
+    incoming.adminGroup &&
+    typeof incoming.adminGroup.name === 'string' &&
+    incoming.adminGroup.name.trim()
+      ? incoming.adminGroup
+      : base.adminGroup;
+
+  const nextGroupMessages = Array.isArray(incoming.groupMessages)
+    ? mergeById(base.groupMessages, incoming.groupMessages).sort(
+        (a, b) => a.createdAt - b.createdAt
+      )
+    : base.groupMessages;
+
+  const nextMessagesByAdmin: Record<string, DirectMessage[]> = { ...base.messagesByAdmin };
+  if (incoming.messagesByAdmin && typeof incoming.messagesByAdmin === 'object') {
+    for (const [adminId, list] of Object.entries(incoming.messagesByAdmin)) {
+      if (!Array.isArray(list)) continue;
+      const existingList = nextMessagesByAdmin[adminId] ?? [];
+      nextMessagesByAdmin[adminId] = mergeById(existingList, list).sort(
+        (a, b) => a.createdAt - b.createdAt
+      );
+    }
+  }
+
+  const nextPinnedByAdmin: Record<string, PinnedMessageInfo | null> =
+    incoming.pinnedByAdmin && typeof incoming.pinnedByAdmin === 'object'
+      ? { ...base.pinnedByAdmin, ...incoming.pinnedByAdmin }
+      : base.pinnedByAdmin;
+
+  return {
+    admins: nextAdmins,
+    channels: nextChannels,
+    posts: nextPosts.slice(0, 120),
+    drafts: nextDrafts,
+    adminGroup: nextAdminGroup,
+    groupMessages: nextGroupMessages,
+    messagesByAdmin: nextMessagesByAdmin,
+    pinnedByAdmin: nextPinnedByAdmin,
+    updatedAt: Math.max(base.updatedAt, incoming.updatedAt ?? Date.now()),
+  };
+}
+
+export function resolveEffectiveTelegramSession(params: {
+  runtimeSessionString: string | null;
+  envSessionString: string;
+  invalidatedEnvSession: string | null;
+  sessionWiped: boolean;
+  loggedOutManually: boolean;
+}): string {
+  if (params.sessionWiped || params.loggedOutManually) {
+    return '';
+  }
+  const runtime = (params.runtimeSessionString || '').trim();
+  if (runtime) {
+    return runtime;
+  }
+  const env = (params.envSessionString || '').trim();
+  if (!env) {
+    return '';
+  }
+  if (params.invalidatedEnvSession && env === params.invalidatedEnvSession) {
+    return '';
+  }
+  return env;
+}

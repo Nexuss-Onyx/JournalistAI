@@ -16,6 +16,12 @@ import {
 } from './src/utils/profileLogic.js';
 import type { PulledTelegramPost, TelegramUserProfile } from './src/types.js';
 import {
+  createEmptyWorkspaceState,
+  mergeWorkspaceStates,
+  sanitizeAdminsForRole,
+  type SharedWorkspaceState,
+} from './src/utils/workspaceSync.js';
+import {
   buildAdjustmentSystemInstruction,
   buildTranslationSystemInstruction,
   computeLengthGuidance,
@@ -29,6 +35,7 @@ import {
   downloadMtprotoProfilePhoto,
   fetchMtprotoOriginalMessages,
   fetchMtprotoUserProfile,
+  getActiveSessionString,
   getMtprotoClient,
   getMtprotoStatus,
   logoutTelegramSession,
@@ -40,6 +47,7 @@ import {
   subscribeTelegramUpdates,
   verifyTelegram2FA,
   verifyTelegramCode,
+  wipeTelegramSession,
 } from './server/telegramClient.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -413,6 +421,87 @@ app.post('/api/telegram/user', async (req, res) => {
 
 const registeredInvites = new Map<string, TelegramUserProfile>();
 let invitesInitialized = false;
+let sharedWorkspaceState: SharedWorkspaceState = createEmptyWorkspaceState();
+
+function syncRegisteredInvitesFromAdmins(admins: TelegramUserProfile[]) {
+  registeredInvites.clear();
+  for (const item of admins) {
+    if (
+      item &&
+      typeof item === 'object' &&
+      typeof item.id === 'string' &&
+      typeof item.username === 'string' &&
+      typeof item.invitationCode === 'string'
+    ) {
+      const normalized = item.invitationCode.trim().toUpperCase();
+      if (normalized && normalized !== OWNER_INVITATION_CODE) {
+        registeredInvites.set(normalized, {
+          ...item,
+          role: 'admin',
+          invitationCode: normalized,
+        });
+      }
+    }
+  }
+  invitesInitialized = true;
+}
+
+function getCallerInviteCode(req: express.Request): string {
+  const headerCode = req.headers['x-invite-code'];
+  if (typeof headerCode === 'string' && headerCode.trim()) {
+    return headerCode.trim();
+  }
+  if (typeof req.body?.ownerCode === 'string' && req.body.ownerCode.trim()) {
+    return req.body.ownerCode.trim();
+  }
+  if (typeof req.body?.inviteCode === 'string' && req.body.inviteCode.trim()) {
+    return req.body.inviteCode.trim();
+  }
+  if (typeof req.query?.code === 'string' && req.query.code.trim()) {
+    return req.query.code.trim();
+  }
+  return '';
+}
+
+function verifyWorkspaceCaller(req: express.Request):
+  | { ok: true; role: 'owner'; muted: false }
+  | { ok: true; role: 'admin'; muted: boolean; admin: TelegramUserProfile }
+  | { ok: false; statusCode: number; error: string } {
+  const rawCode = getCallerInviteCode(req);
+  if (!rawCode) {
+    return { ok: false, statusCode: 401, error: 'Invitation code required.' };
+  }
+  if (rawCode === OWNER_INVITATION_CODE) {
+    return { ok: true, role: 'owner', muted: false };
+  }
+  const normalized = rawCode.toUpperCase();
+  const matched =
+    registeredInvites.get(normalized) ??
+    sharedWorkspaceState.admins.find(
+      (a) => a.invitationCode?.trim().toUpperCase() === normalized
+    );
+  if (matched) {
+    return {
+      ok: true,
+      role: 'admin',
+      muted: Boolean(matched.muted),
+      admin: matched,
+    };
+  }
+  return { ok: false, statusCode: 401, error: 'Invalid or revoked invitation code.' };
+}
+
+function requireOwnerInvite(req: express.Request, res: express.Response): boolean {
+  const rawCode = getCallerInviteCode(req);
+  if (rawCode !== OWNER_INVITATION_CODE) {
+    res.status(403).json({
+      ok: false,
+      error: 'Only the workspace owner can manage the shared Telegram session.',
+    });
+    return false;
+  }
+  return true;
+}
 
 app.post('/api/invites/register', (req, res) => {
   const ownerCode = typeof req.body?.ownerCode === 'string' ? req.body.ownerCode.trim() : '';
@@ -434,6 +523,7 @@ app.post('/api/invites/register', (req, res) => {
     invitesInitialized = true;
   }
 
+  const sanitizedList: TelegramUserProfile[] = [];
   let count = 0;
   for (const item of incoming) {
     if (
@@ -458,13 +548,29 @@ app.post('/api/invites/register', (req, res) => {
           muted: Boolean(item.muted),
           groupsInCommon: typeof item.groupsInCommon === 'number' ? item.groupsInCommon : 1,
           fetchedFromTelegram: Boolean(item.fetchedFromTelegram),
+          invitationCode: normalized,
           addedAt: typeof item.addedAt === 'number' ? item.addedAt : Date.now(),
         };
         registeredInvites.set(normalized, sanitizedAdmin);
+        sanitizedList.push(sanitizedAdmin);
         invitesInitialized = true;
         count += 1;
       }
     }
+  }
+
+  if (shouldReplace) {
+    sharedWorkspaceState = {
+      ...sharedWorkspaceState,
+      admins: sanitizedList,
+      updatedAt: Date.now(),
+    };
+  } else if (sanitizedList.length > 0) {
+    sharedWorkspaceState = mergeWorkspaceStates(
+      sharedWorkspaceState,
+      { admins: Array.from(registeredInvites.values()), updatedAt: Date.now() },
+      { allowAdminsReplace: true }
+    );
   }
 
   res.json({ ok: true, registered: count });
@@ -484,14 +590,19 @@ app.get('/api/invites/status', (req, res) => {
   }
 
   const normalized = rawCode.toUpperCase();
-  const matchedAdmin = registeredInvites.get(normalized);
+  const matchedAdmin =
+    registeredInvites.get(normalized) ??
+    sharedWorkspaceState.admins.find(
+      (a) => a.invitationCode?.trim().toUpperCase() === normalized
+    );
   if (matchedAdmin) {
+    const { invitationCode: _omitted, ...safeAdmin } = matchedAdmin;
     res.json({
       ok: true,
       valid: true,
       role: 'admin',
       muted: Boolean(matchedAdmin.muted),
-      admin: matchedAdmin,
+      admin: safeAdmin,
     });
     return;
   }
@@ -518,13 +629,68 @@ app.post('/api/invites/verify', (req, res) => {
   }
 
   const normalized = rawCode.toUpperCase();
-  const matchedAdmin = registeredInvites.get(normalized);
+  const matchedAdmin =
+    registeredInvites.get(normalized) ??
+    sharedWorkspaceState.admins.find(
+      (a) => a.invitationCode?.trim().toUpperCase() === normalized
+    );
   if (matchedAdmin) {
-    res.json({ ok: true, role: 'admin', admin: matchedAdmin });
+    const { invitationCode: _omitted, ...safeAdmin } = matchedAdmin;
+    res.json({ ok: true, role: 'admin', admin: safeAdmin });
     return;
   }
 
   res.status(401).json({ ok: false, error: 'Invalid invitation code.' });
+});
+
+app.get('/api/workspace/state', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const caller = verifyWorkspaceCaller(req);
+  if (!caller.ok) {
+    res.status(caller.statusCode).json({ ok: false, error: caller.error });
+    return;
+  }
+
+  res.json({
+    ok: true,
+    workspace: {
+      ...sharedWorkspaceState,
+      admins: sanitizeAdminsForRole(sharedWorkspaceState.admins, caller.role),
+    },
+  });
+});
+
+app.post('/api/workspace/state', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const caller = verifyWorkspaceCaller(req);
+  if (!caller.ok) {
+    res.status(caller.statusCode).json({ ok: false, error: caller.error });
+    return;
+  }
+  if (caller.role === 'admin' && caller.muted) {
+    res.status(403).json({ ok: false, error: 'Read-only admin cannot modify workspace state.' });
+    return;
+  }
+
+  const incoming = (req.body?.workspace ?? req.body ?? {}) as Partial<SharedWorkspaceState>;
+  const allowAdminsReplace = caller.role === 'owner' && Array.isArray(incoming.admins);
+
+  sharedWorkspaceState = mergeWorkspaceStates(sharedWorkspaceState, incoming, {
+    allowAdminsReplace,
+    preferIncomingCollections: true,
+  });
+
+  if (allowAdminsReplace) {
+    syncRegisteredInvitesFromAdmins(sharedWorkspaceState.admins);
+  }
+
+  res.json({
+    ok: true,
+    workspace: {
+      ...sharedWorkspaceState,
+      admins: sanitizeAdminsForRole(sharedWorkspaceState.admins, caller.role),
+    },
+  });
 });
 
 app.get('/api/telegram/auth/status', async (_req, res) => {
@@ -549,7 +715,14 @@ app.get('/api/telegram/auth/status', async (_req, res) => {
   });
 });
 
+app.post('/api/telegram/auth/wipe', async (req, res) => {
+  if (!requireOwnerInvite(req, res)) return;
+  await wipeTelegramSession();
+  res.json({ ok: true, wiped: true });
+});
+
 app.post('/api/telegram/auth/send-code', async (req, res) => {
+  if (!requireOwnerInvite(req, res)) return;
   const phoneNumber = typeof req.body?.phoneNumber === 'string' ? req.body.phoneNumber : '';
   const result = await startTelegramPhoneAuth(phoneNumber);
   if (!result.ok) {
@@ -562,6 +735,7 @@ app.post('/api/telegram/auth/send-code', async (req, res) => {
       flowId: result.flowId,
       phoneNumber: result.phoneNumber,
       stage: 'authenticated',
+      sessionString: getActiveSessionString(),
       user: {
         ...result.user,
         role: 'owner',
@@ -574,6 +748,7 @@ app.post('/api/telegram/auth/send-code', async (req, res) => {
 });
 
 app.post('/api/telegram/auth/resend-code', async (req, res) => {
+  if (!requireOwnerInvite(req, res)) return;
   const flowId = typeof req.body?.flowId === 'string' ? req.body.flowId.trim() : '';
   if (!flowId) {
     res.status(400).json({ ok: false, error: 'Missing authentication flow.' });
@@ -587,7 +762,8 @@ app.post('/api/telegram/auth/resend-code', async (req, res) => {
   res.json(result);
 });
 
-app.post('/api/telegram/auth/qr/start', async (_req, res) => {
+app.post('/api/telegram/auth/qr/start', async (req, res) => {
+  if (!requireOwnerInvite(req, res)) return;
   const result = await startTelegramQrAuth();
   if (!result.ok) {
     res.status(result.statusCode || 400).json({ ok: false, error: result.error });
@@ -597,6 +773,7 @@ app.post('/api/telegram/auth/qr/start', async (_req, res) => {
 });
 
 app.post('/api/telegram/auth/qr/poll', async (req, res) => {
+  if (!requireOwnerInvite(req, res)) return;
   const flowId = typeof req.body?.flowId === 'string' ? req.body.flowId.trim() : '';
   if (!flowId) {
     res.status(400).json({ ok: false, error: 'Missing QR login session.' });
@@ -611,6 +788,7 @@ app.post('/api/telegram/auth/qr/poll', async (req, res) => {
     res.json({
       ok: true,
       status: 'authenticated',
+      sessionString: getActiveSessionString(),
       user: {
         ...result.user,
         role: 'owner',
@@ -623,6 +801,7 @@ app.post('/api/telegram/auth/qr/poll', async (req, res) => {
 });
 
 app.post('/api/telegram/auth/cancel', async (req, res) => {
+  if (!requireOwnerInvite(req, res)) return;
   const flowId = typeof req.body?.flowId === 'string' ? req.body.flowId.trim() : '';
   if (flowId) {
     await cancelTelegramAuthFlow(flowId);
@@ -631,6 +810,7 @@ app.post('/api/telegram/auth/cancel', async (req, res) => {
 });
 
 app.post('/api/telegram/auth/verify-code', async (req, res) => {
+  if (!requireOwnerInvite(req, res)) return;
   const flowId = typeof req.body?.flowId === 'string' ? req.body.flowId.trim() : '';
   const code = typeof req.body?.code === 'string' ? req.body.code : '';
   if (!flowId) {
@@ -650,6 +830,7 @@ app.post('/api/telegram/auth/verify-code', async (req, res) => {
     res.json({
       ok: true,
       status: 'authenticated',
+      sessionString: getActiveSessionString(),
       user: {
         ...result.user,
         role: 'owner',
@@ -662,6 +843,7 @@ app.post('/api/telegram/auth/verify-code', async (req, res) => {
 });
 
 app.post('/api/telegram/auth/verify-2fa', async (req, res) => {
+  if (!requireOwnerInvite(req, res)) return;
   const flowId = typeof req.body?.flowId === 'string' ? req.body.flowId.trim() : '';
   const password = typeof req.body?.password === 'string' ? req.body.password : '';
   if (!flowId) {
@@ -681,6 +863,7 @@ app.post('/api/telegram/auth/verify-2fa', async (req, res) => {
     res.json({
       ok: true,
       status: 'authenticated',
+      sessionString: getActiveSessionString(),
       user: {
         ...result.user,
         role: 'owner',
@@ -692,7 +875,8 @@ app.post('/api/telegram/auth/verify-2fa', async (req, res) => {
   res.json(result);
 });
 
-app.post('/api/telegram/auth/logout', async (_req, res) => {
+app.post('/api/telegram/auth/logout', async (req, res) => {
+  if (!requireOwnerInvite(req, res)) return;
   await logoutTelegramSession();
   res.json({ ok: true });
 });
@@ -791,6 +975,17 @@ app.get('/api/telegram/stream', async (req, res) => {
   res.setHeader('X-Accel-Buffering', 'no');
   res.flushHeaders?.();
 
+  // In serverless environments (e.g. Vercel), never hold a long-lived MTProto socket open
+  // inside SSE lambdas, as competing lambdas sharing one StringSession cause AUTH_KEY_DUPLICATED.
+  if (process.env.VERCEL) {
+    const status = await getMtprotoStatus().catch(() => ({ connected: false }));
+    res.write(
+      `event: connected\ndata: ${JSON.stringify({ ok: Boolean(status.connected), ts: Date.now() })}\n\n`
+    );
+    res.end();
+    return;
+  }
+
   const rawChannelsParam =
     typeof req.query.channels === 'string' ? req.query.channels : '';
   const requestedChannels = Array.from(
@@ -842,7 +1037,49 @@ app.get('/api/telegram/stream', async (req, res) => {
   });
 });
 
-async function fetchSingleChannelPoll(cleanChannel: string) {
+type ChannelPollResult = {
+  ok: boolean;
+  available: boolean;
+  reason?: string;
+  source: string;
+  channel: string;
+  channelName: string;
+  channelHandle: string;
+  verified: boolean;
+  posts: PulledTelegramPost[];
+  latestMessageId: number | null;
+  fetchedAt: number;
+};
+
+const CHANNEL_POLL_CACHE_TTL_MS = 12_000;
+const channelPollCache = new Map<string, { payload: ChannelPollResult; cachedAt: number }>();
+const inFlightChannelPolls = new Map<string, Promise<ChannelPollResult>>();
+
+async function fetchSingleChannelPoll(cleanChannel: string): Promise<ChannelPollResult> {
+  const cached = channelPollCache.get(cleanChannel);
+  if (cached && Date.now() - cached.cachedAt < CHANNEL_POLL_CACHE_TTL_MS) {
+    return cached.payload;
+  }
+
+  const existingInFlight = inFlightChannelPolls.get(cleanChannel);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const task = fetchSingleChannelPollUncached(cleanChannel).then((payload) => {
+    if (payload.available) {
+      channelPollCache.set(cleanChannel, { payload, cachedAt: Date.now() });
+    }
+    return payload;
+  }).finally(() => {
+    inFlightChannelPolls.delete(cleanChannel);
+  });
+
+  inFlightChannelPolls.set(cleanChannel, task);
+  return task;
+}
+
+async function fetchSingleChannelPollUncached(cleanChannel: string): Promise<ChannelPollResult> {
   // 1. Try authenticated MTProto user session first (works for channels, groups, & direct chats)
   try {
     const mtResult = await fetchMtprotoOriginalMessages(cleanChannel, 25);

@@ -17,6 +17,7 @@ import {
   Radio,
   RefreshCw,
   Shield,
+  Trash2,
   UserMinus,
   Users,
   X,
@@ -66,6 +67,7 @@ interface ProfileViewProps {
   onSelectAdmin: (adminId: string | null) => void;
   onRefreshOwner: () => Promise<{ ok: boolean; error?: string }>;
   onSignOut: () => Promise<void>;
+  onWipeTelegramSession?: () => Promise<void>;
   onAddAdminByUsername: (usernameInput: string) => Promise<{ added: boolean; error?: string }>;
   onRefreshAdmin: (admin: TelegramUserProfile) => Promise<void>;
   onToggleAdminMute: (adminId: string) => void;
@@ -105,6 +107,7 @@ export function ProfileView({
   onSelectAdmin,
   onRefreshOwner,
   onSignOut,
+  onWipeTelegramSession,
   onAddAdminByUsername,
   onRefreshAdmin,
   onToggleAdminMute,
@@ -121,6 +124,7 @@ export function ProfileView({
   const [ownerRefreshing, setOwnerRefreshing] = useState(false);
   const [ownerError, setOwnerError] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
+  const [wipingSession, setWipingSession] = useState(false);
   const [ownerCopied, setOwnerCopied] = useState(false);
   const [copiedInviteAdminId, setCopiedInviteAdminId] = useState<string | null>(null);
   const copyTimerRef = React.useRef<number | null>(null);
@@ -185,6 +189,16 @@ export function ProfileView({
       await onSignOut();
     } finally {
       setSigningOut(false);
+    }
+  }
+
+  async function handleWipeTelegramClick() {
+    if (!onWipeTelegramSession || wipingSession) return;
+    setWipingSession(true);
+    try {
+      await onWipeTelegramSession();
+    } finally {
+      setWipingSession(false);
     }
   }
 
@@ -534,12 +548,30 @@ export function ProfileView({
               <span className="block text-xs text-neutral-500">Live Session Monitoring</span>
               <p className="mt-0.5 text-sm font-medium text-neutral-950 dark:text-white">
                 {telegramStatus.connected
-                  ? 'MTProto Session Active · 60s channel polling'
+                  ? 'Shared MTProto Session Active · 60s channel polling'
                   : 'Telegram session standing by'}
                 {monitoringTimestampLabel ? ` · Updated ${monitoringTimestampLabel}` : ''}
               </p>
             </div>
-            <Radio className="w-4 h-4 text-neutral-600 dark:text-neutral-400 shrink-0" />
+            <div className="flex items-center gap-2 shrink-0">
+              {isOwner && onWipeTelegramSession && (
+                <button
+                  type="button"
+                  onClick={() => void handleWipeTelegramClick()}
+                  disabled={wipingSession}
+                  data-testid="profile-wipe-telegram-btn"
+                  className="min-h-[36px] px-3 rounded-full border border-neutral-200 dark:border-neutral-800 text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-45"
+                >
+                  {wipingSession ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Trash2 className="w-3.5 h-3.5" />
+                  )}
+                  <span>Wipe session</span>
+                </button>
+              )}
+              <Radio className="w-4 h-4 text-neutral-600 dark:text-neutral-400 shrink-0" />
+            </div>
           </div>
         </section>
       )}
