@@ -1,0 +1,359 @@
+import type { DraftPost, NewsPost, PublisherConfig } from '../types.js';
+
+export const DEFAULT_SCHEDULE_INSTRUCTION =
+  'Pace drafts every 2 hours in logical order and prioritize stories meeting average views';
+
+export function createDefaultPublisherConfig(
+  defaultTargetChannel = ''
+): PublisherConfig {
+  const parsed = defaultTargetChannel.trim()
+    ? normalizeTargetChannelInput(defaultTargetChannel)
+    : null;
+  return {
+    targetChannel: parsed && parsed.ok ? parsed.displayHandle : '',
+    channelTitle: '',
+    channelVerified: false,
+    botIsAdmin: false,
+    autonomousPostEnabled: false,
+    scheduleInstruction: DEFAULT_SCHEDULE_INSTRUCTION,
+    defaultGapMinutes: 120,
+    lastPublishedAt: null,
+  };
+}
+
+export type ParsedTargetChannel =
+  | { ok: true; chatId: string; displayHandle: string; isNumericId: boolean }
+  | { ok: false; error: string };
+
+export function normalizeTargetChannelInput(raw: string): ParsedTargetChannel {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Enter a destination @channel, t.me link, or numeric chat ID.' };
+  }
+
+  // Numeric channel/supergroup ID (e.g. -1001234567890)
+  if (/^-?\d{6,20}$/.test(trimmed)) {
+    return {
+      ok: true,
+      chatId: trimmed,
+      displayHandle: trimmed,
+      isNumericId: true,
+    };
+  }
+
+  let candidate = trimmed;
+  if (/^(https?:\/\/)?(www\.)?(t\.me|telegram\.me)\//i.test(candidate)) {
+    const normalizedUrl = /^https?:\/\//i.test(candidate)
+      ? candidate
+      : `https://${candidate}`;
+    try {
+      const url = new URL(normalizedUrl);
+      const segments = url.pathname.split('/').filter(Boolean);
+      if (segments.length === 0) {
+        return { ok: false, error: 'Telegram link is missing a channel username.' };
+      }
+      if (segments[0].startsWith('+') || segments[0].toLowerCase() === 'joinchat') {
+        return {
+          ok: false,
+          error: 'For private channels, use the numeric -100... chat ID instead of an invite link.',
+        };
+      }
+      candidate = segments[0].toLowerCase() === 's' && segments[1] ? segments[1] : segments[0];
+    } catch {
+      return { ok: false, error: 'Invalid Telegram link format.' };
+    }
+  } else if (/^https?:\/\//i.test(candidate)) {
+    return { ok: false, error: 'Use a valid t.me link, @username, or -100... chat ID.' };
+  }
+
+  const username = candidate.replace(/^@+/, '').replace(/\/+$/, '').trim();
+  if (!/^[a-zA-Z][a-zA-Z0-9_]{3,31}$/.test(username)) {
+    return {
+      ok: false,
+      error: 'Channel username must be 4-32 characters or a numeric -100... chat ID.',
+    };
+  }
+
+  const normalizedHandle = `@${username}`;
+  return {
+    ok: true,
+    chatId: normalizedHandle,
+    displayHandle: normalizedHandle,
+    isNumericId: false,
+  };
+}
+
+export function computeFeedAverageViews(posts: Pick<NewsPost, 'viewsCount'>[]): number {
+  if (!Array.isArray(posts) || posts.length === 0) return 0;
+  let sum = 0;
+  let count = 0;
+  for (const post of posts) {
+    if (typeof post.viewsCount === 'number' && Number.isFinite(post.viewsCount) && post.viewsCount >= 0) {
+      sum += post.viewsCount;
+      count += 1;
+    }
+  }
+  return count > 0 ? Math.round(sum / count) : 0;
+}
+
+export interface ParsedScheduleInstruction {
+  gapMinutes: number;
+  prioritizeByViews: boolean;
+  minTargetViews: number | null;
+  chronologicalFirst: boolean;
+}
+
+export function parseScheduleInstruction(
+  instruction: string,
+  fallbackGapMinutes = 120
+): ParsedScheduleInstruction {
+  const safeFallback =
+    Number.isFinite(fallbackGapMinutes) && fallbackGapMinutes >= 1
+      ? Math.min(10080, Math.round(fallbackGapMinutes))
+      : 120;
+  const text = (instruction || '').toLowerCase();
+
+  let gapMinutes = safeFallback;
+  const hourMatch = text.match(/(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\b/);
+  const minMatch = text.match(/(\d+)\s*(?:minutes?|mins?|m)\b/);
+
+  if (hourMatch) {
+    const hours = Number.parseFloat(hourMatch[1]);
+    if (Number.isFinite(hours) && hours > 0) {
+      gapMinutes = Math.max(1, Math.min(10080, Math.round(hours * 60)));
+    }
+  } else if (minMatch) {
+    const mins = Number.parseInt(minMatch[1], 10);
+    if (Number.isFinite(mins) && mins > 0) {
+      gapMinutes = Math.max(1, Math.min(10080, mins));
+    }
+  }
+
+  const prioritizeByViews =
+    /(average\s*views?|avg\s*views?|high\s*views?|popular|engagement|trending|views?)/i.test(text);
+
+  let minTargetViews: number | null = null;
+  const viewsThresholdMatch = text.match(
+    /(?:>=?|at\s+least|min(?:imum)?|above|over)\s*(\d+)\s*views?/i
+  );
+  if (viewsThresholdMatch) {
+    const parsedViews = Number.parseInt(viewsThresholdMatch[1], 10);
+    if (Number.isFinite(parsedViews) && parsedViews >= 0) {
+      minTargetViews = parsedViews;
+    }
+  }
+
+  const chronologicalFirst = /(oldest|chronological|first\s*in|fifo|order\s+received)/i.test(text);
+
+  return {
+    gapMinutes,
+    prioritizeByViews,
+    minTargetViews,
+    chronologicalFirst,
+  };
+}
+
+export function formatGapLabel(gapMinutes: number): string {
+  if (gapMinutes < 60) {
+    return `${gapMinutes}m gap`;
+  }
+  const hours = gapMinutes / 60;
+  return Number.isInteger(hours) ? `${hours}h gap` : `${hours.toFixed(1)}h gap`;
+}
+
+export function computeLogicalDraftSchedule(params: {
+  drafts: DraftPost[];
+  posts: Pick<NewsPost, 'id' | 'viewsCount' | 'postedAtMs'>[];
+  instruction: string;
+  lastPublishedAt?: number | null;
+  defaultGapMinutes?: number;
+  now?: number;
+}): {
+  drafts: DraftPost[];
+  gapMinutes: number;
+  averageViews: number;
+  summary: string;
+} {
+  const now = params.now ?? Date.now();
+  const parsed = parseScheduleInstruction(params.instruction, params.defaultGapMinutes ?? 120);
+  const averageViews = computeFeedAverageViews(params.posts);
+  const effectiveBenchmarkViews = parsed.minTargetViews ?? averageViews;
+  const postViewsLookup = new Map<string, number>();
+  for (const post of params.posts) {
+    if (typeof post.viewsCount === 'number' && Number.isFinite(post.viewsCount)) {
+      postViewsLookup.set(post.id, post.viewsCount);
+    }
+  }
+
+  const publishedDrafts = params.drafts.filter((d) => d.status === 'published');
+  const pendingDrafts = params.drafts.filter((d) => d.status !== 'published');
+
+  if (pendingDrafts.length === 0) {
+    return {
+      drafts: params.drafts,
+      gapMinutes: parsed.gapMinutes,
+      averageViews,
+      summary: 'No pending drafts to schedule.',
+    };
+  }
+
+  const getDraftViews = (d: DraftPost): number => {
+    if (typeof d.sourceViewsCount === 'number' && Number.isFinite(d.sourceViewsCount)) {
+      return d.sourceViewsCount;
+    }
+    if (d.sourcePostId && postViewsLookup.has(d.sourcePostId)) {
+      return postViewsLookup.get(d.sourcePostId)!;
+    }
+    return 0;
+  };
+
+  // Sort logically: if view-based pacing is requested (and not overridden by strict FIFO),
+  // place stories meeting benchmark views earlier while preserving chronological creation order.
+  const orderedPending = [...pendingDrafts].sort((a, b) => {
+    if (parsed.prioritizeByViews && !parsed.chronologicalFirst) {
+      const aViews = getDraftViews(a);
+      const bViews = getDraftViews(b);
+      const aMeets = effectiveBenchmarkViews > 0 ? aViews >= effectiveBenchmarkViews : aViews > 0;
+      const bMeets = effectiveBenchmarkViews > 0 ? bViews >= effectiveBenchmarkViews : bViews > 0;
+      if (aMeets !== bMeets) {
+        return aMeets ? -1 : 1;
+      }
+      if (aViews !== bViews) {
+        return bViews - aViews;
+      }
+    }
+    const orderA = typeof a.queueOrder === 'number' ? a.queueOrder : Number.MAX_SAFE_INTEGER;
+    const orderB = typeof b.queueOrder === 'number' ? b.queueOrder : Number.MAX_SAFE_INTEGER;
+    if (parsed.chronologicalFirst || orderA === orderB) {
+      return a.updatedAt - b.updatedAt;
+    }
+    return orderA - orderB;
+  });
+
+  const gapMs = parsed.gapMinutes * 60_000;
+  const lastPub =
+    typeof params.lastPublishedAt === 'number' && Number.isFinite(params.lastPublishedAt)
+      ? params.lastPublishedAt
+      : 0;
+  // First slot: either right after the pacing gap since last published post, or +gapMs from now
+  // (using a small 1-minute floor so drafts don't instantly fire mid-edit unless gapMs is 1m).
+  const minInitialLeadMs = Math.min(gapMs, 60_000);
+  const firstSlotAt = Math.max(now + minInitialLeadMs, lastPub > 0 ? lastPub + gapMs : now + gapMs);
+
+  let cursorTime = firstSlotAt;
+  const scheduledPending: DraftPost[] = orderedPending.map((draft, index) => {
+    const views = getDraftViews(draft);
+    const gapLabel = formatGapLabel(parsed.gapMinutes);
+    let slotTime = cursorTime;
+
+    const belowBenchmark =
+      parsed.prioritizeByViews &&
+      effectiveBenchmarkViews > 0 &&
+      views < effectiveBenchmarkViews;
+
+    // Below-average-view stories are paced with an extra half-gap when view pacing is active
+    if (index > 0) {
+      const stepMs = belowBenchmark ? Math.round(gapMs * 1.5) : gapMs;
+      slotTime = cursorTime + stepMs;
+    }
+    cursorTime = slotTime;
+
+    const viewsNote =
+      parsed.prioritizeByViews && effectiveBenchmarkViews > 0
+        ? views >= effectiveBenchmarkViews
+          ? ` · ${views} views (>= ${effectiveBenchmarkViews} avg)`
+          : ` · ${views} views (< ${effectiveBenchmarkViews} avg, delayed)`
+        : '';
+
+    return {
+      ...draft,
+      status: 'scheduled',
+      queueOrder: index + 1,
+      scheduledFor: slotTime,
+      pacingReason: `#${index + 1} · ${gapLabel}${viewsNote}`,
+    };
+  });
+
+  const summary = `Scheduled ${scheduledPending.length} ${
+    scheduledPending.length === 1 ? 'draft' : 'drafts'
+  } (${formatGapLabel(parsed.gapMinutes)}${
+    parsed.prioritizeByViews && effectiveBenchmarkViews > 0
+      ? `, ${effectiveBenchmarkViews} avg-view benchmark`
+      : ', logical queue order'
+  }).`;
+
+  return {
+    drafts: [...scheduledPending, ...publishedDrafts],
+    gapMinutes: parsed.gapMinutes,
+    averageViews,
+    summary,
+  };
+}
+
+export function getDueScheduledDrafts(drafts: DraftPost[], now = Date.now()): DraftPost[] {
+  return drafts
+    .filter(
+      (draft) =>
+        draft.status === 'scheduled' &&
+        !draft.publishedAt &&
+        typeof draft.scheduledFor === 'number' &&
+        Number.isFinite(draft.scheduledFor) &&
+        draft.scheduledFor <= now &&
+        Boolean(draft.amharicText.trim() || draft.sourceText.trim())
+    )
+    .sort((a, b) => {
+      const orderA = typeof a.queueOrder === 'number' ? a.queueOrder : Number.MAX_SAFE_INTEGER;
+      const orderB = typeof b.queueOrder === 'number' ? b.queueOrder : Number.MAX_SAFE_INTEGER;
+      if (orderA !== orderB) return orderA - orderB;
+      return (a.scheduledFor ?? 0) - (b.scheduledFor ?? 0);
+    });
+}
+
+export function guardAgentToolExecution(params: {
+  requestedTool: 'draft_post' | 'schedule_draft' | 'publish_post';
+  autonomousPostEnabled: boolean;
+  hasTargetChannel: boolean;
+}): {
+  effectiveTool: 'draft_post' | 'schedule_draft' | 'publish_post';
+  downgradedFromPublish: boolean;
+  reason?: string;
+} {
+  if (params.requestedTool === 'publish_post') {
+    if (!params.autonomousPostEnabled) {
+      return {
+        effectiveTool: 'draft_post',
+        downgradedFromPublish: true,
+        reason: 'Autonomous AI Post is disabled by admins, so post was kept in Drafts.',
+      };
+    }
+    if (!params.hasTargetChannel) {
+      return {
+        effectiveTool: 'draft_post',
+        downgradedFromPublish: true,
+        reason: 'No destination Telegram channel is configured yet, so post was kept in Drafts.',
+      };
+    }
+  }
+  return {
+    effectiveTool: params.requestedTool,
+    downgradedFromPublish: false,
+  };
+}
+
+export function formatScheduledTimeLabel(scheduledFor: number, now = Date.now()): string {
+  const diffMs = scheduledFor - now;
+  if (diffMs <= 60_000) {
+    return 'Due now';
+  }
+  const diffMins = Math.round(diffMs / 60_000);
+  const date = new Date(scheduledFor);
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  if (diffMins < 60) {
+    return `In ${diffMins}m · ${hh}:${mm}`;
+  }
+  const diffHours = Math.floor(diffMins / 60);
+  const remMins = diffMins % 60;
+  const rel = remMins > 0 ? `${diffHours}h ${remMins}m` : `${diffHours}h`;
+  return `In ${rel} · ${hh}:${mm}`;
+}

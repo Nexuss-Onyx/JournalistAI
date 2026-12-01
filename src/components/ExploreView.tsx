@@ -31,6 +31,8 @@ interface ExploreViewProps {
   onOpenComments: (postId: string) => void;
   onToggleBookmark: (postId: string) => void;
   onMarkViewed: (postId: string) => void;
+  onSendPostToDraft?: (post: NewsPost) => void;
+  onSendPostToChannel?: (post: NewsPost) => void;
 }
 
 const FILTER_BUTTONS: {
@@ -58,6 +60,8 @@ export function ExploreView({
   onOpenComments,
   onToggleBookmark,
   onMarkViewed,
+  onSendPostToDraft,
+  onSendPostToChannel,
 }: ExploreViewProps) {
   const showDiscoveryModules =
     exploreFilter === null && !searchQuery.trim() && selectedChannelId === null;
@@ -278,6 +282,8 @@ export function ExploreView({
               onOpenComments={onOpenComments}
               onToggleBookmark={onToggleBookmark}
               onMarkViewed={onMarkViewed}
+              onSendPostToDraft={onSendPostToDraft}
+              onSendPostToChannel={onSendPostToChannel}
             />
           ))}
         </div>

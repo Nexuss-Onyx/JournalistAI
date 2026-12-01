@@ -1,19 +1,27 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertCircle,
   BadgeCheck,
+  Bot,
   Check,
   Loader2,
   Lock,
   Plus,
   Radio,
   Send,
+  ShieldCheck,
   UserMinus,
   VolumeX,
   X,
 } from 'lucide-react';
-import type { TelegramChannel } from '../types';
+import type { PublisherConfig, TelegramChannel } from '../types';
 import { ChannelAvatar } from './BrandMark';
+
+interface BotStatusInfo {
+  configured: boolean;
+  username: string | null;
+  firstName: string | null;
+}
 
 interface ChannelsViewProps {
   channels: TelegramChannel[];
@@ -22,6 +30,8 @@ interface ChannelsViewProps {
     apiIdConfigured: boolean;
     sessionConfigured: boolean;
   };
+  publisherConfig: PublisherConfig;
+  botStatus: BotStatusInfo;
   readOnly?: boolean;
   onToggleChannel: (channelId: string) => void;
   onUnfollowChannel: (channelId: string) => void;
@@ -34,21 +44,37 @@ interface ChannelsViewProps {
     baselineMessageId?: number | null;
   }) => { added: boolean; error?: string };
   onFilterByChannel: (channelId: string) => void;
+  onVerifyTargetChannel: (
+    targetChannel: string
+  ) => Promise<{ ok: boolean; error?: string | null }>;
+  onToggleAutonomousPost: (enabled: boolean) => void;
 }
 
 export function ChannelsView({
   channels,
   telegramStatus,
+  publisherConfig,
+  botStatus,
   readOnly = false,
   onToggleChannel,
   onUnfollowChannel,
   onAddChannel,
   onFilterByChannel,
+  onVerifyTargetChannel,
+  onToggleAutonomousPost,
 }: ChannelsViewProps) {
   const [addingOpen, setAddingOpen] = useState(false);
   const [channelInput, setChannelInput] = useState('');
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const [destInput, setDestInput] = useState(publisherConfig.targetChannel);
+  const [verifyingDest, setVerifyingDest] = useState(false);
+  const [destFeedback, setDestFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+
+  useEffect(() => {
+    setDestInput(publisherConfig.targetChannel);
+  }, [publisherConfig.targetChannel]);
 
   async function handleCheckAndAdd(e: React.FormEvent) {
     e.preventDefault();
@@ -109,8 +135,156 @@ export function ChannelsView({
     }
   }
 
+  async function handleSaveTargetChannel(e: React.FormEvent) {
+    e.preventDefault();
+    if (readOnly || verifyingDest || !destInput.trim()) return;
+    setVerifyingDest(true);
+    setDestFeedback(null);
+    try {
+      const res = await onVerifyTargetChannel(destInput.trim());
+      if (res.ok) {
+        setDestFeedback({
+          ok: true,
+          text: `Connected! ${botStatus.username || 'Bot'} can post to ${destInput.trim()}.`,
+        });
+      } else {
+        setDestFeedback({
+          ok: false,
+          text:
+            res.error ||
+            `Saved destination. Make sure ${botStatus.username || 'the bot'} is added as Admin with Post Messages permission.`,
+        });
+      }
+    } finally {
+      setVerifyingDest(false);
+    }
+  }
+
   return (
     <div className="divide-y divide-neutral-200 dark:divide-neutral-900">
+      {/* Telegram Bot Destination Publisher Card */}
+      <div
+        data-testid="channel-publisher-card"
+        className="p-4 sm:p-5 bg-neutral-50/90 dark:bg-neutral-950 space-y-3.5"
+      >
+        <div className="flex items-start justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-10 h-10 rounded-full bg-neutral-950 text-white dark:bg-white dark:text-black flex items-center justify-center shrink-0">
+              <Bot className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-sm font-semibold text-neutral-950 dark:text-white">
+                  Channel Publisher
+                </h2>
+                {botStatus.configured && botStatus.username && (
+                  <span
+                    data-testid="bot-username-badge"
+                    className="text-[11px] font-mono text-neutral-600 dark:text-neutral-300"
+                  >
+                    {botStatus.username}
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-neutral-500 mt-0.5 leading-relaxed">
+                {botStatus.configured
+                  ? 'Destination channel for direct sends, scheduled queue pacing, and autonomous AI posts.'
+                  : 'Configure TELEGRAM_BOT_TOKEN in Secrets to enable live Telegram channel posting.'}
+              </p>
+            </div>
+          </div>
+
+          {publisherConfig.channelVerified && publisherConfig.botIsAdmin && (
+            <span
+              data-testid="publisher-admin-verified"
+              className="inline-flex items-center gap-1 text-[11px] font-mono text-neutral-800 dark:text-neutral-200 shrink-0"
+            >
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <span>Admin OK</span>
+            </span>
+          )}
+        </div>
+
+        {/* Target Channel Form */}
+        <form onSubmit={(e) => void handleSaveTargetChannel(e)} className="flex items-center gap-2">
+          <input
+            type="text"
+            value={destInput}
+            disabled={readOnly || verifyingDest}
+            onChange={(e) => {
+              setDestInput(e.target.value);
+              if (destFeedback) setDestFeedback(null);
+            }}
+            placeholder="@destination_channel or -100..."
+            aria-label="Destination Telegram channel"
+            data-testid="destination-channel-input"
+            className="flex-1 h-9 px-3 rounded-xl bg-white dark:bg-neutral-900 border border-neutral-300 dark:border-neutral-800 text-xs text-neutral-950 dark:text-white placeholder:text-neutral-500 focus:outline-none focus:border-neutral-500 disabled:opacity-60"
+          />
+          {!readOnly && (
+            <button
+              type="submit"
+              disabled={!destInput.trim() || verifyingDest}
+              data-testid="verify-destination-channel-btn"
+              className="h-9 px-3.5 rounded-xl bg-neutral-950 text-white dark:bg-white dark:text-black text-xs font-medium flex items-center gap-1.5 disabled:opacity-35 cursor-pointer shrink-0"
+            >
+              {verifyingDest ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Check className="w-3.5 h-3.5" />
+              )}
+              <span>{verifyingDest ? 'Checking' : 'Verify & Save'}</span>
+            </button>
+          )}
+        </form>
+
+        {destFeedback && (
+          <p
+            role={destFeedback.ok ? 'status' : 'alert'}
+            data-testid="destination-channel-feedback"
+            className="text-xs text-neutral-700 dark:text-neutral-300 flex items-start gap-1.5"
+          >
+            <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+            <span>{destFeedback.text}</span>
+          </p>
+        )}
+
+        {/* Autonomous AI Post Toggle */}
+        <div className="pt-2 border-t border-neutral-200 dark:border-neutral-800/80 flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-xs font-semibold text-neutral-900 dark:text-neutral-100">
+              Autonomous AI Post
+            </p>
+            <p className="text-[11px] text-neutral-500 mt-0.5 leading-snug">
+              {publisherConfig.autonomousPostEnabled
+                ? 'On — AI agent can post directly to the destination channel.'
+                : 'Off — AI agent keeps posts in Drafts for review or scheduled pacing.'}
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={publisherConfig.autonomousPostEnabled}
+            aria-label="Toggle Autonomous AI Post"
+            data-testid="autonomous-post-switch"
+            disabled={readOnly}
+            onClick={() => onToggleAutonomousPost(!publisherConfig.autonomousPostEnabled)}
+            className={`relative w-11 h-6 rounded-full transition-colors shrink-0 cursor-pointer disabled:opacity-45 ${
+              publisherConfig.autonomousPostEnabled
+                ? 'bg-neutral-950 dark:bg-white'
+                : 'bg-neutral-300 dark:bg-neutral-800'
+            }`}
+          >
+            <span
+              className={`block w-4 h-4 rounded-full transition-transform ${
+                publisherConfig.autonomousPostEnabled
+                  ? 'translate-x-6 bg-white dark:bg-black'
+                  : 'translate-x-1 bg-white dark:bg-neutral-400'
+              }`}
+            />
+          </button>
+        </div>
+      </div>
+
       {/* Telegram MTProto Connection Status Card */}
       <div className="p-4 bg-neutral-50 dark:bg-neutral-950/60">
         <div className="flex items-start gap-3">

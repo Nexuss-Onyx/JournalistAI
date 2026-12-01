@@ -17,13 +17,20 @@ import {
   OWNER_INVITATION_CODE,
   parseTelegramUsernameInput,
 } from './src/utils/profileLogic.js';
-import type { PulledTelegramPost, TelegramUserProfile } from './src/types.js';
+import type { MediaItem, PulledTelegramPost, TelegramUserProfile } from './src/types.js';
 import {
   createEmptyWorkspaceState,
   mergeWorkspaceStates,
   sanitizeAdminsForRole,
   type SharedWorkspaceState,
 } from './src/utils/workspaceSync.js';
+import {
+  computeFeedAverageViews,
+  computeLogicalDraftSchedule,
+  createDefaultPublisherConfig,
+  getDueScheduledDrafts,
+  normalizeTargetChannelInput,
+} from './src/utils/publishingLogic.js';
 import {
   buildAdjustmentSystemInstruction,
   buildTranslationSystemInstruction,
@@ -37,6 +44,13 @@ import {
   parseGeminiApiKeys,
   type GeminiPoolStatus,
 } from './server/geminiKeyPool.js';
+import {
+  getTelegramBotProfile,
+  publishToTelegramChannel,
+  verifyBotChannelAccess,
+  type TelegramBotProfile,
+} from './server/telegramPublisher.js';
+import { runPublisherAgent } from './server/agentTools.js';
 import {
   cancelTelegramAuthFlow,
   downloadMtprotoMessageMedia,
@@ -324,7 +338,7 @@ function ensureWatcherRunning() {
 }
 
 const app = express();
-app.use(express.json({ limit: '1mb' }));
+app.use(express.json({ limit: '8mb' }));
 
 app.get('/api/health', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
@@ -437,6 +451,117 @@ app.post('/api/telegram/user', async (req, res) => {
 const registeredInvites = new Map<string, TelegramUserProfile>();
 let invitesInitialized = false;
 let sharedWorkspaceState: SharedWorkspaceState = createEmptyWorkspaceState();
+if (process.env.TELEGRAM_TARGET_CHANNEL) {
+  sharedWorkspaceState.publisherConfig = createDefaultPublisherConfig(
+    process.env.TELEGRAM_TARGET_CHANNEL
+  );
+}
+
+let runtimeBotTokenOverride: string | null = null;
+let cachedBotProfile: { token: string; profile: TelegramBotProfile; cachedAt: number } | null = null;
+let schedulerBusy = false;
+let lastSchedulerCheckAt = 0;
+
+function getEffectiveBotToken(): string {
+  return (runtimeBotTokenOverride || process.env.TELEGRAM_BOT_TOKEN || '').trim();
+}
+
+async function resolveCachedBotProfile(): Promise<{
+  configured: boolean;
+  source: 'env' | 'runtime' | 'none';
+  bot: TelegramBotProfile | null;
+  error?: string;
+}> {
+  const token = getEffectiveBotToken();
+  const source = runtimeBotTokenOverride
+    ? 'runtime'
+    : process.env.TELEGRAM_BOT_TOKEN?.trim()
+      ? 'env'
+      : 'none';
+  if (!token) {
+    return {
+      configured: false,
+      source: 'none',
+      bot: null,
+      error: 'TELEGRAM_BOT_TOKEN is not configured.',
+    };
+  }
+  if (
+    cachedBotProfile &&
+    cachedBotProfile.token === token &&
+    Date.now() - cachedBotProfile.cachedAt < 5 * 60_000
+  ) {
+    return { configured: true, source, bot: cachedBotProfile.profile };
+  }
+  const profileRes = await getTelegramBotProfile(token);
+  if (profileRes.ok && profileRes.bot) {
+    cachedBotProfile = { token, profile: profileRes.bot, cachedAt: Date.now() };
+    return { configured: true, source, bot: profileRes.bot };
+  }
+  return {
+    configured: true,
+    source,
+    bot: null,
+    error: profileRes.error || 'Could not reach Telegram Bot API.',
+  };
+}
+
+async function processDueScheduledDraftsOnServer(): Promise<number> {
+  if (schedulerBusy) return 0;
+  const now = Date.now();
+  if (now - lastSchedulerCheckAt < 5_000) return 0;
+  lastSchedulerCheckAt = now;
+
+  const botToken = getEffectiveBotToken();
+  const targetChannel = sharedWorkspaceState.publisherConfig.targetChannel.trim();
+  if (!botToken || !targetChannel) return 0;
+
+  const dueDrafts = getDueScheduledDrafts(sharedWorkspaceState.drafts, now);
+  if (dueDrafts.length === 0) return 0;
+
+  schedulerBusy = true;
+  let publishedCount = 0;
+  try {
+    // Publish strictly the next logical item in queue order per tick
+    const nextDraft = dueDrafts[0];
+    const bodyText = nextDraft.amharicText.trim() || nextDraft.sourceText.trim();
+    if (!bodyText) return 0;
+
+    const result = await publishToTelegramChannel({
+      botToken,
+      targetChannel,
+      text: bodyText,
+      mediaItems: nextDraft.mediaItems,
+      downloadMtprotoMediaFn: downloadMtprotoMessageMedia,
+    });
+
+    if (result.ok) {
+      const sentAt = Date.now();
+      sharedWorkspaceState = {
+        ...sharedWorkspaceState,
+        drafts: sharedWorkspaceState.drafts.map((d) =>
+          d.id === nextDraft.id
+            ? {
+                ...d,
+                status: 'published',
+                publishedAt: sentAt,
+                telegramMessageId: result.messageId ?? null,
+              }
+            : d
+        ),
+        publisherConfig: {
+          ...sharedWorkspaceState.publisherConfig,
+          lastPublishedAt: sentAt,
+        },
+        updatedAt: sentAt,
+      };
+      publishedCount = 1;
+    }
+  } finally {
+    schedulerBusy = false;
+  }
+  return publishedCount;
+}
 
 function syncRegisteredInvitesFromAdmins(admins: TelegramUserProfile[]) {
   registeredInvites.clear();
@@ -658,13 +783,15 @@ app.post('/api/invites/verify', (req, res) => {
   res.status(401).json({ ok: false, error: 'Invalid invitation code.' });
 });
 
-app.get('/api/workspace/state', (req, res) => {
+app.get('/api/workspace/state', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const caller = verifyWorkspaceCaller(req);
   if (!caller.ok) {
     res.status(caller.statusCode).json({ ok: false, error: caller.error });
     return;
   }
+
+  await processDueScheduledDraftsOnServer().catch(() => 0);
 
   res.json({
     ok: true,
@@ -1300,6 +1427,8 @@ const handleCronRefresh: express.RequestHandler = async (req, res) => {
     lastSyncedAt = new Date().toISOString();
   }
 
+  await processDueScheduledDraftsOnServer().catch(() => 0);
+
   res.json({
     ok: true,
     cronAt: Date.now(),
@@ -1639,6 +1768,352 @@ app.post('/api/ai/adjust', async (req, res) => {
   });
 });
 
+app.get('/api/telegram/bot/status', async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const info = await resolveCachedBotProfile();
+  res.json({
+    ok: true,
+    configured: info.configured,
+    source: info.source,
+    bot: info.bot,
+    error: info.error ?? null,
+    publisherConfig: sharedWorkspaceState.publisherConfig,
+  });
+});
+
+app.post('/api/telegram/bot/token', async (req, res) => {
+  if (!requireOwnerInvite(req, res)) return;
+  const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+  if (!rawToken) {
+    runtimeBotTokenOverride = null;
+    cachedBotProfile = null;
+    const info = await resolveCachedBotProfile();
+    res.json({
+      ok: true,
+      configured: info.configured,
+      source: info.source,
+      bot: info.bot,
+    });
+    return;
+  }
+
+  const profileRes = await getTelegramBotProfile(rawToken);
+  if (!profileRes.ok || !profileRes.bot) {
+    res.status(400).json({
+      ok: false,
+      error: profileRes.error || 'Invalid Telegram Bot Token.',
+    });
+    return;
+  }
+
+  runtimeBotTokenOverride = rawToken;
+  cachedBotProfile = { token: rawToken, profile: profileRes.bot, cachedAt: Date.now() };
+  res.json({
+    ok: true,
+    configured: true,
+    source: 'runtime',
+    bot: profileRes.bot,
+  });
+});
+
+app.post('/api/telegram/bot/verify-channel', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const caller = verifyWorkspaceCaller(req);
+  if (!caller.ok) {
+    res.status(caller.statusCode).json({ ok: false, error: caller.error });
+    return;
+  }
+  if (caller.role === 'admin' && caller.muted) {
+    res.status(403).json({ ok: false, error: 'Read-only admin cannot change destination channel.' });
+    return;
+  }
+
+  const rawChannel =
+    typeof req.body?.targetChannel === 'string' ? req.body.targetChannel.trim() : '';
+  const parsed = normalizeTargetChannelInput(rawChannel);
+  if (!parsed.ok) {
+    res.status(400).json({ ok: false, error: parsed.error });
+    return;
+  }
+
+  const token = getEffectiveBotToken();
+  if (!token) {
+    // Save channel handle cleanly while explaining bot token is needed for live verification
+    sharedWorkspaceState = {
+      ...sharedWorkspaceState,
+      publisherConfig: {
+        ...sharedWorkspaceState.publisherConfig,
+        targetChannel: parsed.displayHandle,
+        channelVerified: false,
+        botIsAdmin: false,
+      },
+      updatedAt: Date.now(),
+    };
+    res.status(400).json({
+      ok: false,
+      savedChannel: parsed.displayHandle,
+      publisherConfig: sharedWorkspaceState.publisherConfig,
+      error: 'TELEGRAM_BOT_TOKEN is not configured yet. Add the bot token to verify channel admin status.',
+    });
+    return;
+  }
+
+  const verified = await verifyBotChannelAccess(token, parsed.displayHandle);
+  const nextConfig = {
+    ...sharedWorkspaceState.publisherConfig,
+    targetChannel: verified.chatId || parsed.displayHandle,
+    channelTitle: verified.title || parsed.displayHandle,
+    channelVerified: Boolean(verified.ok),
+    botIsAdmin: Boolean(verified.botIsAdmin),
+  };
+
+  sharedWorkspaceState = {
+    ...sharedWorkspaceState,
+    publisherConfig: nextConfig,
+    updatedAt: Date.now(),
+  };
+
+  res.json({
+    ok: verified.ok,
+    botUsername: verified.botUsername ?? null,
+    publisherConfig: nextConfig,
+    error: verified.error ?? null,
+  });
+});
+
+app.post('/api/telegram/publish', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const caller = verifyWorkspaceCaller(req);
+  if (!caller.ok) {
+    res.status(caller.statusCode).json({ ok: false, error: caller.error });
+    return;
+  }
+  if (caller.role === 'admin' && caller.muted) {
+    res.status(403).json({ ok: false, error: 'Read-only admin cannot publish to Telegram channel.' });
+    return;
+  }
+
+  const token = getEffectiveBotToken();
+  if (!token) {
+    res.status(503).json({
+      ok: false,
+      error: 'TELEGRAM_BOT_TOKEN is not configured on the server.',
+    });
+    return;
+  }
+
+  const targetChannel =
+    (typeof req.body?.targetChannel === 'string' && req.body.targetChannel.trim()) ||
+    sharedWorkspaceState.publisherConfig.targetChannel.trim();
+  if (!targetChannel) {
+    res.status(400).json({
+      ok: false,
+      error: 'Set a destination Telegram channel first in the Telegram tab.',
+    });
+    return;
+  }
+
+  const text = typeof req.body?.text === 'string' ? req.body.text : '';
+  const mediaItems: MediaItem[] = Array.isArray(req.body?.mediaItems) ? req.body.mediaItems : [];
+  const draftId = typeof req.body?.draftId === 'string' ? req.body.draftId : null;
+
+  const result = await publishToTelegramChannel({
+    botToken: token,
+    targetChannel,
+    text,
+    mediaItems,
+    downloadMtprotoMediaFn: downloadMtprotoMessageMedia,
+  });
+
+  if (!result.ok) {
+    res.status(400).json({ ok: false, error: result.error });
+    return;
+  }
+
+  const publishedAt = Date.now();
+  sharedWorkspaceState = {
+    ...sharedWorkspaceState,
+    drafts: draftId
+      ? sharedWorkspaceState.drafts.map((d) =>
+          d.id === draftId
+            ? {
+                ...d,
+                status: 'published',
+                publishedAt,
+                telegramMessageId: result.messageId ?? null,
+              }
+            : d
+        )
+      : sharedWorkspaceState.drafts,
+    publisherConfig: {
+      ...sharedWorkspaceState.publisherConfig,
+      targetChannel,
+      lastPublishedAt: publishedAt,
+    },
+    updatedAt: publishedAt,
+  };
+
+  res.json({
+    ok: true,
+    messageId: result.messageId ?? null,
+    chatId: result.chatId ?? targetChannel,
+    publishedAt,
+  });
+});
+
+app.post('/api/ai/agent', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const caller = verifyWorkspaceCaller(req);
+  if (!caller.ok) {
+    res.status(caller.statusCode).json({ ok: false, error: caller.error });
+    return;
+  }
+  if (caller.role === 'admin' && caller.muted) {
+    res.status(403).json({ ok: false, error: 'Read-only admin cannot run the AI publishing agent.' });
+    return;
+  }
+
+  const amharicText = typeof req.body?.amharicText === 'string' ? req.body.amharicText : '';
+  const sourceText = typeof req.body?.sourceText === 'string' ? req.body.sourceText : '';
+  const instruction =
+    typeof req.body?.instruction === 'string'
+      ? req.body.instruction
+      : sharedWorkspaceState.publisherConfig.scheduleInstruction;
+
+  const autonomousPostEnabled =
+    typeof req.body?.autonomousPostEnabled === 'boolean'
+      ? req.body.autonomousPostEnabled
+      : sharedWorkspaceState.publisherConfig.autonomousPostEnabled;
+
+  const targetChannel =
+    (typeof req.body?.targetChannel === 'string' && req.body.targetChannel.trim()) ||
+    sharedWorkspaceState.publisherConfig.targetChannel.trim();
+
+  const mediaItems: MediaItem[] = Array.isArray(req.body?.mediaItems) ? req.body.mediaItems : [];
+  const averageViews =
+    typeof req.body?.averageViews === 'number' && Number.isFinite(req.body.averageViews)
+      ? req.body.averageViews
+      : computeFeedAverageViews(sharedWorkspaceState.posts);
+  const postViewsCount =
+    typeof req.body?.postViewsCount === 'number' && Number.isFinite(req.body.postViewsCount)
+      ? req.body.postViewsCount
+      : 0;
+
+  const pool = getSyncedGeminiPool();
+  const decision = await runPublisherAgent({
+    pool,
+    amharicText,
+    sourceText,
+    instruction,
+    autonomousPostEnabled,
+    hasTargetChannel: Boolean(targetChannel && getEffectiveBotToken()),
+    averageViews,
+    postViewsCount,
+    pendingDraftsCount: sharedWorkspaceState.drafts.filter((d) => d.status !== 'published').length,
+    defaultGapMinutes: sharedWorkspaceState.publisherConfig.defaultGapMinutes || 120,
+  });
+
+  if (!decision.ok) {
+    res.status(400).json({
+      ok: false,
+      error: decision.error || 'Agent could not process post.',
+      aiWarning: decision.aiWarning,
+    });
+    return;
+  }
+
+  // Execute autonomous channel publish ONLY when autonomousPostEnabled === true
+  if (decision.tool === 'publish_post' && autonomousPostEnabled && targetChannel) {
+    const token = getEffectiveBotToken();
+    const pubResult = await publishToTelegramChannel({
+      botToken: token,
+      targetChannel,
+      text: decision.amharicText,
+      mediaItems,
+      downloadMtprotoMediaFn: downloadMtprotoMessageMedia,
+    });
+
+    if (pubResult.ok) {
+      const publishedAt = Date.now();
+      sharedWorkspaceState = {
+        ...sharedWorkspaceState,
+        publisherConfig: {
+          ...sharedWorkspaceState.publisherConfig,
+          lastPublishedAt: publishedAt,
+        },
+        updatedAt: publishedAt,
+      };
+      res.json({
+        ok: true,
+        tool: 'publish_post',
+        published: true,
+        messageId: pubResult.messageId ?? null,
+        chatId: pubResult.chatId ?? targetChannel,
+        publishedAt,
+        amharicText: decision.amharicText,
+        reason: decision.reason,
+        aiWarning: decision.aiWarning,
+      });
+      return;
+    }
+
+    // If channel publish failed (e.g., bot not admin), keep safely in Drafts
+    res.json({
+      ok: true,
+      tool: 'draft_post',
+      published: false,
+      downgradedFromPublish: true,
+      amharicText: decision.amharicText,
+      gapMinutes: decision.gapMinutes,
+      prioritizeByViews: decision.prioritizeByViews,
+      reason: `Kept in Drafts because channel send failed: ${pubResult.error}`,
+      aiWarning: decision.aiWarning,
+    });
+    return;
+  }
+
+  // If scheduling requested, also compute suggested logical slot timestamp
+  let suggestedScheduledFor: number | null = null;
+  if (decision.tool === 'schedule_draft') {
+    const tempDraftId = 'agent-preview';
+    const scheduled = computeLogicalDraftSchedule({
+      drafts: [
+        ...sharedWorkspaceState.drafts,
+        {
+          id: tempDraftId,
+          sourceText,
+          amharicText: decision.amharicText,
+          sourceName: 'Agent',
+          sourceHandle: '@agent',
+          mediaItems,
+          updatedAt: Date.now(),
+          timestampLabel: 'now',
+          sourceViewsCount: postViewsCount,
+        },
+      ],
+      posts: sharedWorkspaceState.posts,
+      instruction: `${decision.gapMinutes} minutes ${decision.prioritizeByViews ? 'average views' : ''}`,
+      lastPublishedAt: sharedWorkspaceState.publisherConfig.lastPublishedAt,
+      defaultGapMinutes: decision.gapMinutes,
+    });
+    suggestedScheduledFor =
+      scheduled.drafts.find((d) => d.id === tempDraftId)?.scheduledFor ?? null;
+  }
+
+  res.json({
+    ok: true,
+    tool: decision.tool,
+    published: false,
+    downgradedFromPublish: decision.downgradedFromPublish,
+    amharicText: decision.amharicText,
+    gapMinutes: decision.gapMinutes,
+    prioritizeByViews: decision.prioritizeByViews,
+    scheduledFor: suggestedScheduledFor,
+    reason: decision.reason,
+    aiWarning: decision.aiWarning,
+  });
+});
+
 if (process.env.NODE_ENV !== 'production') {
   const viteModule = 'vite';
   const { createServer: createViteServer } = (await import(
@@ -1667,6 +2142,10 @@ if (process.env.NODE_ENV !== 'production') {
 export default app;
 
 if (process.env.NODE_ENV !== 'production' || !process.env.VERCEL) {
+  setInterval(() => {
+    void processDueScheduledDraftsOnServer().catch(() => 0);
+  }, 15_000);
+
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running at http://0.0.0.0:${PORT}`);
     void getMtprotoClient().catch(() => {});

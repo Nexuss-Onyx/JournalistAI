@@ -23,6 +23,7 @@ import type {
   NavTab,
   NewsPost,
   PinnedMessageInfo,
+  PublisherConfig,
   TelegramAuthStatusResponse,
   TelegramChannel,
   TelegramPollResponse,
@@ -83,6 +84,13 @@ import { InvitationGate } from './components/InvitationGate';
 import { TelegramSessionGate } from './components/TelegramSessionGate';
 import { BrandMark } from './components/BrandMark';
 import { mergeWorkspaceStates, type SharedWorkspaceState } from './utils/workspaceSync';
+import {
+  computeFeedAverageViews,
+  computeLogicalDraftSchedule,
+  createDefaultPublisherConfig,
+  getDueScheduledDrafts,
+  parseScheduleInstruction,
+} from './utils/publishingLogic';
 
 const STORAGE_KEY_POSTS = 'journalist_ai_posts_v4';
 const STORAGE_KEY_DRAFTS = 'journalist_ai_drafts_v2';
@@ -95,6 +103,7 @@ const STORAGE_KEY_DM_PINS = 'journalist_ai_dm_pins_v2';
 const STORAGE_KEY_ADMIN_GROUP = 'journalist_ai_admin_group_v2';
 const STORAGE_KEY_GROUP_MSGS = 'journalist_ai_group_msgs_v2';
 const STORAGE_KEY_INVITE_SESSION = 'journalist_ai_invite_session_v1';
+const STORAGE_KEY_PUBLISHER = 'journalist_ai_publisher_v1';
 const POLL_INTERVAL_MS = 60_000;
 
 const LEGACY_SEEDED_STORAGE_KEYS = [
@@ -259,6 +268,20 @@ function loadInitialDirectPins(): Record<string, PinnedMessageInfo | null> {
   }
 }
 
+function loadInitialPublisherConfig(): PublisherConfig {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_PUBLISHER);
+    if (!raw) return createDefaultPublisherConfig();
+    const parsed = JSON.parse(raw) as Partial<PublisherConfig>;
+    return {
+      ...createDefaultPublisherConfig(),
+      ...parsed,
+    };
+  } catch {
+    return createDefaultPublisherConfig();
+  }
+}
+
 export default function App() {
   const [sessionChecking, setSessionChecking] = useState(true);
   const [retryingEnvSession, setRetryingEnvSession] = useState(false);
@@ -270,6 +293,14 @@ export default function App() {
 
   const [posts, setPosts] = useState<NewsPost[]>(loadInitialPosts);
   const [drafts, setDrafts] = useState<DraftPost[]>(loadInitialDrafts);
+  const [publisherConfig, setPublisherConfig] = useState<PublisherConfig>(
+    loadInitialPublisherConfig
+  );
+  const [botStatus, setBotStatus] = useState<{
+    configured: boolean;
+    username: string | null;
+    firstName: string | null;
+  }>({ configured: false, username: null, firstName: null });
   const [composerDraft, setComposerDraft] = useState<ComposerSessionDraft>(
     loadInitialComposerDraft
   );
@@ -296,6 +327,7 @@ export default function App() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [geminiWarning, setGeminiWarning] = useState<GeminiWarningStatus | null>(null);
   const [dismissedGeminiWarningAt, setDismissedGeminiWarningAt] = useState<number | null>(null);
+  const [channelToast, setChannelToast] = useState<string | null>(null);
   const [telegramStatus, setTelegramStatus] = useState({
     connected: false,
     apiIdConfigured: false,
@@ -304,14 +336,20 @@ export default function App() {
 
   const feedTopRef = useRef<HTMLDivElement>(null);
   const postsRef = useRef<NewsPost[]>(posts);
+  const draftsRef = useRef<DraftPost[]>(drafts);
+  const publisherConfigRef = useRef<PublisherConfig>(publisherConfig);
   const pendingPostsRef = useRef<NewsPost[]>(pendingNewPosts);
   const channelsRef = useRef<TelegramChannel[]>(channels);
   const isScrolledDownRef = useRef(false);
   const inFlightPollsRef = useRef<Map<string, Promise<void>>>(new Map());
+  const inFlightScheduledDraftsRef = useRef<Set<string>>(new Set());
+  const autoRoutedPostIdsRef = useRef<Set<string>>(new Set());
   const lastPollAtRef = useRef<number>(0);
   const quickPollTimersRef = useRef<number[]>([]);
 
   postsRef.current = posts;
+  draftsRef.current = drafts;
+  publisherConfigRef.current = publisherConfig;
   pendingPostsRef.current = pendingNewPosts;
   channelsRef.current = channels;
 
@@ -341,6 +379,14 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [drafts]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_PUBLISHER, JSON.stringify(publisherConfig));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [publisherConfig]);
 
   useEffect(() => {
     try {
@@ -536,6 +582,8 @@ export default function App() {
           (remote.admins && remote.admins.length > 0) ||
             (remote.channels && remote.channels.length > 0) ||
             (remote.posts && remote.posts.length > 0) ||
+            (remote.drafts && remote.drafts.length > 0) ||
+            remote.publisherConfig?.targetChannel ||
             (remote.groupMessages && remote.groupMessages.length > 0)
         );
 
@@ -546,6 +594,7 @@ export default function App() {
               channels: channelsRef.current,
               posts: postsRef.current,
               drafts,
+              publisherConfig: publisherConfigRef.current,
               adminGroup,
               groupMessages,
               messagesByAdmin,
@@ -577,6 +626,9 @@ export default function App() {
           }
           if (merged.drafts.length > 0) {
             setDrafts(merged.drafts);
+          }
+          if (merged.publisherConfig) {
+            setPublisherConfig(merged.publisherConfig);
           }
           setAdminGroup(merged.adminGroup);
           if (merged.groupMessages.length > 0) {
@@ -625,6 +677,7 @@ export default function App() {
       channels,
       posts: posts.slice(0, 120),
       drafts,
+      publisherConfig,
       adminGroup,
       groupMessages,
       messagesByAdmin,
@@ -638,6 +691,7 @@ export default function App() {
       postsCount: posts.length,
       topPostId: posts[0]?.id,
       drafts,
+      publisherConfig,
       adminGroup,
       groupMessages,
       messagesByAdmin,
@@ -668,6 +722,7 @@ export default function App() {
     channels,
     posts,
     drafts,
+    publisherConfig,
     adminGroup,
     groupMessages,
     messagesByAdmin,
@@ -814,6 +869,40 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [isOwnerSession, inviteSession?.code, fetchOwnerAiStatus]);
 
+  useEffect(() => {
+    if (!inviteSession?.code) return;
+    let cancelled = false;
+    async function loadBotStatus() {
+      try {
+        const res = await fetch('/api/telegram/bot/status', { cache: 'no-store' });
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as {
+          configured?: boolean;
+          bot?: { username?: string; firstName?: string } | null;
+          publisherConfig?: Partial<PublisherConfig>;
+        };
+        if (cancelled) return;
+        setBotStatus({
+          configured: Boolean(data.configured),
+          username: data.bot?.username ?? null,
+          firstName: data.bot?.firstName ?? null,
+        });
+        if (data.publisherConfig?.targetChannel && !publisherConfigRef.current.targetChannel) {
+          setPublisherConfig((prev) => ({
+            ...prev,
+            ...data.publisherConfig,
+          }));
+        }
+      } catch {
+        // Ignore transient bot status error
+      }
+    }
+    void loadBotStatus();
+    return () => {
+      cancelled = true;
+    };
+  }, [inviteSession?.code]);
+
   const applyPollPayload = useCallback(
     (data: TelegramPollResponse) => {
       if (data.aiWarning) {
@@ -877,6 +966,11 @@ export default function App() {
       isScrolledDown: isScrolledDownRef.current,
     });
 
+      const previousIds = new Set([
+        ...postsRef.current.map((p) => p.id),
+        ...pendingPostsRef.current.map((p) => p.id),
+      ]);
+
       if (
         merged.addedCount > 0 ||
         merged.posts !== postsRef.current ||
@@ -888,9 +982,17 @@ export default function App() {
         setPendingNewPosts(merged.pendingPosts);
         if (merged.addedCount > 0) {
           setLastMonitoredEventAt(Date.now());
+          const newlyAdded = [...merged.posts, ...merged.pendingPosts].filter(
+            (p) => !previousIds.has(p.id) && !autoRoutedPostIdsRef.current.has(p.id)
+          );
+          for (const incomingPost of newlyAdded) {
+            autoRoutedPostIdsRef.current.add(incomingPost.id);
+            void routeIncomingPostWithAgent(incomingPost);
+          }
         }
       }
     },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [handleGeminiStatusUpdate]
   );
 
@@ -1061,6 +1163,8 @@ export default function App() {
 
   const exploreCounts = useMemo(() => computeExploreCounts(posts), [posts]);
 
+  const averageViews = useMemo(() => computeFeedAverageViews(posts), [posts]);
+
   const channelsWithCounts = useMemo(
     () => computeChannelPostCounts(channels, posts),
     [channels, posts]
@@ -1205,6 +1309,419 @@ export default function App() {
     if (!canWrite) return;
     setComposerDraft(EMPTY_COMPOSER_DRAFT);
     setComposeOpen(true);
+  }
+
+  function showTransientChannelNotice(msg: string) {
+    setChannelToast(msg);
+    window.setTimeout(() => {
+      setChannelToast((prev) => (prev === msg ? null : prev));
+    }, 4500);
+  }
+
+  async function publishDraftOrTextToChannel(params: {
+    text: string;
+    mediaItems: DraftPost['mediaItems'];
+    draftId?: string;
+  }): Promise<{ ok: boolean; messageId?: number | null; error?: string }> {
+    if (!canWrite || !inviteSession?.code) {
+      return { ok: false, error: 'Read-only permission active.' };
+    }
+    const targetChannel = publisherConfigRef.current.targetChannel.trim();
+    if (!targetChannel) {
+      return { ok: false, error: 'Set a destination channel first in the Telegram tab.' };
+    }
+    try {
+      const response = await fetch('/api/telegram/publish', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-invite-code': inviteSession.code,
+        },
+        body: JSON.stringify({
+          text: params.text,
+          mediaItems: params.mediaItems,
+          targetChannel,
+          draftId: params.draftId ?? null,
+        }),
+      });
+      const data = (await response.json()) as {
+        ok?: boolean;
+        messageId?: number | null;
+        publishedAt?: number;
+        error?: string;
+      };
+      if (!response.ok || !data.ok) {
+        return { ok: false, error: data.error || 'Failed to publish to Telegram channel.' };
+      }
+      const sentAt = data.publishedAt ?? Date.now();
+      setPublisherConfig((prev) => ({
+        ...prev,
+        lastPublishedAt: sentAt,
+      }));
+      if (params.draftId) {
+        setDrafts((prev) =>
+          prev.map((d) =>
+            d.id === params.draftId
+              ? {
+                  ...d,
+                  status: 'published',
+                  publishedAt: sentAt,
+                  telegramMessageId: data.messageId ?? null,
+                }
+              : d
+          )
+        );
+      }
+      return { ok: true, messageId: data.messageId ?? null };
+    } catch {
+      return { ok: false, error: 'Network error while posting to Telegram channel.' };
+    }
+  }
+
+  async function handleSendDraftNow(draftId: string): Promise<{ ok: boolean; error?: string }> {
+    const target = draftsRef.current.find((d) => d.id === draftId);
+    if (!target) return { ok: false, error: 'Draft not found.' };
+    const bodyText = target.amharicText.trim() || target.sourceText.trim();
+    if (!bodyText && target.mediaItems.length === 0) {
+      return { ok: false, error: 'Draft has no content to send.' };
+    }
+    return publishDraftOrTextToChannel({
+      text: bodyText,
+      mediaItems: target.mediaItems,
+      draftId: target.id,
+    });
+  }
+
+  function handleApplyScheduleInstruction(instruction: string): { summary: string } {
+    if (!canWrite) return { summary: 'Read-only permission active.' };
+    const parsed = parseScheduleInstruction(
+      instruction,
+      publisherConfigRef.current.defaultGapMinutes
+    );
+    const scheduled = computeLogicalDraftSchedule({
+      drafts: draftsRef.current,
+      posts: postsRef.current,
+      instruction,
+      lastPublishedAt: publisherConfigRef.current.lastPublishedAt,
+      defaultGapMinutes: parsed.gapMinutes,
+    });
+    setDrafts(scheduled.drafts);
+    setPublisherConfig((prev) => ({
+      ...prev,
+      scheduleInstruction: instruction.trim() || prev.scheduleInstruction,
+      defaultGapMinutes: scheduled.gapMinutes,
+    }));
+    return { summary: scheduled.summary };
+  }
+
+  function handleScheduleSingleDraft(draftId: string) {
+    if (!canWrite) return;
+    const cfg = publisherConfigRef.current;
+    const updatedDrafts = draftsRef.current.map((d) =>
+      d.id === draftId && d.status === 'published'
+        ? { ...d, status: 'draft' as const, publishedAt: null }
+        : d
+    );
+    const scheduled = computeLogicalDraftSchedule({
+      drafts: updatedDrafts,
+      posts: postsRef.current,
+      instruction: cfg.scheduleInstruction,
+      lastPublishedAt: cfg.lastPublishedAt,
+      defaultGapMinutes: cfg.defaultGapMinutes,
+    });
+    setDrafts(scheduled.drafts);
+  }
+
+  async function handleVerifyTargetChannel(
+    targetChannel: string
+  ): Promise<{ ok: boolean; error?: string | null }> {
+    if (!canWrite || !inviteSession?.code) {
+      return { ok: false, error: 'Read-only permission active.' };
+    }
+    try {
+      const response = await fetch('/api/telegram/bot/verify-channel', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-invite-code': inviteSession.code,
+        },
+        body: JSON.stringify({ targetChannel }),
+      });
+      const data = (await response.json()) as {
+        ok?: boolean;
+        publisherConfig?: PublisherConfig;
+        error?: string | null;
+      };
+      if (data.publisherConfig) {
+        setPublisherConfig((prev) => ({
+          ...prev,
+          ...data.publisherConfig,
+        }));
+      }
+      return { ok: Boolean(data.ok), error: data.error ?? null };
+    } catch {
+      return { ok: false, error: 'Network error while verifying destination channel.' };
+    }
+  }
+
+  function handleToggleAutonomousPost(enabled: boolean) {
+    if (!canWrite) return;
+    setPublisherConfig((prev) => ({
+      ...prev,
+      autonomousPostEnabled: enabled,
+    }));
+  }
+
+  async function handleSendComposerToChannel(
+    currentDraft: ComposerSessionDraft
+  ): Promise<{ ok: boolean; error?: string }> {
+    const bodyText = currentDraft.amharicText.trim() || currentDraft.sourceText.trim();
+    const res = await publishDraftOrTextToChannel({
+      text: bodyText,
+      mediaItems: currentDraft.mediaItems,
+      draftId: currentDraft.editingDraftId ?? undefined,
+    });
+    if (res.ok) {
+      setComposerDraft(EMPTY_COMPOSER_DRAFT);
+      setComposeOpen(false);
+      showTransientChannelNotice(
+        `Sent to ${publisherConfigRef.current.targetChannel || 'Telegram channel'}.`
+      );
+    }
+    return res;
+  }
+
+  async function handleRunComposerAgent(
+    currentDraft: ComposerSessionDraft,
+    customInstruction?: string
+  ): Promise<{ ok: boolean; message?: string; error?: string }> {
+    if (!canWrite || !inviteSession?.code) {
+      return { ok: false, error: 'Read-only permission active.' };
+    }
+    const bodyText = currentDraft.amharicText.trim() || currentDraft.sourceText.trim();
+    if (!bodyText) return { ok: false, error: 'Enter post text first.' };
+    const cfg = publisherConfigRef.current;
+
+    try {
+      const response = await fetch('/api/ai/agent', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-invite-code': inviteSession.code,
+        },
+        body: JSON.stringify({
+          amharicText: currentDraft.amharicText,
+          sourceText: currentDraft.sourceText,
+          instruction: customInstruction?.trim() || cfg.scheduleInstruction,
+          autonomousPostEnabled: cfg.autonomousPostEnabled,
+          targetChannel: cfg.targetChannel,
+          mediaItems: currentDraft.mediaItems,
+          averageViews: computeFeedAverageViews(postsRef.current),
+        }),
+      });
+      const data = (await response.json()) as {
+        ok?: boolean;
+        tool?: 'draft_post' | 'schedule_draft' | 'publish_post';
+        published?: boolean;
+        publishedAt?: number;
+        amharicText?: string;
+        scheduledFor?: number | null;
+        reason?: string;
+        error?: string;
+        aiWarning?: GeminiWarningStatus | null;
+      };
+      handleGeminiStatusUpdate(data.aiWarning);
+      if (!response.ok || !data.ok) {
+        return { ok: false, error: data.error || 'AI agent failed.' };
+      }
+
+      if (data.tool === 'publish_post' && data.published) {
+        setPublisherConfig((prev) => ({
+          ...prev,
+          lastPublishedAt: data.publishedAt ?? Date.now(),
+        }));
+        if (currentDraft.editingDraftId) {
+          setDrafts((prev) => removeDraft(prev, currentDraft.editingDraftId!));
+        }
+        setComposerDraft(EMPTY_COMPOSER_DRAFT);
+        setComposeOpen(false);
+        showTransientChannelNotice(
+          `AI Agent posted autonomously to ${cfg.targetChannel || 'Telegram channel'}.`
+        );
+        return { ok: true, message: data.reason };
+      }
+
+      const fallbackHandle =
+        ownerProfile.username || (ownerProfile.phone ? ownerProfile.phone : '@telegram');
+      const nextDraft: DraftPost = {
+        id: currentDraft.editingDraftId ?? `draft-${Date.now()}`,
+        sourceText: currentDraft.sourceText.trim(),
+        amharicText: (data.amharicText || bodyText).trim(),
+        sourceName: currentDraft.sourceName.trim() || ownerProfile.name || 'Telegram User',
+        sourceHandle: currentDraft.sourceHandle.trim() || fallbackHandle,
+        mediaItems: currentDraft.mediaItems,
+        updatedAt: Date.now(),
+        timestampLabel: 'now',
+        status: data.tool === 'schedule_draft' ? 'scheduled' : 'draft',
+        scheduledFor: data.tool === 'schedule_draft' ? (data.scheduledFor ?? null) : null,
+        pacingReason: data.reason,
+      };
+      if (data.tool === 'schedule_draft') {
+        const merged = upsertDraft(draftsRef.current, nextDraft);
+        const scheduled = computeLogicalDraftSchedule({
+          drafts: merged,
+          posts: postsRef.current,
+          instruction: customInstruction?.trim() || cfg.scheduleInstruction,
+          lastPublishedAt: cfg.lastPublishedAt,
+          defaultGapMinutes: cfg.defaultGapMinutes,
+        });
+        setDrafts(scheduled.drafts);
+      } else {
+        setDrafts((prev) => upsertDraft(prev, nextDraft));
+      }
+      return {
+        ok: true,
+        message:
+          data.reason ||
+          (data.tool === 'schedule_draft'
+            ? 'Scheduled in Drafts queue.'
+            : 'Saved in Drafts for review.'),
+      };
+    } catch {
+      return { ok: false, error: 'Network error calling AI publishing agent.' };
+    }
+  }
+
+  async function routeIncomingPostWithAgent(incomingPost: NewsPost) {
+    if (!canWrite || !inviteSession?.code) return;
+    const cfg = publisherConfigRef.current;
+    const alreadyQueued = draftsRef.current.some((d) => d.sourcePostId === incomingPost.id);
+    if (alreadyQueued) return;
+
+    const amharicBody = incomingPost.amharicText.trim() || incomingPost.originalText.trim();
+    if (!amharicBody) return;
+
+    // Only auto-invoke agent on incoming posts when autonomousPostEnabled is ON,
+    // OR when a destination channel is already configured so drafts queue cleanly
+    if (!cfg.autonomousPostEnabled && !cfg.targetChannel.trim()) {
+      return;
+    }
+
+    try {
+      const response = await fetch('/api/ai/agent', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-invite-code': inviteSession.code,
+        },
+        body: JSON.stringify({
+          amharicText: incomingPost.amharicText,
+          sourceText: incomingPost.originalText,
+          instruction: cfg.scheduleInstruction,
+          autonomousPostEnabled: cfg.autonomousPostEnabled,
+          targetChannel: cfg.targetChannel,
+          mediaItems: incomingPost.mediaItems ?? [],
+          averageViews: computeFeedAverageViews(postsRef.current),
+          postViewsCount: incomingPost.viewsCount,
+        }),
+      });
+      if (!response.ok) return;
+      const data = (await response.json()) as {
+        ok?: boolean;
+        tool?: 'draft_post' | 'schedule_draft' | 'publish_post';
+        published?: boolean;
+        publishedAt?: number;
+        amharicText?: string;
+        scheduledFor?: number | null;
+        reason?: string;
+        aiWarning?: GeminiWarningStatus | null;
+      };
+      handleGeminiStatusUpdate(data.aiWarning);
+      if (!data.ok) return;
+
+      if (data.tool === 'publish_post' && data.published) {
+        setPublisherConfig((prev) => ({
+          ...prev,
+          lastPublishedAt: data.publishedAt ?? Date.now(),
+        }));
+        showTransientChannelNotice(
+          `AI Agent auto-posted incoming dispatch to ${cfg.targetChannel}.`
+        );
+        return;
+      }
+
+      const queuedDraft: DraftPost = {
+        id: `draft-${incomingPost.id}`,
+        sourceText: incomingPost.originalText,
+        amharicText: data.amharicText || amharicBody,
+        sourceName: incomingPost.sourceName,
+        sourceHandle: incomingPost.sourceHandle,
+        mediaItems: incomingPost.mediaItems ?? [],
+        updatedAt: Date.now(),
+        timestampLabel: incomingPost.timestamp,
+        status: data.tool === 'schedule_draft' ? 'scheduled' : 'draft',
+        scheduledFor: data.tool === 'schedule_draft' ? (data.scheduledFor ?? null) : null,
+        pacingReason: data.reason,
+        sourcePostId: incomingPost.id,
+        sourceViewsCount: incomingPost.viewsCount,
+      };
+      setDrafts((prev) => {
+        if (prev.some((d) => d.sourcePostId === incomingPost.id)) return prev;
+        const next = upsertDraft(prev, queuedDraft);
+        if (data.tool === 'schedule_draft') {
+          return computeLogicalDraftSchedule({
+            drafts: next,
+            posts: postsRef.current,
+            instruction: cfg.scheduleInstruction,
+            lastPublishedAt: cfg.lastPublishedAt,
+            defaultGapMinutes: cfg.defaultGapMinutes,
+          }).drafts;
+        }
+        return next;
+      });
+    } catch {
+      // Ignore transient auto-routing network errors
+    }
+  }
+
+  function handleSendPostToDraft(post: NewsPost) {
+    if (!canWrite) return;
+    const existing = draftsRef.current.find((d) => d.sourcePostId === post.id);
+    if (existing) {
+      setActiveTab('drafts');
+      return;
+    }
+    const nextDraft: DraftPost = {
+      id: `draft-${Date.now()}`,
+      sourceText: post.originalText,
+      amharicText: post.amharicText,
+      sourceName: post.sourceName,
+      sourceHandle: post.sourceHandle,
+      mediaItems: post.mediaItems ?? [],
+      updatedAt: Date.now(),
+      timestampLabel: 'now',
+      status: 'draft',
+      sourcePostId: post.id,
+      sourceViewsCount: post.viewsCount,
+    };
+    setDrafts((prev) => upsertDraft(prev, nextDraft));
+    setActiveTab('drafts');
+  }
+
+  async function handleSendPostToChannel(post: NewsPost) {
+    if (!canWrite) return;
+    const text = post.amharicText.trim() || post.originalText.trim();
+    const res = await publishDraftOrTextToChannel({
+      text,
+      mediaItems: post.mediaItems ?? [],
+    });
+    if (res.ok) {
+      showTransientChannelNotice(
+        `Posted to ${publisherConfigRef.current.targetChannel || 'Telegram channel'}.`
+      );
+    } else {
+      showTransientChannelNotice(res.error || 'Could not post to channel.');
+    }
   }
 
   function handleToggleChannel(channelId: string) {
@@ -1682,6 +2199,37 @@ export default function App() {
     }
   }, [isReadOnly, composeOpen]);
 
+  const handleSendDraftNowRef = useRef(handleSendDraftNow);
+  handleSendDraftNowRef.current = handleSendDraftNow;
+
+  // Background due-scheduled-draft dispatcher while active editor session is open
+  useEffect(() => {
+    if (!canAccessApp || !canWrite || !publisherConfig.targetChannel.trim()) return;
+
+    async function checkDueDrafts() {
+      const due = getDueScheduledDrafts(draftsRef.current, Date.now());
+      if (due.length === 0) return;
+      const nextDraft = due[0];
+      if (inFlightScheduledDraftsRef.current.has(nextDraft.id)) return;
+      inFlightScheduledDraftsRef.current.add(nextDraft.id);
+      try {
+        const res = await handleSendDraftNowRef.current(nextDraft.id);
+        if (res.ok) {
+          showTransientChannelNotice(
+            `Scheduled draft #${nextDraft.queueOrder ?? 1} posted to ${publisherConfigRef.current.targetChannel}.`
+          );
+        }
+      } finally {
+        inFlightScheduledDraftsRef.current.delete(nextDraft.id);
+      }
+    }
+
+    const timer = window.setInterval(() => {
+      void checkDueDrafts();
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [canAccessApp, canWrite, publisherConfig.targetChannel]);
+
   const activeChannelCount = channels.filter((c) => c.active).length;
 
   if (sessionChecking) {
@@ -1851,6 +2399,8 @@ export default function App() {
             <ChannelsView
               channels={channelsWithCounts}
               telegramStatus={telegramStatus}
+              publisherConfig={publisherConfig}
+              botStatus={botStatus}
               readOnly={isReadOnly}
               onToggleChannel={handleToggleChannel}
               onUnfollowChannel={handleUnfollowChannel}
@@ -1859,14 +2409,23 @@ export default function App() {
                 setSelectedChannelId(channelId);
                 handleSelectTab('feed');
               }}
+              onVerifyTargetChannel={handleVerifyTargetChannel}
+              onToggleAutonomousPost={handleToggleAutonomousPost}
             />
           ) : activeTab === 'drafts' ? (
             <DraftsView
               drafts={drafts}
+              publisherConfig={publisherConfig}
+              averageViews={averageViews}
               readOnly={isReadOnly}
               onOpenDraft={handleOpenSavedDraft}
               onDeleteDraft={handleDeleteDraft}
               onNewDraft={handleStartNewDraft}
+              onSendDraftNow={handleSendDraftNow}
+              onApplyScheduleInstruction={handleApplyScheduleInstruction}
+              onScheduleSingleDraft={handleScheduleSingleDraft}
+              onToggleAutonomousPost={handleToggleAutonomousPost}
+              onOpenChannelSetup={() => handleSelectTab('sources')}
             />
           ) : activeTab === 'explore' ? (
             <ExploreView
@@ -1884,6 +2443,8 @@ export default function App() {
               onOpenComments={setCommentPostId}
               onToggleBookmark={handleToggleBookmark}
               onMarkViewed={handleMarkViewed}
+              onSendPostToDraft={handleSendPostToDraft}
+              onSendPostToChannel={(post) => void handleSendPostToChannel(post)}
             />
           ) : (
             <>
@@ -2048,6 +2609,8 @@ export default function App() {
                       onOpenComments={setCommentPostId}
                       onToggleBookmark={handleToggleBookmark}
                       onMarkViewed={handleMarkViewed}
+                      onSendPostToDraft={handleSendPostToDraft}
+                      onSendPostToChannel={(targetPost) => void handleSendPostToChannel(targetPost)}
                     />
                   ))}
                 </div>
@@ -2056,6 +2619,17 @@ export default function App() {
           )}
         </main>
       </div>
+
+      {/* Transient Channel Publishing Feedback Toast */}
+      {channelToast && (
+        <div
+          role="status"
+          data-testid="channel-publish-toast"
+          className="fixed bottom-20 md:bottom-6 right-4 z-50 max-w-xs px-4 py-2.5 rounded-full bg-neutral-950 text-white dark:bg-white dark:text-black text-xs font-medium shadow-lg"
+        >
+          {channelToast}
+        </div>
+      )}
 
       {/* Mobile Floating + Button (hidden on Telegram, Profile, or read-only muted admins) */}
       {!isReadOnly && activeTab !== 'sources' && activeTab !== 'profile' && (
@@ -2091,11 +2665,15 @@ export default function App() {
       <ComposeModal
         open={composeOpen && canWrite}
         draft={composerDraft}
+        targetChannel={publisherConfig.targetChannel}
+        autonomousPostEnabled={publisherConfig.autonomousPostEnabled}
         onChangeDraft={setComposerDraft}
         onResetDraft={() => setComposerDraft(EMPTY_COMPOSER_DRAFT)}
         onClose={() => setComposeOpen(false)}
         onSaveDraft={handleSaveDraft}
         onPublishPost={handlePublishPost}
+        onSendToChannel={handleSendComposerToChannel}
+        onRunAgent={handleRunComposerAgent}
         onAiStatusUpdate={handleGeminiStatusUpdate}
       />
     </div>

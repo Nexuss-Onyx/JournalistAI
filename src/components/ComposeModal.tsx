@@ -5,6 +5,7 @@ import {
   ArrowRight,
   ArrowUp,
   BookOpen,
+  Bot,
   ChevronDown,
   ChevronUp,
   FilePenLine,
@@ -24,11 +25,18 @@ import { MediaAlbumGrid } from './MediaAlbumGrid';
 interface ComposeModalProps {
   open: boolean;
   draft: ComposerSessionDraft;
+  targetChannel?: string;
+  autonomousPostEnabled?: boolean;
   onChangeDraft: (updater: (prev: ComposerSessionDraft) => ComposerSessionDraft) => void;
   onResetDraft: () => void;
   onClose: () => void;
   onSaveDraft: (draft: ComposerSessionDraft) => void;
   onPublishPost: (draft: ComposerSessionDraft) => void;
+  onSendToChannel?: (draft: ComposerSessionDraft) => Promise<{ ok: boolean; error?: string }>;
+  onRunAgent?: (
+    draft: ComposerSessionDraft,
+    instruction?: string
+  ) => Promise<{ ok: boolean; message?: string; error?: string }>;
   onAiStatusUpdate?: (status: GeminiWarningStatus | null | undefined) => void;
 }
 
@@ -95,15 +103,22 @@ async function readFileAsPersistableMedia(file: File): Promise<MediaItem | null>
 export function ComposeModal({
   open,
   draft,
+  targetChannel,
+  autonomousPostEnabled = false,
   onChangeDraft,
   onResetDraft,
   onClose,
   onSaveDraft,
   onPublishPost,
+  onSendToChannel,
+  onRunAgent,
   onAiStatusUpdate,
 }: ComposeModalProps) {
   const [translating, setTranslating] = useState(false);
   const [adjusting, setAdjusting] = useState(false);
+  const [sendingChannel, setSendingChannel] = useState(false);
+  const [runningAgent, setRunningAgent] = useState(false);
+  const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [aiPrompt, setAiPrompt] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [urlInputOpen, setUrlInputOpen] = useState(false);
@@ -114,6 +129,7 @@ export function ComposeModal({
   useEffect(() => {
     if (!open) return;
     setError(null);
+    setStatusNotice(null);
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === 'Escape') onClose();
     }
@@ -500,6 +516,16 @@ export function ComposeModal({
             />
           </div>
 
+          {statusNotice && !error && (
+            <div
+              role="status"
+              className="p-3 rounded-xl bg-neutral-100 dark:bg-neutral-900 border border-neutral-300 dark:border-neutral-700 flex items-center gap-2 text-xs text-neutral-900 dark:text-neutral-100"
+            >
+              <Bot className="w-4 h-4 shrink-0" />
+              <span>{statusNotice}</span>
+            </div>
+          )}
+
           {error && (
             <div
               role="alert"
@@ -558,7 +584,7 @@ export function ComposeModal({
             </>
           ) : (
             <>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5 flex-wrap">
                 <button
                   type="button"
                   onClick={() => onChangeDraft((prev) => ({ ...prev, stage: 'compose' }))}
@@ -577,17 +603,88 @@ export function ComposeModal({
                   <FilePenLine className="w-3.5 h-3.5" />
                   <span>Save Draft</span>
                 </button>
+
+                {onRunAgent && (
+                  <button
+                    type="button"
+                    disabled={(!draft.amharicText.trim() && !draft.sourceText.trim()) || runningAgent}
+                    onClick={async () => {
+                      if (runningAgent) return;
+                      setRunningAgent(true);
+                      setError(null);
+                      setStatusNotice(null);
+                      try {
+                        const res = await onRunAgent(draft, aiPrompt);
+                        if (!res.ok) {
+                          setError(res.error || 'AI agent could not process draft.');
+                        } else if (res.message) {
+                          setStatusNotice(res.message);
+                        }
+                      } finally {
+                        setRunningAgent(false);
+                      }
+                    }}
+                    title={
+                      autonomousPostEnabled
+                        ? 'AI Agent (Auto Post ON: may publish directly or schedule)'
+                        : 'AI Agent (Auto Post OFF: keeps in Drafts or schedules)'
+                    }
+                    className="h-9 px-3 rounded-full border border-neutral-300 dark:border-neutral-700 text-xs font-medium text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-1.5 disabled:opacity-35 cursor-pointer"
+                  >
+                    {runningAgent ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Bot className="w-3.5 h-3.5" />
+                    )}
+                    <span>AI Agent</span>
+                  </button>
+                )}
               </div>
 
-              <button
-                type="button"
-                disabled={!draft.amharicText.trim() && !draft.sourceText.trim()}
-                onClick={() => onPublishPost(draft)}
-                className="h-10 px-5 rounded-full bg-neutral-950 text-white dark:bg-white dark:text-black text-xs font-semibold flex items-center gap-2 disabled:opacity-35 hover:opacity-85 transition-opacity cursor-pointer"
-              >
-                <Send className="w-3.5 h-3.5" />
-                <span>Publish</span>
-              </button>
+              <div className="flex items-center gap-2">
+                {onSendToChannel && (
+                  <button
+                    type="button"
+                    disabled={
+                      (!draft.amharicText.trim() && !draft.sourceText.trim()) || sendingChannel
+                    }
+                    onClick={async () => {
+                      if (sendingChannel) return;
+                      setSendingChannel(true);
+                      setError(null);
+                      setStatusNotice(null);
+                      try {
+                        const res = await onSendToChannel(draft);
+                        if (!res.ok) {
+                          setError(res.error || 'Could not send to Telegram channel.');
+                        }
+                      } finally {
+                        setSendingChannel(false);
+                      }
+                    }}
+                    title={targetChannel ? `Send directly to ${targetChannel}` : 'Send to Telegram channel'}
+                    data-testid="compose-send-channel-btn"
+                    className="h-10 px-4 rounded-full border border-neutral-950 dark:border-white text-neutral-950 dark:text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-35 hover:bg-neutral-100 dark:hover:bg-neutral-900 transition-colors cursor-pointer"
+                  >
+                    {sendingChannel ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Send className="w-3.5 h-3.5" />
+                    )}
+                    <span>{sendingChannel ? 'Sending' : 'Channel'}</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  disabled={!draft.amharicText.trim() && !draft.sourceText.trim()}
+                  onClick={() => onPublishPost(draft)}
+                  className="h-10 px-5 rounded-full bg-neutral-950 text-white dark:bg-white dark:text-black text-xs font-semibold flex items-center gap-2 disabled:opacity-35 hover:opacity-85 transition-opacity cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>Publish</span>
+                </button>
+              </div>
             </>
           )}
         </div>

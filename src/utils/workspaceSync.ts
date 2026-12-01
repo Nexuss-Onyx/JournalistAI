@@ -5,16 +5,19 @@ import type {
   GroupMessage,
   NewsPost,
   PinnedMessageInfo,
+  PublisherConfig,
   TelegramChannel,
   TelegramUserProfile,
 } from '../types.js';
 import { ensureAdminsHaveInvitationCodes } from './profileLogic.js';
+import { createDefaultPublisherConfig } from './publishingLogic.js';
 
 export interface SharedWorkspaceState {
   admins: TelegramUserProfile[];
   channels: TelegramChannel[];
   posts: NewsPost[];
   drafts: DraftPost[];
+  publisherConfig: PublisherConfig;
   adminGroup: AdminGroupConfig;
   groupMessages: GroupMessage[];
   messagesByAdmin: Record<string, DirectMessage[]>;
@@ -28,6 +31,7 @@ export function createEmptyWorkspaceState(): SharedWorkspaceState {
     channels: [],
     posts: [],
     drafts: [],
+    publisherConfig: createDefaultPublisherConfig(),
     adminGroup: { name: 'Admins Group', avatarUrl: null, pinnedMessage: null },
     groupMessages: [],
     messagesByAdmin: {},
@@ -99,6 +103,18 @@ export function mergeWorkspaceStates(
       : mergeById(incoming.drafts, base.drafts)
     : base.drafts;
 
+  const nextPublisherConfig: PublisherConfig =
+    incoming.publisherConfig && typeof incoming.publisherConfig === 'object'
+      ? {
+          ...base.publisherConfig,
+          ...incoming.publisherConfig,
+          lastPublishedAt: Math.max(
+            base.publisherConfig.lastPublishedAt ?? 0,
+            incoming.publisherConfig.lastPublishedAt ?? 0
+          ) || null,
+        }
+      : base.publisherConfig;
+
   const nextAdminGroup =
     incoming.adminGroup &&
     typeof incoming.adminGroup.name === 'string' &&
@@ -133,6 +149,7 @@ export function mergeWorkspaceStates(
     channels: nextChannels,
     posts: nextPosts.slice(0, 120),
     drafts: nextDrafts,
+    publisherConfig: nextPublisherConfig,
     adminGroup: nextAdminGroup,
     groupMessages: nextGroupMessages,
     messagesByAdmin: nextMessagesByAdmin,

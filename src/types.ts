@@ -97,6 +97,8 @@ export interface TelegramRefreshResponse {
   results: TelegramPollResponse[];
 }
 
+export type DraftStatus = 'draft' | 'scheduled' | 'published';
+
 export interface DraftPost {
   id: string;
   sourceText: string;
@@ -106,6 +108,25 @@ export interface DraftPost {
   mediaItems: MediaItem[];
   updatedAt: number;
   timestampLabel: string;
+  status?: DraftStatus;
+  scheduledFor?: number | null;
+  queueOrder?: number;
+  pacingReason?: string;
+  sourcePostId?: string;
+  sourceViewsCount?: number;
+  publishedAt?: number | null;
+  telegramMessageId?: number | null;
+}
+
+export interface PublisherConfig {
+  targetChannel: string;
+  channelTitle?: string;
+  channelVerified?: boolean;
+  botIsAdmin?: boolean;
+  autonomousPostEnabled: boolean;
+  scheduleInstruction: string;
+  defaultGapMinutes: number;
+  lastPublishedAt: number | null;
 }
 
 export interface ComposerSessionDraft {

@@ -10,6 +10,8 @@ import {
   Bookmark,
   MoreHorizontal,
   Sparkles,
+  FilePenLine,
+  Send,
 } from 'lucide-react';
 import type { NewsPost } from '../types';
 import { ChannelAvatar } from './BrandMark';
@@ -22,6 +24,8 @@ interface PostCardProps {
   onOpenComments: (postId: string) => void;
   onToggleBookmark: (postId: string) => void;
   onMarkViewed: (postId: string) => void;
+  onSendPostToDraft?: (post: NewsPost) => void;
+  onSendPostToChannel?: (post: NewsPost) => void;
 }
 
 export function PostCard({
@@ -31,6 +35,8 @@ export function PostCard({
   onOpenComments,
   onToggleBookmark,
   onMarkViewed,
+  onSendPostToDraft,
+  onSendPostToChannel,
 }: PostCardProps) {
   const [expanded, setExpanded] = useState(false);
   const [showOriginal, setShowOriginal] = useState(false);
@@ -162,7 +168,7 @@ export function PostCard({
               {menuOpen && (
                 <div
                   role="menu"
-                  className="absolute right-0 top-10 w-44 rounded-xl bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 shadow-lg py-1 z-20"
+                  className="absolute right-0 top-10 w-48 rounded-xl bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 shadow-lg py-1 z-20"
                 >
                   {!readOnly && (
                     <button
@@ -176,6 +182,34 @@ export function PostCard({
                     >
                       <Sparkles className="w-3.5 h-3.5" />
                       <span>Instruct AI editor</span>
+                    </button>
+                  )}
+                  {!readOnly && onSendPostToDraft && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onSendPostToDraft(post);
+                      }}
+                      className="w-full px-3.5 py-2 text-left text-xs text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-2 cursor-pointer"
+                    >
+                      <FilePenLine className="w-3.5 h-3.5" />
+                      <span>Save to Drafts</span>
+                    </button>
+                  )}
+                  {!readOnly && onSendPostToChannel && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setMenuOpen(false);
+                        onSendPostToChannel(post);
+                      }}
+                      className="w-full px-3.5 py-2 text-left text-xs text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-2 cursor-pointer"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>Send to Channel</span>
                     </button>
                   )}
                   {hasOriginalSource && (
