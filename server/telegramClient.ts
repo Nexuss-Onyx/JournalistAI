@@ -23,8 +23,10 @@ function configureGramClient(client: TelegramClient): TelegramClient {
     if (isIgnorableTypeNotFoundError(error)) {
       return;
     }
-    if (error?.message && /AUTH_KEY_UNREGISTERED|SESSION_REVOKED/i.test(error.message)) {
-      lastAuthError = error.message;
+    const msg = error?.message || '';
+    if (/AUTH_KEY_UNREGISTERED|SESSION_REVOKED|AUTH_KEY_DUPLICATED/i.test(msg)) {
+      lastAuthError = msg;
+      runtimeSessionString = null;
     }
   };
   return client;
@@ -249,8 +251,8 @@ function formatTelegramError(err: unknown, fallback: string): string {
   if (msg === 'SEND_CODE_UNAVAILABLE') {
     return 'Telegram could not switch to an SMS or call fallback for this number. Try requesting a fresh Telegram app code or sign in with QR code.';
   }
-  if (msg === 'AUTH_TOKEN_EXPIRED' || msg === 'AUTH_TOKEN_INVALID') {
-    return 'QR code expired. Generating a fresh code.';
+  if (/AUTH_KEY_DUPLICATED/i.test(msg)) {
+    return 'Your Telegram session authorization key was duplicated on another connection. Please re-authenticate with your phone number.';
   }
   if (msg.startsWith('FLOOD_WAIT_')) {
     const seconds = Number.parseInt(msg.replace('FLOOD_WAIT_', ''), 10);
