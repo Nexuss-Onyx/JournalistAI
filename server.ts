@@ -33,6 +33,11 @@ import {
   sanitizeProcessedAmharic,
 } from './server/prompts.js';
 import {
+  GeminiKeyPool,
+  parseGeminiApiKeys,
+  type GeminiPoolStatus,
+} from './server/geminiKeyPool.js';
+import {
   cancelTelegramAuthFlow,
   downloadMtprotoMessageMedia,
   downloadMtprotoProfilePhoto,
@@ -58,11 +63,14 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number.parseInt(process.env.PORT || '3000', 10);
 
-function getAiClient(): GoogleGenAI | null {
-  const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
-    return null;
-  }
+const geminiKeyPool = new GeminiKeyPool(parseGeminiApiKeys(process.env.GEMINI_API_KEY));
+
+function getSyncedGeminiPool(): GeminiKeyPool {
+  geminiKeyPool.syncKeys(parseGeminiApiKeys(process.env.GEMINI_API_KEY));
+  return geminiKeyPool;
+}
+
+function createAiClientForKey(apiKey: string): GoogleGenAI {
   return new GoogleGenAI({
     apiKey,
     httpOptions: {
@@ -74,11 +82,14 @@ function getAiClient(): GoogleGenAI | null {
 }
 
 const processedPostCache = createBoundedTranslationCache(500);
-const inFlightTranslations = new Map<string, Promise<string | null>>();
+const inFlightTranslations = new Map<
+  string,
+  Promise<{ amharicText: string | null; error?: string; statusCode?: number | null }>
+>();
 
 async function translatePostWithEditorialSkill(
   rawSource: string
-): Promise<{ amharicText: string | null; error?: string }> {
+): Promise<{ amharicText: string | null; error?: string; statusCode?: number | null }> {
   const trimmed = rawSource.trim();
   if (!trimmed) {
     return { amharicText: '' };
@@ -89,10 +100,11 @@ async function translatePostWithEditorialSkill(
     return { amharicText: cached };
   }
 
-  const ai = getAiClient();
-  if (!ai) {
+  const pool = getSyncedGeminiPool();
+  if (!pool.hasKeys()) {
     return {
       amharicText: null,
+      statusCode: 503,
       error:
         'GEMINI_API_KEY is not configured in Secrets yet. Add your key in Settings > Secrets to process posts.',
     };
@@ -101,8 +113,7 @@ async function translatePostWithEditorialSkill(
   const cacheKey = normalizeTextCacheKey(trimmed);
   const existingTask = inFlightTranslations.get(cacheKey);
   if (existingTask) {
-    const shared = await existingTask;
-    return { amharicText: shared };
+    return existingTask;
   }
 
   const lengthInfo = computeLengthGuidance(trimmed);
@@ -114,64 +125,65 @@ async function translatePostWithEditorialSkill(
     `\nSource dispatch:\n${trimmed}`,
   ].join('\n\n');
 
-  let lastError: string | undefined;
-
-  const task = (async (): Promise<string | null> => {
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      try {
-        const response = await ai.models.generateContent({
-          model: 'gemini-4-hydrogen',
-          contents: prompt,
-          config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-            systemInstruction: buildTranslationSystemInstruction(),
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                englishDraft: {
-                  type: Type.STRING,
-                  description:
-                    'Stage 1: Complete, natural football English normalization of all foreign or mixed parts of the dispatch.',
-                },
-                amharicText: {
-                  type: Type.STRING,
-                  description:
-                    'Stage 2: Natural Ethiopian sports journalist Amharic with football transliterations (no robotic literal calques).',
-                },
+  const task = (async (): Promise<{
+    amharicText: string | null;
+    error?: string;
+    statusCode?: number | null;
+  }> => {
+    const result = await pool.executeWithFallback(async (apiKey) => {
+      const ai = createAiClientForKey(apiKey);
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          systemInstruction: buildTranslationSystemInstruction(),
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              englishDraft: {
+                type: Type.STRING,
+                description:
+                  'Stage 1: Complete, natural football English normalization of all foreign or mixed parts of the dispatch.',
               },
-              required: ['englishDraft', 'amharicText'],
+              amharicText: {
+                type: Type.STRING,
+                description:
+                  'Stage 2: Natural Ethiopian sports journalist Amharic with football transliterations (no robotic literal calques).',
+              },
             },
+            required: ['englishDraft', 'amharicText'],
           },
-        });
+        },
+      });
 
-        const parsed = JSON.parse((response.text ?? '{}').trim()) as {
-          englishDraft?: string;
-          amharicText?: string;
-        };
-        const cleaned = parsed.amharicText ? sanitizeProcessedAmharic(parsed.amharicText) : '';
-        if (cleaned) {
-          processedPostCache.set(trimmed, cleaned);
-          return cleaned;
-        }
-        lastError = 'Translation response was empty.';
-      } catch (err) {
-        lastError = err instanceof Error ? err.message : 'Translation failed.';
-        const transient = /503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand/i.test(lastError);
-        if (transient && attempt < 2) {
-          await new Promise((r) => setTimeout(r, 450 * (attempt + 1)));
-          continue;
-        }
-        break;
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+        englishDraft?: string;
+        amharicText?: string;
+      };
+      const cleaned = parsed.amharicText ? sanitizeProcessedAmharic(parsed.amharicText) : '';
+      if (!cleaned) {
+        throw new Error('Translation response was empty.');
       }
+      return cleaned;
+    });
+
+    if (result.ok && result.value) {
+      processedPostCache.set(trimmed, result.value);
+      return { amharicText: result.value };
     }
-    return null;
+
+    return {
+      amharicText: null,
+      error: result.error || 'Translation failed.',
+      statusCode: result.statusCode ?? 502,
+    };
   })();
 
   inFlightTranslations.set(cacheKey, task);
   try {
-    const result = await task;
-    return { amharicText: result, error: result ? undefined : lastError };
+    return await task;
   } finally {
     inFlightTranslations.delete(cacheKey);
   }
@@ -1052,6 +1064,7 @@ type ChannelPollResult = {
   posts: PulledTelegramPost[];
   latestMessageId: number | null;
   fetchedAt: number;
+  aiWarning?: GeminiPoolStatus | null;
 };
 
 const CHANNEL_POLL_CACHE_TTL_MS = 12_000;
@@ -1086,9 +1099,13 @@ async function fetchSingleChannelPoll(
   cleanChannel: string,
   cursor?: IncomingPostCursor
 ): Promise<ChannelPollResult> {
+  const pool = getSyncedGeminiPool();
   const rawResult = await fetchRawChannelPoll(cleanChannel);
   if (!rawResult.available || rawResult.posts.length === 0) {
-    return rawResult;
+    return {
+      ...rawResult,
+      aiWarning: pool.getStatus(),
+    };
   }
 
   // Filter strictly to newly published messages since the channel was added BEFORE translating.
@@ -1097,6 +1114,7 @@ async function fetchSingleChannelPoll(
     return {
       ...rawResult,
       posts: [],
+      aiWarning: pool.getStatus(),
     };
   }
 
@@ -1104,6 +1122,7 @@ async function fetchSingleChannelPoll(
   return {
     ...rawResult,
     posts: processedPosts,
+    aiWarning: pool.getStatus(),
   };
 }
 
@@ -1320,6 +1339,7 @@ app.post('/api/telegram/refresh', async (req, res) => {
     refreshedAt: Date.now(),
     lastSyncedAt,
     connected: Boolean(client && client.connected),
+    aiWarning: getSyncedGeminiPool().getStatus(),
     results,
   });
 });
@@ -1468,6 +1488,15 @@ app.post('/api/telegram/check', async (req, res) => {
   });
 });
 
+app.get('/api/ai/status', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!requireOwnerInvite(req, res)) return;
+  res.json({
+    ok: true,
+    status: getSyncedGeminiPool().getStatus(),
+  });
+});
+
 app.post('/api/ai/translate', async (req, res) => {
   const rawSource = typeof req.body?.sourceText === 'string' ? req.body.sourceText.trim() : '';
   if (!rawSource) {
@@ -1475,22 +1504,27 @@ app.post('/api/ai/translate', async (req, res) => {
     return;
   }
 
-  const ai = getAiClient();
-  if (!ai) {
+  const pool = getSyncedGeminiPool();
+  if (!pool.hasKeys()) {
     res.status(503).json({
       error:
         'GEMINI_API_KEY is not configured in Secrets yet. Add your key in Settings > Secrets to translate posts.',
+      aiWarning: pool.getStatus(),
     });
     return;
   }
 
-  const { amharicText, error } = await translatePostWithEditorialSkill(rawSource);
+  const { amharicText, error, statusCode } = await translatePostWithEditorialSkill(rawSource);
+  const poolStatus = pool.getStatus();
   if (!amharicText) {
-    res.status(502).json({ error: error || 'Translation response was empty.' });
+    res.status(statusCode === 429 ? 429 : 502).json({
+      error: error || 'Translation response was empty.',
+      aiWarning: poolStatus,
+    });
     return;
   }
 
-  res.json({ amharicText });
+  res.json({ amharicText, aiWarning: poolStatus });
 });
 
 app.post('/api/ai/adjust', async (req, res) => {
@@ -1509,11 +1543,12 @@ app.post('/api/ai/adjust', async (req, res) => {
     return;
   }
 
-  const ai = getAiClient();
-  if (!ai) {
+  const pool = getSyncedGeminiPool();
+  if (!pool.hasKeys()) {
     res.status(503).json({
       error:
         'GEMINI_API_KEY is not configured in Secrets yet. Add your key in Settings > Secrets to run live AI adjustments.',
+      aiWarning: pool.getStatus(),
     });
     return;
   }
@@ -1541,66 +1576,67 @@ app.post('/api/ai/adjust', async (req, res) => {
     .filter(Boolean)
     .join('\n\n');
 
-  let lastError = 'AI adjustment failed.';
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    try {
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: promptParts,
-        config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          systemInstruction: buildAdjustmentSystemInstruction(),
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              englishDraft: {
-                type: Type.STRING,
-                description:
-                  'Stage 1: Natural football English interpretation preserving all facts and foreign-language normalization.',
-              },
-              revisedAmharic: {
-                type: Type.STRING,
-                description:
-                  'Stage 2: Updated Amharic post text in Ethiopic script with natural football tone and transliteration.',
-              },
-              editorNote: {
-                type: Type.STRING,
-                description: 'Brief 1-sentence note confirming the edit applied.',
-              },
+  const result = await pool.executeWithFallback(async (apiKey) => {
+    const ai = createAiClientForKey(apiKey);
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: promptParts,
+      config: {
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+        systemInstruction: buildAdjustmentSystemInstruction(),
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            englishDraft: {
+              type: Type.STRING,
+              description:
+                'Stage 1: Natural football English interpretation preserving all facts and foreign-language normalization.',
             },
-            required: ['englishDraft', 'revisedAmharic', 'editorNote'],
+            revisedAmharic: {
+              type: Type.STRING,
+              description:
+                'Stage 2: Updated Amharic post text in Ethiopic script with natural football tone and transliteration.',
+            },
+            editorNote: {
+              type: Type.STRING,
+              description: 'Brief 1-sentence note confirming the edit applied.',
+            },
           },
+          required: ['englishDraft', 'revisedAmharic', 'editorNote'],
         },
-      });
+      },
+    });
 
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
-        englishDraft?: string;
-        revisedAmharic?: string;
-        editorNote?: string;
-      };
-      const cleaned = parsed.revisedAmharic ? sanitizeProcessedAmharic(parsed.revisedAmharic) : '';
-      if (!cleaned) {
-        res.status(502).json({ error: 'AI adjustment response was empty.' });
-        return;
-      }
-
-      res.json({
-        revisedAmharic: cleaned,
-        editorNote: parsed.editorNote || 'Updated Amharic post.',
-      });
-      return;
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : 'AI adjustment failed.';
-      const transient = /503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand/i.test(lastError);
-      if (transient && attempt < 2) {
-        await new Promise((r) => setTimeout(r, 450 * (attempt + 1)));
-        continue;
-      }
-      break;
+    const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+      englishDraft?: string;
+      revisedAmharic?: string;
+      editorNote?: string;
+    };
+    const cleaned = parsed.revisedAmharic ? sanitizeProcessedAmharic(parsed.revisedAmharic) : '';
+    if (!cleaned) {
+      throw new Error('AI adjustment response was empty.');
     }
+
+    return {
+      revisedAmharic: cleaned,
+      editorNote: parsed.editorNote || 'Updated Amharic post.',
+    };
+  });
+
+  if (result.ok && result.value) {
+    res.json({
+      revisedAmharic: result.value.revisedAmharic,
+      editorNote: result.value.editorNote,
+      aiWarning: result.status,
+    });
+    return;
   }
-  res.status(500).json({ error: lastError });
+
+  res.status(result.statusCode === 429 ? 429 : 502).json({
+    error: result.error || 'AI adjustment failed.',
+    aiWarning: result.status,
+  });
 });
 
 if (process.env.NODE_ENV !== 'production') {

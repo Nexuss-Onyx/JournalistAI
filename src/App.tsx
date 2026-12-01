@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUp, Plus, X, Layers } from 'lucide-react';
+import { AlertTriangle, ArrowUp, Plus, X, Layers } from 'lucide-react';
 import {
   EMPTY_OWNER_PROFILE,
   INITIAL_ADMINS,
@@ -17,6 +17,7 @@ import type {
   DirectMessageReply,
   DraftPost,
   ExploreFilter,
+  GeminiWarningStatus,
   GroupMessage,
   InviteSession,
   NavTab,
@@ -293,6 +294,8 @@ export default function App() {
   const [composeOpen, setComposeOpen] = useState(false);
   const [pendingNewPosts, setPendingNewPosts] = useState<NewsPost[]>([]);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [geminiWarning, setGeminiWarning] = useState<GeminiWarningStatus | null>(null);
+  const [dismissedGeminiWarningAt, setDismissedGeminiWarningAt] = useState<number | null>(null);
   const [telegramStatus, setTelegramStatus] = useState({
     connected: false,
     apiIdConfigured: false,
@@ -766,10 +769,59 @@ export default function App() {
     return () => window.removeEventListener('scroll', handleScroll);
   }, []);
 
-  const applyPollPayload = useCallback((data: TelegramPollResponse) => {
-    if (!data.ok || !Array.isArray(data.posts)) {
+  const handleGeminiStatusUpdate = useCallback(
+    (nextStatus: GeminiWarningStatus | null | undefined) => {
+      if (!nextStatus) return;
+      setGeminiWarning(nextStatus);
+      if (!nextStatus.allKeysFailed) {
+        setDismissedGeminiWarningAt(null);
+      }
+    },
+    []
+  );
+
+  const fetchOwnerAiStatus = useCallback(async () => {
+    if (!isOwnerSession || !inviteSession?.code) return;
+    try {
+      const res = await fetch('/api/ai/status', {
+        cache: 'no-store',
+        headers: { 'x-invite-code': inviteSession.code },
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        ok?: boolean;
+        status?: GeminiWarningStatus;
+      };
+      if (data.ok && data.status) {
+        handleGeminiStatusUpdate(data.status);
+      }
+    } catch {
+      // Ignore transient AI status check errors
+    }
+  }, [isOwnerSession, inviteSession?.code, handleGeminiStatusUpdate]);
+
+  useEffect(() => {
+    if (!isOwnerSession || !inviteSession?.code) {
+      setGeminiWarning(null);
+      setDismissedGeminiWarningAt(null);
       return;
     }
+
+    void fetchOwnerAiStatus();
+    const timer = window.setInterval(() => {
+      void fetchOwnerAiStatus();
+    }, 20_000);
+    return () => window.clearInterval(timer);
+  }, [isOwnerSession, inviteSession?.code, fetchOwnerAiStatus]);
+
+  const applyPollPayload = useCallback(
+    (data: TelegramPollResponse) => {
+      if (data.aiWarning) {
+        handleGeminiStatusUpdate(data.aiWarning);
+      }
+      if (!data.ok || !Array.isArray(data.posts)) {
+        return;
+      }
 
     const stillTracked = channelsRef.current.find(
       (ch) =>
@@ -825,20 +877,22 @@ export default function App() {
       isScrolledDown: isScrolledDownRef.current,
     });
 
-    if (
-      merged.addedCount > 0 ||
-      merged.posts !== postsRef.current ||
-      merged.pendingPosts !== pendingPostsRef.current
-    ) {
-      postsRef.current = merged.posts;
-      pendingPostsRef.current = merged.pendingPosts;
-      setPosts(merged.posts);
-      setPendingNewPosts(merged.pendingPosts);
-      if (merged.addedCount > 0) {
-        setLastMonitoredEventAt(Date.now());
+      if (
+        merged.addedCount > 0 ||
+        merged.posts !== postsRef.current ||
+        merged.pendingPosts !== pendingPostsRef.current
+      ) {
+        postsRef.current = merged.posts;
+        pendingPostsRef.current = merged.pendingPosts;
+        setPosts(merged.posts);
+        setPendingNewPosts(merged.pendingPosts);
+        if (merged.addedCount > 0) {
+          setLastMonitoredEventAt(Date.now());
+        }
       }
-    }
-  }, []);
+    },
+    [handleGeminiStatusUpdate]
+  );
 
   const pollTelegramChannel = useCallback(
     async (channelUsername: string) => {
@@ -1543,6 +1597,9 @@ export default function App() {
       if (response.ok) {
         const data = (await response.json()) as TelegramRefreshResponse;
         lastPollAtRef.current = Date.now();
+        if (data.aiWarning) {
+          handleGeminiStatusUpdate(data.aiWarning);
+        }
         if (Array.isArray(data.results)) {
           for (const item of data.results) {
             applyPollPayload(item);
@@ -1576,7 +1633,7 @@ export default function App() {
         }, delayMs)
       );
     }
-  }, [isRefreshing, applyPollPayload, pollTelegramChannel]);
+  }, [isRefreshing, applyPollPayload, pollTelegramChannel, handleGeminiStatusUpdate]);
 
   function handleScrollTop() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1710,6 +1767,51 @@ export default function App() {
             onRefresh={() => void handleManualRefresh()}
           />
 
+          {/* Owner-only Red Warning Banner when ALL configured Gemini API keys failed */}
+          {isOwnerSession &&
+            geminiWarning?.allKeysFailed &&
+            (!dismissedGeminiWarningAt ||
+              (geminiWarning.failedAt ?? 0) > dismissedGeminiWarningAt) && (
+              <div
+                role="alert"
+                data-testid="owner-gemini-red-warning"
+                className="px-4 sm:px-6 py-3 bg-red-600/12 dark:bg-red-950/80 border-b border-red-500/45 text-red-800 dark:text-red-100 flex items-start justify-between gap-3"
+              >
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0 text-xs">
+                    <p className="font-semibold text-red-900 dark:text-red-100">
+                      Gemini API Warning — All keys failed
+                      {geminiWarning.lastErrorCode ? ` (${geminiWarning.lastErrorCode})` : ''}
+                    </p>
+                    <p className="mt-0.5 text-red-800/90 dark:text-red-200/90 leading-relaxed">
+                      {geminiWarning.message ||
+                        'Every configured Gemini API key hit 429 rate limit or failed. Update keys in Settings > Secrets.'}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void fetchOwnerAiStatus()}
+                    className="h-7 px-2.5 rounded-full bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold transition-colors cursor-pointer"
+                  >
+                    Recheck
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Dismiss Gemini warning"
+                    onClick={() =>
+                      setDismissedGeminiWarningAt(geminiWarning.failedAt ?? Date.now())
+                    }
+                    className="w-7 h-7 rounded-full flex items-center justify-center text-red-700 dark:text-red-300 hover:bg-red-500/15 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
           {/* Main Tab Content */}
           {activeTab === 'profile' ? (
             <ProfileView
@@ -1728,6 +1830,7 @@ export default function App() {
               lastMonitoredEventAt={lastMonitoredEventAt}
               channelsCount={channels.length}
               publishedCount={posts.length}
+              geminiWarning={isOwnerSession ? geminiWarning : null}
               onSelectAdmin={setSelectedAdminId}
               onRefreshOwner={handleRefreshOwner}
               onSignOut={handleSignOut}
@@ -1981,6 +2084,7 @@ export default function App() {
         readOnly={isReadOnly}
         onClose={() => setCommentPostId(null)}
         onApplyRevision={handleApplyRevision}
+        onAiStatusUpdate={handleGeminiStatusUpdate}
       />
 
       {/* Big Modern Composer & Pre-Publish Editor Modal */}
@@ -1992,6 +2096,7 @@ export default function App() {
         onClose={() => setComposeOpen(false)}
         onSaveDraft={handleSaveDraft}
         onPublishPost={handlePublishPost}
+        onAiStatusUpdate={handleGeminiStatusUpdate}
       />
     </div>
   );

@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertCircle,
+  AlertTriangle,
   AtSign,
   BadgeCheck,
   Bell,
@@ -26,6 +27,7 @@ import type {
   AdminGroupConfig,
   DirectMessage,
   DirectMessageReply,
+  GeminiWarningStatus,
   GroupMessage,
   PinnedMessageInfo,
   ProfileTab,
@@ -64,6 +66,7 @@ interface ProfileViewProps {
   lastMonitoredEventAt?: number | null;
   channelsCount: number;
   publishedCount: number;
+  geminiWarning?: GeminiWarningStatus | null;
   onSelectAdmin: (adminId: string | null) => void;
   onRefreshOwner: () => Promise<{ ok: boolean; error?: string }>;
   onSignOut: () => Promise<void>;
@@ -104,6 +107,7 @@ export function ProfileView({
   lastMonitoredEventAt,
   channelsCount,
   publishedCount,
+  geminiWarning,
   onSelectAdmin,
   onRefreshOwner,
   onSignOut,
@@ -573,6 +577,50 @@ export function ProfileView({
               <Radio className="w-4 h-4 text-neutral-600 dark:text-neutral-400 shrink-0" />
             </div>
           </div>
+
+          {isOwner && geminiWarning && (
+            <div
+              data-testid="profile-gemini-status-row"
+              className={`px-4 py-3.5 ${
+                geminiWarning.allKeysFailed
+                  ? 'bg-red-50/90 dark:bg-red-950/35'
+                  : ''
+              }`}
+            >
+              <span
+                className={`block text-xs ${
+                  geminiWarning.allKeysFailed
+                    ? 'font-semibold text-red-700 dark:text-red-300'
+                    : 'text-neutral-500'
+                }`}
+              >
+                Gemini AI Engine
+              </span>
+              {geminiWarning.allKeysFailed ? (
+                <div className="mt-1 flex items-start gap-2 text-xs text-red-700 dark:text-red-200">
+                  <AlertTriangle className="w-4 h-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <p className="font-semibold text-red-800 dark:text-red-200">
+                      All Gemini API keys failed
+                      {geminiWarning.lastErrorCode ? ` (${geminiWarning.lastErrorCode})` : ''}
+                    </p>
+                    <p className="mt-0.5 leading-relaxed text-red-700/90 dark:text-red-200/90">
+                      {geminiWarning.message ||
+                        'Every configured Gemini API key hit quota/rate limits or failed. Check Settings > Secrets.'}
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <p className="mt-0.5 text-sm font-medium text-neutral-950 dark:text-white">
+                  {geminiWarning.totalKeys > 0
+                    ? `${geminiWarning.activeKeys} of ${geminiWarning.totalKeys} Gemini ${
+                        geminiWarning.totalKeys === 1 ? 'key' : 'keys'
+                      } active`
+                    : 'No Gemini API keys configured'}
+                </p>
+              )}
+            </div>
+          )}
         </section>
       )}
 

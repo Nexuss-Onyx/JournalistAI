@@ -12,7 +12,7 @@ import {
   Check,
   BellOff,
 } from 'lucide-react';
-import type { NewsPost } from '../types';
+import type { GeminiWarningStatus, NewsPost } from '../types';
 import { BrandMark, ChannelAvatar } from './BrandMark';
 import { MediaAlbumGrid } from './MediaAlbumGrid';
 
@@ -26,6 +26,7 @@ interface InstagramCommentSheetProps {
     revisedAmharic: string,
     editorNote: string
   ) => void;
+  onAiStatusUpdate?: (status: GeminiWarningStatus | null | undefined) => void;
 }
 
 const QUICK_INSTRUCTIONS: {
@@ -65,6 +66,7 @@ export function InstagramCommentSheet({
   readOnly = false,
   onClose,
   onApplyRevision,
+  onAiStatusUpdate,
 }: InstagramCommentSheetProps) {
   const [instruction, setInstruction] = useState('');
   const [submitting, setSubmitting] = useState(false);
@@ -138,7 +140,9 @@ export function InstagramCommentSheet({
         revisedAmharic?: string;
         editorNote?: string;
         error?: string;
+        aiWarning?: GeminiWarningStatus | null;
       };
+      onAiStatusUpdate?.(data.aiWarning);
 
       if (!response.ok || !data.revisedAmharic) {
         setError(data.error || 'Could not apply AI adjustment.');

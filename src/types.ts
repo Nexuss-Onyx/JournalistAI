@@ -61,6 +61,18 @@ export interface PulledTelegramPost {
   timestamp: string;
 }
 
+export interface GeminiWarningStatus {
+  configured: boolean;
+  allKeysFailed: boolean;
+  totalKeys: number;
+  activeKeys: number;
+  exhaustedKeys: number;
+  lastErrorCode: number | null;
+  message: string | null;
+  failedAt: number | null;
+  lastSucceededAt?: number | null;
+}
+
 export interface TelegramPollResponse {
   ok: boolean;
   available: boolean;
@@ -73,6 +85,7 @@ export interface TelegramPollResponse {
   posts: PulledTelegramPost[];
   latestMessageId: number | null;
   fetchedAt: number;
+  aiWarning?: GeminiWarningStatus | null;
 }
 
 export interface TelegramRefreshResponse {
@@ -80,6 +93,7 @@ export interface TelegramRefreshResponse {
   refreshedAt: number;
   lastSyncedAt: string | null;
   connected: boolean;
+  aiWarning?: GeminiWarningStatus | null;
   results: TelegramPollResponse[];
 }
 

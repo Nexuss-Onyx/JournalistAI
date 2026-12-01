@@ -18,7 +18,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { ComposerSessionDraft, MediaItem } from '../types';
+import type { ComposerSessionDraft, GeminiWarningStatus, MediaItem } from '../types';
 import { MediaAlbumGrid } from './MediaAlbumGrid';
 
 interface ComposeModalProps {
@@ -29,6 +29,7 @@ interface ComposeModalProps {
   onClose: () => void;
   onSaveDraft: (draft: ComposerSessionDraft) => void;
   onPublishPost: (draft: ComposerSessionDraft) => void;
+  onAiStatusUpdate?: (status: GeminiWarningStatus | null | undefined) => void;
 }
 
 const QUICK_AI_PROMPTS = [
@@ -99,6 +100,7 @@ export function ComposeModal({
   onClose,
   onSaveDraft,
   onPublishPost,
+  onAiStatusUpdate,
 }: ComposeModalProps) {
   const [translating, setTranslating] = useState(false);
   const [adjusting, setAdjusting] = useState(false);
@@ -181,7 +183,12 @@ export function ComposeModal({
         body: JSON.stringify({ sourceText: raw }),
       });
 
-      const data = (await response.json()) as { amharicText?: string; error?: string };
+      const data = (await response.json()) as {
+        amharicText?: string;
+        error?: string;
+        aiWarning?: GeminiWarningStatus | null;
+      };
+      onAiStatusUpdate?.(data.aiWarning);
 
       if (!response.ok || !data.amharicText) {
         setError(data.error || 'Could not translate dispatch.');
@@ -222,7 +229,9 @@ export function ComposeModal({
       const data = (await response.json()) as {
         revisedAmharic?: string;
         error?: string;
+        aiWarning?: GeminiWarningStatus | null;
       };
+      onAiStatusUpdate?.(data.aiWarning);
 
       if (!response.ok || !data.revisedAmharic) {
         setError(data.error || 'Could not adjust Amharic text.');
