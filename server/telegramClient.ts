@@ -378,8 +378,10 @@ export async function getMtprotoClient(): Promise<TelegramClient | null> {
       void client.invoke(new Api.updates.GetState()).catch(() => {});
       return client;
     } catch (err) {
-      lastAuthError =
-        err instanceof Error ? err.message : 'Failed to connect Telegram MTProto client.';
+      const msg = err instanceof Error ? err.message : String(err);
+      lastAuthError = /AUTH_KEY_DUPLICATED/i.test(msg)
+        ? 'Telegram session key duplicated across connections. Please re-authenticate.'
+        : msg || 'Failed to connect Telegram MTProto client.';
       cachedClient = null;
       return null;
     } finally {
