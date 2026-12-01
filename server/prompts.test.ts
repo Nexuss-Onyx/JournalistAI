@@ -1,0 +1,54 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildAdjustmentSystemInstruction,
+  buildTranslationSystemInstruction,
+  computeLengthGuidance,
+  createBoundedTranslationCache,
+  loadEditorialPrompts,
+  sanitizeProcessedAmharic,
+} from './prompts';
+
+test('loadEditorialPrompts reads system-prompt.md and translation-transliteration.md from prompts/', () => {
+  const prompts = loadEditorialPrompts(true);
+  assert.match(prompts.systemPrompt, /translation-transliteration\.md/);
+  assert.match(prompts.systemPrompt, /ቻምፕየንስ ሊግ/);
+  assert.match(prompts.translationSkill, /Champions League/);
+  assert.match(prompts.translationSkill, /የአሸናፊዎች ውድድር/);
+  assert.match(prompts.translationSkill, /መተየብ ትግበራ ራስገዝ/);
+
+  const combined = buildTranslationSystemInstruction();
+  assert.ok(combined.includes(prompts.systemPrompt));
+  assert.ok(combined.includes(prompts.translationSkill));
+
+  const adjustPrompt = buildAdjustmentSystemInstruction();
+  assert.match(adjustPrompt, /Editorial Revision Mode/);
+});
+
+test('computeLengthGuidance scales tier by dispatch character length', () => {
+  assert.equal(computeLengthGuidance('Arsenal beat Chelsea 2-0!').tier, 'short');
+  assert.equal(computeLengthGuidance('A'.repeat(240)).tier, 'medium');
+  assert.equal(computeLengthGuidance('B'.repeat(600)).tier, 'long');
+});
+
+test('sanitizeProcessedAmharic eliminates forbidden calques and stray markdown fences', () => {
+  const dirty = '```text\nአርሰናል በየአሸናፊዎች ውድድር ጨዋታ አሸነፈ። መተየብ ትግበራ ራስገዝ\n```';
+  const clean = sanitizeProcessedAmharic(dirty);
+  assert.equal(clean, 'አርሰናል በቻምፕየንስ ሊግ ጨዋታ አሸነፈ።');
+});
+
+test('createBoundedTranslationCache evicts oldest entry when capacity is reached', () => {
+  const cache = createBoundedTranslationCache(2);
+  cache.set('First post', 'የመጀመሪያ ፖስት');
+  cache.set('Second post', 'ሁለተኛ ፖስት');
+  assert.equal(cache.size, 2);
+
+  // Access First post so Second post becomes oldest
+  assert.equal(cache.get('First post'), 'የመጀመሪያ ፖስት');
+
+  cache.set('Third post', 'ሶስተኛ ፖስት');
+  assert.equal(cache.size, 2);
+  assert.equal(cache.get('Second post'), undefined);
+  assert.equal(cache.get('First post'), 'የመጀመሪያ ፖስት');
+  assert.equal(cache.get('Third post'), 'ሶስተኛ ፖስት');
+});

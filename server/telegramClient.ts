@@ -1,0 +1,1451 @@
+import crypto from 'node:crypto';
+import { Api, TelegramClient, sessions } from 'telegram';
+import { Logger, LogLevel } from 'telegram/extensions/Logger.js';
+import { computeCheck } from 'telegram/Password.js';
+import type { MediaItem, PulledTelegramPost } from '../src/types.js';
+import { formatRelativeTimeLabel } from '../src/utils/telegramPollParser.js';
+
+const { StringSession } = sessions;
+
+function isIgnorableTypeNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const name = 'name' in err && typeof err.name === 'string' ? err.name : '';
+  const msg = 'message' in err && typeof err.message === 'string' ? err.message : '';
+  return (
+    name === 'TypeNotFoundError' ||
+    msg.includes('Could not find a matching Constructor ID for the TLObject')
+  );
+}
+
+function configureGramClient(client: TelegramClient): TelegramClient {
+  client.setLogLevel(LogLevel.NONE);
+  client.onError = async (error: Error) => {
+    if (isIgnorableTypeNotFoundError(error)) {
+      return;
+    }
+    if (error?.message && /AUTH_KEY_UNREGISTERED|SESSION_REVOKED/i.test(error.message)) {
+      lastAuthError = error.message;
+    }
+  };
+  return client;
+}
+
+export interface TelegramCredentialsStatus {
+  connected: boolean;
+  apiIdConfigured: boolean;
+  apiHashConfigured: boolean;
+  sessionConfigured: boolean;
+  activeUsername: string | null;
+  lastMonitoredEventAt: number | null;
+  error: string | null;
+}
+
+export interface MtprotoUserIdentity {
+  id: string;
+  telegramId: string;
+  username: string;
+  name: string;
+  phone?: string;
+  bio: string;
+  avatarUrl: string | null;
+  verified: boolean;
+  lastSeen: string;
+  fetchedFromTelegram: true;
+}
+
+export type TelegramDeliveryType =
+  | 'app'
+  | 'sms'
+  | 'call'
+  | 'flash_call'
+  | 'missed_call'
+  | 'fragment'
+  | 'email'
+  | 'firebase'
+  | 'other';
+
+export interface TelegramCodeDeliveryInfo {
+  isCodeViaApp: boolean;
+  deliveryType: TelegramDeliveryType;
+  deliveryLabel: string;
+  nextDeliveryType: TelegramDeliveryType | null;
+  timeoutSeconds: number;
+  codeLength: number;
+  emailPattern?: string;
+}
+
+interface PendingAuthFlow {
+  mode: 'phone' | 'qr';
+  client: TelegramClient;
+  phoneNumber: string;
+  phoneCodeHash: string;
+  isCodeViaApp: boolean;
+  stage: 'code' | 'qr' | 'password';
+  passwordHint: string;
+  createdAt: number;
+}
+
+export type TelegramUpdateNotice = {
+  channels: string[];
+  ts: number;
+};
+
+const AUTH_FLOW_TTL_MS = 10 * 60_000;
+const ENTITY_CACHE_TTL_MS = 10 * 60_000;
+const pendingAuthFlows = new Map<string, PendingAuthFlow>();
+const resolvedEntityIdToUsername = new Map<string, string>();
+type ResolvedTelegramEntity = Awaited<
+  ReturnType<(c: TelegramClient, key: string) => ReturnType<TelegramClient['getEntity']>>
+> extends (infer U)[]
+  ? U
+  : Awaited<ReturnType<TelegramClient['getEntity']>>;
+const resolvedEntityCache = new Map<
+  string,
+  { entity: ResolvedTelegramEntity; cachedAt: number }
+>();
+const updateSubscribers = new Set<(notice: TelegramUpdateNotice) => void>();
+
+let runtimeSessionString: string | null = null;
+let loggedOutManually = false;
+let cachedClient: TelegramClient | null = null;
+let connectingPromise: Promise<TelegramClient | null> | null = null;
+let lastAuthError: string | null = null;
+let cachedMeUsername: string | null = null;
+let cachedOwnerProfile: MtprotoUserIdentity | null = null;
+let lastMonitoredEventAt: number | null = null;
+let monitorAttachedClient: TelegramClient | null = null;
+
+const mediaCache = new Map<string, { buffer: Buffer; contentType: string; cachedAt: number }>();
+const MAX_MEDIA_CACHE = 60;
+
+export function subscribeTelegramUpdates(
+  listener: (notice: TelegramUpdateNotice) => void
+): () => void {
+  updateSubscribers.add(listener);
+  return () => {
+    updateSubscribers.delete(listener);
+  };
+}
+
+export function notifyTelegramChannelUpdate(channels: string[]) {
+  if (channels.length === 0 || updateSubscribers.size === 0) return;
+  const notice: TelegramUpdateNotice = { channels, ts: Date.now() };
+  lastMonitoredEventAt = notice.ts;
+  for (const listener of updateSubscribers) {
+    try {
+      listener(notice);
+    } catch {
+      // Ignore individual SSE subscriber errors
+    }
+  }
+}
+
+function setMediaCache(key: string, buffer: Buffer, contentType: string) {
+  if (mediaCache.size >= MAX_MEDIA_CACHE) {
+    const oldestKey = mediaCache.keys().next().value;
+    if (oldestKey) mediaCache.delete(oldestKey);
+  }
+  mediaCache.set(key, { buffer, contentType, cachedAt: Date.now() });
+}
+
+function cleanupExpiredAuthFlows() {
+  const now = Date.now();
+  for (const [flowId, flow] of pendingAuthFlows.entries()) {
+    if (now - flow.createdAt > AUTH_FLOW_TTL_MS) {
+      pendingAuthFlows.delete(flowId);
+      flow.client.disconnect().catch(() => {});
+    }
+  }
+}
+
+function extractPeerChannelKeys(update: unknown): string[] | null {
+  if (!update || typeof update !== 'object') return null;
+
+  const mapId = (idVal: unknown): string | null => {
+    if (idVal === null || idVal === undefined) return null;
+    const key = String(idVal);
+    return resolvedEntityIdToUsername.get(key) ?? null;
+  };
+
+  if (
+    update instanceof Api.UpdateNewChannelMessage ||
+    update instanceof Api.UpdateEditChannelMessage ||
+    update instanceof Api.UpdateNewMessage ||
+    update instanceof Api.UpdateEditMessage
+  ) {
+    const msg = update.message;
+    if (msg instanceof Api.Message && msg.peerId) {
+      if (msg.peerId instanceof Api.PeerChannel) {
+        const mapped = mapId(msg.peerId.channelId);
+        return mapped ? [mapped] : ['*'];
+      }
+      if (msg.peerId instanceof Api.PeerChat) {
+        const mapped = mapId(msg.peerId.chatId);
+        return mapped ? [mapped] : ['*'];
+      }
+      if (msg.peerId instanceof Api.PeerUser) {
+        const mapped = mapId(msg.peerId.userId);
+        return mapped ? [mapped] : ['*'];
+      }
+    }
+    return ['*'];
+  }
+
+  if (update instanceof Api.UpdateShortChatMessage) {
+    const mapped = mapId(update.chatId);
+    return mapped ? [mapped] : ['*'];
+  }
+
+  if (update instanceof Api.UpdateShortMessage) {
+    return ['*'];
+  }
+
+  return null;
+}
+
+function attachMonitoringListener(client: TelegramClient) {
+  if (monitorAttachedClient === client) return;
+  monitorAttachedClient = client;
+  client.addEventHandler((event: unknown) => {
+    const ts = Date.now();
+    lastMonitoredEventAt = ts;
+    const channels = extractPeerChannelKeys(event);
+    if (channels && channels.length > 0 && updateSubscribers.size > 0) {
+      const notice: TelegramUpdateNotice = { channels, ts };
+      for (const listener of updateSubscribers) {
+        try {
+          listener(notice);
+        } catch {
+          // Ignore individual SSE subscriber errors
+        }
+      }
+    }
+  });
+}
+
+function formatTelegramError(err: unknown, fallback: string): string {
+  const msg =
+    (err && typeof err === 'object' && 'errorMessage' in err && typeof err.errorMessage === 'string'
+      ? err.errorMessage
+      : err instanceof Error
+        ? err.message
+        : '') || '';
+
+  if (msg === 'PHONE_NUMBER_INVALID') {
+    return 'Invalid phone number. Include your country code (for example +251...).';
+  }
+  if (msg === 'PHONE_NUMBER_BANNED') {
+    return 'This Telegram phone number is restricted.';
+  }
+  if (msg === 'PHONE_CODE_INVALID') {
+    return 'The verification code is incorrect. Please check and try again.';
+  }
+  if (msg === 'PHONE_CODE_EXPIRED') {
+    return 'The verification code has expired. Tap Resend code to request a new one.';
+  }
+  if (msg === 'PASSWORD_HASH_INVALID') {
+    return 'Incorrect two-step verification password. Please try again.';
+  }
+  if (msg === 'SEND_CODE_UNAVAILABLE') {
+    return 'Telegram could not switch to an SMS or call fallback for this number. Try requesting a fresh Telegram app code or sign in with QR code.';
+  }
+  if (msg === 'AUTH_TOKEN_EXPIRED' || msg === 'AUTH_TOKEN_INVALID') {
+    return 'QR code expired. Generating a fresh code.';
+  }
+  if (msg.startsWith('FLOOD_WAIT_')) {
+    const seconds = Number.parseInt(msg.replace('FLOOD_WAIT_', ''), 10);
+    return Number.isFinite(seconds)
+      ? `Telegram rate limit reached. Please wait ${seconds} seconds before retrying.`
+      : 'Telegram rate limit reached. Please wait a moment and try again.';
+  }
+  if (msg === 'API_ID_INVALID') {
+    return 'Telegram API ID or API Hash is invalid.';
+  }
+  return msg ? `${fallback} (${msg})` : fallback;
+}
+
+export function getTelegramCredentialsPresence() {
+  const apiIdRaw = (process.env.TELEGRAM_API_ID || process.env.API_ID || '').trim();
+  const apiHash = (process.env.TELEGRAM_API_HASH || process.env.API_HASH || '').trim();
+  const envSession = (
+    process.env.TELEGRAM_SESSION ||
+    process.env.SESSION_STRING ||
+    process.env.TELEGRAM_STRING_SESSION ||
+    ''
+  ).trim();
+  const session = loggedOutManually ? '' : (runtimeSessionString || envSession).trim();
+  const apiId = Number.parseInt(apiIdRaw, 10);
+
+  return {
+    apiIdConfigured: Number.isFinite(apiId) && apiId > 0,
+    apiHashConfigured: apiHash.length > 0,
+    sessionConfigured: session.length > 0,
+    apiId,
+    apiHash,
+    session,
+  };
+}
+
+async function resetCachedMtprotoClient(staleClient?: TelegramClient | null) {
+  const target = staleClient ?? cachedClient;
+  if (cachedClient === target) {
+    cachedClient = null;
+  }
+  if (monitorAttachedClient === target) {
+    monitorAttachedClient = null;
+  }
+  resolvedEntityCache.clear();
+  if (target) {
+    await target.disconnect().catch(() => {});
+  }
+}
+
+async function resolveChannelEntityCached(
+  client: TelegramClient,
+  cleanChannel: string
+): Promise<ResolvedTelegramEntity> {
+  const key = cleanChannel.replace(/^@+/, '').trim().toLowerCase();
+  const cached = resolvedEntityCache.get(key);
+  if (cached && Date.now() - cached.cachedAt < ENTITY_CACHE_TTL_MS) {
+    return cached.entity;
+  }
+  const entity = (await withTimeout(
+    client.getEntity(cleanChannel),
+    10_000,
+    'getEntity'
+  )) as ResolvedTelegramEntity;
+  if (entity) {
+    resolvedEntityCache.set(key, { entity, cachedAt: Date.now() });
+    if (typeof entity === 'object' && 'id' in entity && entity.id !== undefined) {
+      resolvedEntityIdToUsername.set(String(entity.id), key);
+    }
+  }
+  return entity;
+}
+
+export async function getMtprotoClient(): Promise<TelegramClient | null> {
+  const creds = getTelegramCredentialsPresence();
+  if (!creds.apiIdConfigured || !creds.apiHashConfigured || !creds.sessionConfigured) {
+    return null;
+  }
+
+  if (cachedClient && cachedClient.connected) {
+    attachMonitoringListener(cachedClient);
+    return cachedClient;
+  }
+
+  if (cachedClient && !cachedClient.connected) {
+    await resetCachedMtprotoClient(cachedClient);
+  }
+
+  if (connectingPromise) {
+    return connectingPromise;
+  }
+
+  connectingPromise = (async () => {
+    try {
+      const client = new TelegramClient(
+        new StringSession(creds.session),
+        creds.apiId,
+        creds.apiHash,
+        {
+          connectionRetries: 3,
+          timeout: 12,
+          baseLogger: new Logger(LogLevel.NONE),
+        }
+      );
+      configureGramClient(client);
+      await client.connect();
+
+      const authorized = await client.isUserAuthorized();
+      if (!authorized) {
+        lastAuthError = 'Telegram session is expired or unauthorized.';
+        await client.disconnect().catch(() => {});
+        return null;
+      }
+
+      const me = await client.getMe();
+      if (me && 'username' in me && typeof me.username === 'string' && me.username) {
+        cachedMeUsername = `@${me.username.toLowerCase()}`;
+      }
+      lastAuthError = null;
+      cachedClient = client;
+      attachMonitoringListener(client);
+      // Initialize updates state so Telegram pushes live channel/group updates on this session
+      void client.invoke(new Api.updates.GetState()).catch(() => {});
+      return client;
+    } catch (err) {
+      lastAuthError =
+        err instanceof Error ? err.message : 'Failed to connect Telegram MTProto client.';
+      cachedClient = null;
+      return null;
+    } finally {
+      connectingPromise = null;
+    }
+  })();
+
+  return connectingPromise;
+}
+
+export async function getMtprotoStatus(): Promise<TelegramCredentialsStatus> {
+  const creds = getTelegramCredentialsPresence();
+  const client = await getMtprotoClient();
+
+  return {
+    connected: Boolean(client && client.connected),
+    apiIdConfigured: creds.apiIdConfigured,
+    apiHashConfigured: creds.apiHashConfigured,
+    sessionConfigured: creds.sessionConfigured,
+    activeUsername: cachedMeUsername,
+    lastMonitoredEventAt,
+    error: lastAuthError,
+  };
+}
+
+async function finalizeAuthenticatedClient(client: TelegramClient): Promise<MtprotoUserIdentity> {
+  loggedOutManually = false;
+  const stringSession = client.session as InstanceType<typeof StringSession>;
+  const rawSaved = stringSession.save();
+  const savedSession = typeof rawSaved === 'string' ? rawSaved.trim() : '';
+  if (savedSession) {
+    runtimeSessionString = savedSession;
+  }
+  if (cachedClient && cachedClient !== client) {
+    await cachedClient.disconnect().catch(() => {});
+  }
+  cachedClient = client;
+  lastAuthError = null;
+  lastMonitoredEventAt = Date.now();
+  attachMonitoringListener(client);
+
+  const me = await fetchMtprotoUserProfile('me');
+  if (!me) {
+    throw new Error('Signed in to Telegram, but could not load account profile.');
+  }
+  cachedMeUsername = me.username.startsWith('@') ? me.username : null;
+  return me;
+}
+
+function mapCodeTypeToDelivery(
+  codeType: unknown
+): { type: TelegramDeliveryType; label: string; length: number; emailPattern?: string } {
+  if (codeType instanceof Api.auth.SentCodeTypeApp) {
+    return {
+      type: 'app',
+      label: 'Telegram App (Login code message)',
+      length: codeType.length || 5,
+    };
+  }
+  if (codeType instanceof Api.auth.SentCodeTypeSms) {
+    return {
+      type: 'sms',
+      label: 'SMS text message',
+      length: codeType.length || 5,
+    };
+  }
+  if (codeType instanceof Api.auth.SentCodeTypeFragmentSms) {
+    return {
+      type: 'fragment',
+      label: 'Fragment anonymous SMS',
+      length: codeType.length || 5,
+    };
+  }
+  if (codeType instanceof Api.auth.SentCodeTypeEmailCode) {
+    return {
+      type: 'email',
+      label: 'Email verification code',
+      length: codeType.length || 6,
+      emailPattern: codeType.emailPattern,
+    };
+  }
+  if (codeType instanceof Api.auth.SentCodeTypeFirebaseSms) {
+    return {
+      type: 'firebase',
+      label: 'Telegram mobile verification',
+      length: codeType.length || 5,
+    };
+  }
+  if (codeType instanceof Api.auth.SentCodeTypeCall) {
+    return {
+      type: 'call',
+      label: 'Automated phone call',
+      length: codeType.length || 5,
+    };
+  }
+  if (codeType instanceof Api.auth.SentCodeTypeMissedCall) {
+    return {
+      type: 'missed_call',
+      label: 'Missed call verification',
+      length: codeType.length || 5,
+    };
+  }
+  if (codeType instanceof Api.auth.SentCodeTypeFlashCall) {
+    return {
+      type: 'flash_call',
+      label: 'Flash call verification',
+      length: 5,
+    };
+  }
+  return {
+    type: 'other',
+    label: 'Telegram verification',
+    length: 5,
+  };
+}
+
+function mapNextCodeType(nextType: unknown): TelegramDeliveryType | null {
+  if (!nextType) return null;
+  if (nextType instanceof Api.auth.CodeTypeSms) return 'sms';
+  if (nextType instanceof Api.auth.CodeTypeCall) return 'call';
+  if (nextType instanceof Api.auth.CodeTypeFlashCall) return 'flash_call';
+  if (nextType instanceof Api.auth.CodeTypeMissedCall) return 'missed_call';
+  if (nextType instanceof Api.auth.CodeTypeFragmentSms) return 'fragment';
+  return 'other';
+}
+
+function buildDeliveryInfo(sent: Api.auth.SentCode): TelegramCodeDeliveryInfo {
+  const mapped = mapCodeTypeToDelivery(sent.type);
+  return {
+    isCodeViaApp: mapped.type === 'app',
+    deliveryType: mapped.type,
+    deliveryLabel: mapped.label,
+    nextDeliveryType: mapNextCodeType(sent.nextType),
+    timeoutSeconds: typeof sent.timeout === 'number' && sent.timeout > 0 ? sent.timeout : 60,
+    codeLength: mapped.length,
+    emailPattern: mapped.emailPattern,
+  };
+}
+
+function createAuthTelegramClient(apiId: number, apiHash: string): TelegramClient {
+  const client = new TelegramClient(new StringSession(''), apiId, apiHash, {
+    connectionRetries: 3,
+    timeout: 15,
+    deviceModel: 'Journalist Web',
+    systemVersion: 'Linux',
+    appVersion: '1.0.0',
+    baseLogger: new Logger(LogLevel.NONE),
+  });
+  return configureGramClient(client);
+}
+
+async function invokeSendCodeWithRestart(
+  client: TelegramClient,
+  apiId: number,
+  apiHash: number | string,
+  phoneNumber: string,
+  attempt = 0
+): Promise<Api.auth.TypeSentCode> {
+  try {
+    return await client.invoke(
+      new Api.auth.SendCode({
+        phoneNumber,
+        apiId,
+        apiHash: String(apiHash),
+        settings: new Api.CodeSettings({}),
+      })
+    );
+  } catch (err) {
+    const errMsg =
+      err && typeof err === 'object' && 'errorMessage' in err && typeof err.errorMessage === 'string'
+        ? err.errorMessage
+        : '';
+    if (errMsg === 'AUTH_RESTART' && attempt < 1) {
+      return invokeSendCodeWithRestart(client, apiId, apiHash, phoneNumber, attempt + 1);
+    }
+    throw err;
+  }
+}
+
+export async function startTelegramPhoneAuth(rawPhone: string): Promise<
+  | ({
+      ok: true;
+      flowId: string;
+      phoneNumber: string;
+      stage: 'code';
+    } & TelegramCodeDeliveryInfo)
+  | { ok: true; flowId: string; phoneNumber: string; stage: 'authenticated'; user: MtprotoUserIdentity }
+  | { ok: false; error: string; statusCode?: number }
+> {
+  cleanupExpiredAuthFlows();
+
+  const creds = getTelegramCredentialsPresence();
+  if (!creds.apiIdConfigured || !creds.apiHashConfigured) {
+    return {
+      ok: false,
+      statusCode: 503,
+      error: 'TELEGRAM_API_ID and TELEGRAM_API_HASH must be configured in Secrets.',
+    };
+  }
+
+  const normalizedPhone = rawPhone.replace(/[\s()-]/g, '').trim();
+  if (!/^\+?\d{7,15}$/.test(normalizedPhone)) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: 'Enter a valid Telegram phone number with country code (e.g. +251912345678).',
+    };
+  }
+  const phoneWithPlus = normalizedPhone.startsWith('+') ? normalizedPhone : `+${normalizedPhone}`;
+
+  // Clean up any prior pending flow for this same number so no stale client lingers
+  for (const [existingId, existingFlow] of pendingAuthFlows.entries()) {
+    if (existingFlow.phoneNumber === phoneWithPlus) {
+      pendingAuthFlows.delete(existingId);
+      existingFlow.client.disconnect().catch(() => {});
+    }
+  }
+
+  const client = createAuthTelegramClient(creds.apiId, creds.apiHash);
+
+  try {
+    await client.connect();
+    const sent = await invokeSendCodeWithRestart(
+      client,
+      creds.apiId,
+      creds.apiHash,
+      phoneWithPlus
+    );
+
+    if (sent instanceof Api.auth.SentCodeSuccess) {
+      const user = await finalizeAuthenticatedClient(client);
+      const flowId = crypto.randomUUID();
+      return {
+        ok: true,
+        flowId,
+        phoneNumber: phoneWithPlus,
+        stage: 'authenticated',
+        user,
+      };
+    }
+
+    if (!(sent instanceof Api.auth.SentCode)) {
+      await client.disconnect().catch(() => {});
+      return {
+        ok: false,
+        statusCode: 400,
+        error: 'Unexpected verification response from Telegram.',
+      };
+    }
+
+    const delivery = buildDeliveryInfo(sent);
+    console.info(
+      `[telegram-auth] SendCode result: type=${delivery.deliveryType} next=${delivery.nextDeliveryType ?? 'none'} timeout=${delivery.timeoutSeconds}s`
+    );
+
+    const flowId = crypto.randomUUID();
+    pendingAuthFlows.set(flowId, {
+      mode: 'phone',
+      client,
+      phoneNumber: phoneWithPlus,
+      phoneCodeHash: sent.phoneCodeHash,
+      isCodeViaApp: delivery.isCodeViaApp,
+      stage: 'code',
+      passwordHint: '',
+      createdAt: Date.now(),
+    });
+
+    return {
+      ok: true,
+      flowId,
+      phoneNumber: phoneWithPlus,
+      stage: 'code',
+      ...delivery,
+    };
+  } catch (err) {
+    await client.disconnect().catch(() => {});
+    return {
+      ok: false,
+      statusCode: 400,
+      error: formatTelegramError(err, 'Could not send Telegram verification code'),
+    };
+  }
+}
+
+export async function resendTelegramCode(flowId: string): Promise<
+  | ({ ok: true } & TelegramCodeDeliveryInfo)
+  | { ok: false; error: string; statusCode?: number }
+> {
+  cleanupExpiredAuthFlows();
+  const flow = pendingAuthFlows.get(flowId);
+  if (!flow || flow.mode !== 'phone') {
+    return {
+      ok: false,
+      statusCode: 404,
+      error: 'Your login request expired. Please re-enter your phone number.',
+    };
+  }
+
+  try {
+    const res = await flow.client.invoke(
+      new Api.auth.ResendCode({
+        phoneNumber: flow.phoneNumber,
+        phoneCodeHash: flow.phoneCodeHash,
+      })
+    );
+    if (res instanceof Api.auth.SentCode) {
+      flow.phoneCodeHash = res.phoneCodeHash;
+      const delivery = buildDeliveryInfo(res);
+      flow.isCodeViaApp = delivery.isCodeViaApp;
+      console.info(
+        `[telegram-auth] ResendCode result: type=${delivery.deliveryType} next=${delivery.nextDeliveryType ?? 'none'} timeout=${delivery.timeoutSeconds}s`
+      );
+      return { ok: true, ...delivery };
+    }
+    return {
+      ok: true,
+      isCodeViaApp: flow.isCodeViaApp,
+      deliveryType: flow.isCodeViaApp ? 'app' : 'sms',
+      deliveryLabel: flow.isCodeViaApp ? 'Telegram App (Login code message)' : 'SMS text message',
+      nextDeliveryType: null,
+      timeoutSeconds: 60,
+      codeLength: 5,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: formatTelegramError(err, 'Could not switch code delivery method'),
+    };
+  }
+}
+
+function encodeQrLoginUrl(tokenBytes: Uint8Array | Buffer): string {
+  const base64Url = Buffer.from(tokenBytes)
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+  return `tg://login?token=${base64Url}`;
+}
+
+export async function startTelegramQrAuth(): Promise<
+  | { ok: true; flowId: string; qrUrl: string; expiresAt: number }
+  | { ok: false; error: string; statusCode?: number }
+> {
+  cleanupExpiredAuthFlows();
+
+  const creds = getTelegramCredentialsPresence();
+  if (!creds.apiIdConfigured || !creds.apiHashConfigured) {
+    return {
+      ok: false,
+      statusCode: 503,
+      error: 'TELEGRAM_API_ID and TELEGRAM_API_HASH must be configured in Secrets.',
+    };
+  }
+
+  const client = createAuthTelegramClient(creds.apiId, creds.apiHash);
+
+  try {
+    await client.connect();
+    const res = await client.invoke(
+      new Api.auth.ExportLoginToken({
+        apiId: creds.apiId,
+        apiHash: creds.apiHash,
+        exceptIds: [],
+      })
+    );
+
+    if (!(res instanceof Api.auth.LoginToken)) {
+      await client.disconnect().catch(() => {});
+      return {
+        ok: false,
+        statusCode: 400,
+        error: 'Could not initialize Telegram QR login token.',
+      };
+    }
+
+    const flowId = crypto.randomUUID();
+    pendingAuthFlows.set(flowId, {
+      mode: 'qr',
+      client,
+      phoneNumber: '',
+      phoneCodeHash: '',
+      isCodeViaApp: true,
+      stage: 'qr',
+      passwordHint: '',
+      createdAt: Date.now(),
+    });
+
+    return {
+      ok: true,
+      flowId,
+      qrUrl: encodeQrLoginUrl(res.token),
+      expiresAt: res.expires * 1000,
+    };
+  } catch (err) {
+    await client.disconnect().catch(() => {});
+    return {
+      ok: false,
+      statusCode: 400,
+      error: formatTelegramError(err, 'Could not start QR code sign-in'),
+    };
+  }
+}
+
+export async function pollTelegramQrAuth(flowId: string): Promise<
+  | { ok: true; status: 'pending'; qrUrl: string; expiresAt: number }
+  | { ok: true; status: 'authenticated'; user: MtprotoUserIdentity }
+  | { ok: true; status: 'requires_2fa'; hint: string }
+  | { ok: false; error: string; statusCode?: number }
+> {
+  cleanupExpiredAuthFlows();
+  const flow = pendingAuthFlows.get(flowId);
+  if (!flow || flow.mode !== 'qr') {
+    return {
+      ok: false,
+      statusCode: 404,
+      error: 'QR login session expired. Generate a fresh QR code.',
+    };
+  }
+
+  const creds = getTelegramCredentialsPresence();
+  if (!creds.apiIdConfigured || !creds.apiHashConfigured) {
+    return {
+      ok: false,
+      statusCode: 503,
+      error: 'Telegram API credentials are not configured.',
+    };
+  }
+
+  try {
+    const res = await flow.client.invoke(
+      new Api.auth.ExportLoginToken({
+        apiId: creds.apiId,
+        apiHash: creds.apiHash,
+        exceptIds: [],
+      })
+    );
+
+    if (res instanceof Api.auth.LoginToken) {
+      return {
+        ok: true,
+        status: 'pending',
+        qrUrl: encodeQrLoginUrl(res.token),
+        expiresAt: res.expires * 1000,
+      };
+    }
+
+    if (res instanceof Api.auth.LoginTokenMigrateTo) {
+      await flow.client._switchDC(res.dcId);
+      const migrated = await flow.client.invoke(
+        new Api.auth.ImportLoginToken({
+          token: res.token,
+        })
+      );
+      if (
+        migrated instanceof Api.auth.LoginTokenSuccess &&
+        migrated.authorization instanceof Api.auth.Authorization
+      ) {
+        pendingAuthFlows.delete(flowId);
+        const user = await finalizeAuthenticatedClient(flow.client);
+        return { ok: true, status: 'authenticated', user };
+      }
+      return {
+        ok: false,
+        statusCode: 400,
+        error: 'Could not complete Telegram DC migration for QR sign-in.',
+      };
+    }
+
+    if (
+      res instanceof Api.auth.LoginTokenSuccess &&
+      res.authorization instanceof Api.auth.Authorization
+    ) {
+      pendingAuthFlows.delete(flowId);
+      const user = await finalizeAuthenticatedClient(flow.client);
+      return { ok: true, status: 'authenticated', user };
+    }
+
+    return {
+      ok: false,
+      statusCode: 400,
+      error: 'Unexpected Telegram QR login state.',
+    };
+  } catch (err) {
+    const errCode =
+      err && typeof err === 'object' && 'errorMessage' in err && typeof err.errorMessage === 'string'
+        ? err.errorMessage
+        : '';
+
+    if (errCode === 'SESSION_PASSWORD_NEEDED') {
+      try {
+        const pwdInfo = await flow.client.invoke(new Api.account.GetPassword());
+        flow.stage = 'password';
+        flow.passwordHint = pwdInfo.hint?.trim() || '';
+        return {
+          ok: true,
+          status: 'requires_2fa',
+          hint: flow.passwordHint,
+        };
+      } catch (pwdErr) {
+        return {
+          ok: false,
+          statusCode: 400,
+          error: formatTelegramError(pwdErr, 'Two-step verification check failed'),
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      statusCode: 400,
+      error: formatTelegramError(err, 'QR sign-in check failed'),
+    };
+  }
+}
+
+export async function cancelTelegramAuthFlow(flowId: string): Promise<void> {
+  const flow = pendingAuthFlows.get(flowId);
+  if (!flow) return;
+  pendingAuthFlows.delete(flowId);
+  await flow.client.disconnect().catch(() => {});
+}
+
+export async function verifyTelegramCode(
+  flowId: string,
+  rawCode: string
+): Promise<
+  | { ok: true; status: 'authenticated'; user: MtprotoUserIdentity }
+  | { ok: true; status: 'requires_2fa'; hint: string }
+  | { ok: false; error: string; statusCode?: number }
+> {
+  cleanupExpiredAuthFlows();
+  const flow = pendingAuthFlows.get(flowId);
+  if (!flow) {
+    return {
+      ok: false,
+      statusCode: 404,
+      error: 'Your login request expired. Please re-enter your phone number.',
+    };
+  }
+
+  const cleanCode = rawCode.replace(/\s+/g, '').trim();
+  if (!/^\d{4,8}$/.test(cleanCode)) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: 'Enter the 5-digit verification code sent by Telegram.',
+    };
+  }
+
+  try {
+    const result = await flow.client.invoke(
+      new Api.auth.SignIn({
+        phoneNumber: flow.phoneNumber,
+        phoneCodeHash: flow.phoneCodeHash,
+        phoneCode: cleanCode,
+      })
+    );
+
+    if (result instanceof Api.auth.AuthorizationSignUpRequired) {
+      return {
+        ok: false,
+        statusCode: 400,
+        error: 'No existing Telegram account is registered to this phone number.',
+      };
+    }
+
+    pendingAuthFlows.delete(flowId);
+    const user = await finalizeAuthenticatedClient(flow.client);
+    return { ok: true, status: 'authenticated', user };
+  } catch (err) {
+    const errCode =
+      err && typeof err === 'object' && 'errorMessage' in err && typeof err.errorMessage === 'string'
+        ? err.errorMessage
+        : '';
+
+    if (errCode === 'SESSION_PASSWORD_NEEDED') {
+      try {
+        const pwdInfo = await flow.client.invoke(new Api.account.GetPassword());
+        flow.stage = 'password';
+        flow.passwordHint = pwdInfo.hint?.trim() || '';
+        return {
+          ok: true,
+          status: 'requires_2fa',
+          hint: flow.passwordHint,
+        };
+      } catch (pwdErr) {
+        return {
+          ok: false,
+          statusCode: 400,
+          error: formatTelegramError(pwdErr, 'Two-step verification check failed'),
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      statusCode: 400,
+      error: formatTelegramError(err, 'Verification code check failed'),
+    };
+  }
+}
+
+export async function verifyTelegram2FA(
+  flowId: string,
+  password: string
+): Promise<
+  | { ok: true; status: 'authenticated'; user: MtprotoUserIdentity }
+  | { ok: false; error: string; statusCode?: number }
+> {
+  cleanupExpiredAuthFlows();
+  const flow = pendingAuthFlows.get(flowId);
+  if (!flow) {
+    return {
+      ok: false,
+      statusCode: 404,
+      error: 'Your login session expired. Please sign in again.',
+    };
+  }
+
+  if (!password) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: 'Enter your Telegram two-step verification password.',
+    };
+  }
+
+  try {
+    const passwordSrpResult = await flow.client.invoke(new Api.account.GetPassword());
+    const passwordSrpCheck = await computeCheck(passwordSrpResult, password);
+    await flow.client.invoke(
+      new Api.auth.CheckPassword({
+        password: passwordSrpCheck,
+      })
+    );
+
+    pendingAuthFlows.delete(flowId);
+    const user = await finalizeAuthenticatedClient(flow.client);
+    return { ok: true, status: 'authenticated', user };
+  } catch (err) {
+    return {
+      ok: false,
+      statusCode: 400,
+      error: formatTelegramError(err, 'Two-step verification failed'),
+    };
+  }
+}
+
+export async function logoutTelegramSession(): Promise<void> {
+  for (const [flowId, flow] of pendingAuthFlows.entries()) {
+    pendingAuthFlows.delete(flowId);
+    await flow.client.disconnect().catch(() => {});
+  }
+
+  const envSession = (process.env.TELEGRAM_SESSION || process.env.SESSION_STRING || '').trim();
+  const usingEnvSession =
+    Boolean(envSession) && (!runtimeSessionString || runtimeSessionString === envSession);
+
+  if (cachedClient) {
+    // Only revoke the session on Telegram if it was created interactively in this runtime
+    // so an env-configured SESSION_STRING remains reusable across server restarts.
+    if (!usingEnvSession) {
+      await cachedClient.invoke(new Api.auth.LogOut()).catch(() => {});
+    }
+    await cachedClient.disconnect().catch(() => {});
+  }
+
+  loggedOutManually = true;
+  cachedClient = null;
+  monitorAttachedClient = null;
+  runtimeSessionString = null;
+  cachedMeUsername = null;
+  cachedOwnerProfile = null;
+  lastAuthError = null;
+  lastMonitoredEventAt = null;
+  mediaCache.clear();
+}
+
+function extractEntityDetails(entity: unknown, fallbackUsername: string) {
+  const cleanFallback = fallbackUsername.replace(/^@+/, '').toLowerCase();
+  if (entity instanceof Api.Channel) {
+    const handle = entity.username ? `@${entity.username.toLowerCase()}` : `@${cleanFallback}`;
+    return {
+      channelId: `ch-${(entity.username || cleanFallback).toLowerCase()}`,
+      channelName: entity.title || cleanFallback,
+      channelHandle: handle,
+      verified: Boolean(entity.verified),
+    };
+  }
+  if (entity instanceof Api.Chat) {
+    return {
+      channelId: `ch-${cleanFallback}`,
+      channelName: entity.title || cleanFallback,
+      channelHandle: `@${cleanFallback}`,
+      verified: false,
+    };
+  }
+  if (entity instanceof Api.User) {
+    const fullName = [entity.firstName, entity.lastName].filter(Boolean).join(' ').trim();
+    const handle = entity.username ? `@${entity.username.toLowerCase()}` : `@${cleanFallback}`;
+    return {
+      channelId: `ch-${(entity.username || cleanFallback).toLowerCase()}`,
+      channelName: fullName || cleanFallback,
+      channelHandle: handle,
+      verified: Boolean(entity.verified),
+    };
+  }
+
+  return {
+    channelId: `ch-${cleanFallback}`,
+    channelName: cleanFallback,
+    channelHandle: `@${cleanFallback}`,
+    verified: false,
+  };
+}
+
+async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function isTransientConnectionError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const msg = 'message' in err && typeof err.message === 'string' ? err.message : '';
+  return /timed out|timeout|not connected|disconnect|connection|closed|ECONNRESET|ETIMEDOUT/i.test(
+    msg
+  );
+}
+
+export async function fetchMtprotoOriginalMessages(
+  channelUsername: string,
+  limit = 25
+): Promise<{
+  ok: true;
+  channelId: string;
+  channelName: string;
+  channelHandle: string;
+  verified: boolean;
+  posts: PulledTelegramPost[];
+  latestMessageId: number | null;
+} | null> {
+  const cleanChannel = channelUsername.replace(/^@+/, '').trim();
+  const cleanLower = cleanChannel.toLowerCase();
+
+  let client = await getMtprotoClient();
+  if (!client) return null;
+
+  let entity: Awaited<ReturnType<typeof resolveChannelEntityCached>>;
+  try {
+    entity = await resolveChannelEntityCached(client, cleanChannel);
+  } catch (err) {
+    resolvedEntityCache.delete(cleanLower);
+    if (!isTransientConnectionError(err)) {
+      throw err;
+    }
+    await resetCachedMtprotoClient(client);
+    client = await getMtprotoClient();
+    if (!client) return null;
+    entity = await resolveChannelEntityCached(client, cleanChannel);
+  }
+
+  const details = extractEntityDetails(entity, cleanChannel);
+
+  let messages: Api.Message[] = [];
+  const attemptLimits = Array.from(new Set([limit, Math.min(limit, 8), Math.min(limit, 3), 1]));
+  let loaded = false;
+
+  const tryFetchMessages = async (activeClient: TelegramClient) => {
+    for (const batchLimit of attemptLimits) {
+      try {
+        messages = await withTimeout(
+          activeClient.getMessages(entity, { limit: batchLimit }),
+          10_000,
+          'getMessages'
+        );
+        loaded = true;
+        return;
+      } catch (err) {
+        if (isIgnorableTypeNotFoundError(err)) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    // If every batch size failed due to an unknown TL constructor in a single recent message,
+    // probe messages one-by-one with addOffset so unparseable entries are skipped cleanly.
+    const recovered: Api.Message[] = [];
+    const maxScan = Math.min(limit, 15);
+    for (let offset = 0; offset < maxScan; offset += 1) {
+      try {
+        const single = await withTimeout(
+          activeClient.getMessages(entity, { limit: 1, addOffset: offset }),
+          6_000,
+          'getMessagesSingle'
+        );
+        if (single.length === 0) {
+          break;
+        }
+        for (const item of single) {
+          if (item instanceof Api.Message) {
+            recovered.push(item);
+          }
+        }
+        loaded = true;
+      } catch (err) {
+        if (isIgnorableTypeNotFoundError(err)) {
+          continue;
+        }
+        throw err;
+      }
+    }
+    if (recovered.length > 0) {
+      messages = recovered;
+    }
+  };
+
+  try {
+    await tryFetchMessages(client);
+  } catch (err) {
+    resolvedEntityCache.delete(cleanLower);
+    if (!isTransientConnectionError(err)) {
+      throw err;
+    }
+    await resetCachedMtprotoClient(client);
+    client = await getMtprotoClient();
+    if (!client) return null;
+    entity = await resolveChannelEntityCached(client, cleanChannel);
+    await tryFetchMessages(client);
+  }
+
+  if (!loaded) {
+    return null;
+  }
+
+  const now = Date.now();
+  const posts: PulledTelegramPost[] = [];
+
+  for (const msg of messages) {
+    if (!(msg instanceof Api.Message)) continue;
+    // Only original posts from the target source: exclude forwarded messages
+    if (msg.fwdFrom) continue;
+
+    const text = (msg.message || '').trim();
+    const mediaItems: MediaItem[] = [];
+
+    if (msg.media instanceof Api.MessageMediaPhoto) {
+      mediaItems.push({
+        id: `tg-mt-m-${msg.id}`,
+        url: `/api/telegram/mtproto-media?channel=${encodeURIComponent(cleanChannel)}&msgId=${msg.id}`,
+        type: 'image',
+        alt: `${details.channelName} photo`,
+      });
+    } else if (
+      msg.media instanceof Api.MessageMediaDocument &&
+      msg.media.document instanceof Api.Document &&
+      msg.media.document.mimeType?.startsWith('image/')
+    ) {
+      mediaItems.push({
+        id: `tg-mt-d-${msg.id}`,
+        url: `/api/telegram/mtproto-media?channel=${encodeURIComponent(cleanChannel)}&msgId=${msg.id}`,
+        type: 'image',
+        alt: `${details.channelName} media`,
+      });
+    }
+
+    if (!text && mediaItems.length === 0) continue;
+
+    const postedAtMs = (msg.date || Math.floor(now / 1000)) * 1000;
+    posts.push({
+      id: `tg-${cleanChannel.toLowerCase()}-${msg.id}`,
+      messageId: msg.id,
+      channelId: details.channelId,
+      channelName: details.channelName,
+      channelHandle: details.channelHandle,
+      verified: details.verified,
+      text,
+      mediaItems,
+      postedAtMs,
+      timestamp: formatRelativeTimeLabel(postedAtMs, now),
+    });
+  }
+
+  posts.sort((a, b) => b.messageId - a.messageId);
+
+  return {
+    ok: true,
+    channelId: details.channelId,
+    channelName: details.channelName,
+    channelHandle: details.channelHandle,
+    verified: details.verified,
+    posts,
+    latestMessageId: posts.length > 0 ? posts[0].messageId : null,
+  };
+}
+
+export async function downloadMtprotoMessageMedia(
+  channelUsername: string,
+  msgId: number
+): Promise<{ buffer: Buffer; contentType: string } | null> {
+  const cacheKey = `msg:${channelUsername.toLowerCase()}:${msgId}`;
+  const cached = mediaCache.get(cacheKey);
+  if (cached) {
+    return { buffer: cached.buffer, contentType: cached.contentType };
+  }
+
+  const client = await getMtprotoClient();
+  if (!client) return null;
+
+  const cleanChannel = channelUsername.replace(/^@+/, '').trim();
+  const entity = await client.getEntity(cleanChannel);
+  const messages = await client.getMessages(entity, { ids: [msgId] });
+  const msg = messages[0];
+  if (!(msg instanceof Api.Message) || !msg.media) return null;
+
+  const downloaded = await client.downloadMedia(msg, {});
+  if (!downloaded) return null;
+  const buffer = Buffer.isBuffer(downloaded) ? downloaded : Buffer.from(downloaded);
+  if (buffer.length === 0) return null;
+
+  const contentType = 'image/jpeg';
+  setMediaCache(cacheKey, buffer, contentType);
+  return { buffer, contentType };
+}
+
+export async function fetchMtprotoUserProfile(
+  targetUsername: string
+): Promise<MtprotoUserIdentity | null> {
+  const isMe = targetUsername === 'me';
+
+  async function resolveEntity(client: TelegramClient): Promise<Api.User | null> {
+    if (isMe) {
+      const meEntity = await client.getMe().catch(() => null);
+      if (meEntity instanceof Api.User) {
+        return meEntity;
+      }
+      const users = await client
+        .invoke(new Api.users.GetUsers({ id: [new Api.InputUserSelf()] }))
+        .catch(() => []);
+      const first = Array.isArray(users) ? users[0] : null;
+      return first instanceof Api.User ? first : null;
+    }
+    const entity = await client
+      .getEntity(targetUsername.replace(/^@+/, '').trim())
+      .catch(() => null);
+    return entity instanceof Api.User ? entity : null;
+  }
+
+  let client = await getMtprotoClient();
+  if (!client) {
+    return isMe ? cachedOwnerProfile : null;
+  }
+
+  let entity = await resolveEntity(client);
+
+  if (!entity && isMe) {
+    // Retry once with a fresh MTProto connection if the cached socket went stale
+    if (cachedClient === client) {
+      cachedClient = null;
+      await client.disconnect().catch(() => {});
+    }
+    client = await getMtprotoClient();
+    if (client) {
+      entity = await resolveEntity(client);
+    }
+  }
+
+  if (!client || !entity) {
+    return isMe ? cachedOwnerProfile : null;
+  }
+
+  let bio = '';
+  try {
+    const full = await client.invoke(new Api.users.GetFullUser({ id: entity }));
+    bio = full.fullUser?.about?.trim() || '';
+  } catch {
+    bio = isMe && cachedOwnerProfile ? cachedOwnerProfile.bio : '';
+  }
+
+  const fullName = [entity.firstName, entity.lastName].filter(Boolean).join(' ').trim();
+  const rawUsername = entity.username?.trim() || '';
+  const phoneDisplay = entity.phone ? `+${entity.phone.replace(/^\+/, '')}` : undefined;
+  const displayHandle = rawUsername
+    ? `@${rawUsername.toLowerCase()}`
+    : isMe
+      ? phoneDisplay || `id:${String(entity.id)}`
+      : `@${targetUsername.replace(/^@+/, '').toLowerCase()}`;
+
+  let lastSeen = 'last seen recently';
+  if (isMe || entity.status instanceof Api.UserStatusOnline) {
+    lastSeen = 'online';
+  } else if (entity.status instanceof Api.UserStatusOffline && entity.status.wasOnline) {
+    const diffMin = Math.max(
+      1,
+      Math.floor((Date.now() - entity.status.wasOnline * 1000) / 60_000)
+    );
+    lastSeen =
+      diffMin < 60
+        ? `last seen ${diffMin}m ago`
+        : diffMin < 1440
+          ? `last seen ${Math.floor(diffMin / 60)}h ago`
+          : 'last seen recently';
+  }
+
+  const hasPhoto = Boolean(entity.photo && !(entity.photo instanceof Api.UserProfilePhotoEmpty));
+  const avatarTarget = isMe
+    ? 'me'
+    : (rawUsername || targetUsername.replace(/^@+/, '')).toLowerCase();
+  const avatarUrl = hasPhoto
+    ? `/api/telegram/mtproto-avatar?target=${encodeURIComponent(avatarTarget)}&v=${entity.photo instanceof Api.UserProfilePhoto ? String(entity.photo.photoId) : '1'}`
+    : null;
+
+  const cleanFallbackName = rawUsername || phoneDisplay || 'Telegram User';
+
+  const profile: MtprotoUserIdentity = {
+    id: isMe ? 'owner-primary' : `admin-${(rawUsername || targetUsername.replace(/^@+/, '')).toLowerCase()}`,
+    telegramId: String(entity.id),
+    username: displayHandle,
+    name: fullName || cleanFallbackName,
+    phone: phoneDisplay,
+    bio,
+    avatarUrl,
+    verified: Boolean(entity.verified),
+    lastSeen,
+    fetchedFromTelegram: true,
+  };
+
+  if (isMe) {
+    cachedOwnerProfile = profile;
+  }
+
+  return profile;
+}
+
+export async function downloadMtprotoProfilePhoto(
+  target: string
+): Promise<{ buffer: Buffer; contentType: string } | null> {
+  const cacheKey = `pfp:${target.toLowerCase()}`;
+  const cached = mediaCache.get(cacheKey);
+  if (cached && Date.now() - cached.cachedAt < 5 * 60_000) {
+    return { buffer: cached.buffer, contentType: cached.contentType };
+  }
+
+  const client = await getMtprotoClient();
+  if (!client) return null;
+
+  const entity =
+    target === 'me'
+      ? await client.getMe()
+      : await client.getEntity(target.replace(/^@+/, '').trim());
+  if (!entity) return null;
+
+  const downloaded = await client.downloadProfilePhoto(entity, { isBig: true });
+  if (!downloaded) return null;
+  const buffer = Buffer.isBuffer(downloaded) ? downloaded : Buffer.from(downloaded);
+  if (buffer.length === 0) return null;
+
+  const contentType = 'image/jpeg';
+  setMediaCache(cacheKey, buffer, contentType);
+  return { buffer, contentType };
+}

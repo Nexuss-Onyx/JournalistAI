@@ -1,0 +1,432 @@
+import type { MediaItem, NewsPost, PulledTelegramPost, TelegramChannel } from '../types.js';
+import { formatChannelTitle } from './feedLogic.js';
+
+export function getPollTargetUsernames(channels: TelegramChannel[]): string[] {
+  const targets: string[] = [];
+  const seen = new Set<string>();
+
+  for (const ch of channels) {
+    if (!ch.active) continue;
+    const clean = ch.handle.replace(/^@+/, '').trim().toLowerCase();
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    targets.push(clean);
+  }
+
+  return targets;
+}
+
+export function normalizeChannelHandles(inputs: string[], maxCount = 20): string[] {
+  const result: string[] = [];
+  const seen = new Set<string>();
+
+  for (const raw of inputs) {
+    if (typeof raw !== 'string') continue;
+    const clean = raw
+      .replace(/^https?:\/\/(www\.)?(t\.me|telegram\.me)\/(s\/)?/i, '')
+      .replace(/^@+/, '')
+      .replace(/\/+.*$/, '')
+      .trim()
+      .toLowerCase();
+    if (!/^[a-z][a-z0-9_]{3,31}$/i.test(clean) || seen.has(clean)) continue;
+    seen.add(clean);
+    result.push(clean);
+    if (result.length >= maxCount) break;
+  }
+
+  return result;
+}
+
+export const QUICK_POLL_DELAYS_MS = [5_000, 10_000, 15_000] as const;
+
+export function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&#039;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/&#(\d+);/g, (_m, dec) => {
+      const code = Number(dec);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : '';
+    })
+    .trim();
+}
+
+export function formatRelativeTimeLabel(timestampMs: number, now = Date.now()): string {
+  if (!Number.isFinite(timestampMs) || timestampMs <= 0) return 'now';
+  const diffSec = Math.max(0, Math.floor((now - timestampMs) / 1000));
+  if (diffSec < 60) return 'now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h`;
+  const diffDays = Math.floor(diffHr / 24);
+  return `${diffDays}d`;
+}
+
+function extractDivInnerHtml(source: string, classSubstring: string): string | null {
+  const openRegex = new RegExp(`<div[^>]*class="[^"]*${classSubstring}[^"]*"[^>]*>`, 'i');
+  const match = openRegex.exec(source);
+  if (!match) return null;
+
+  const contentStart = match.index + match[0].length;
+  let depth = 1;
+  const tagRegex = /<\/?div\b[^>]*>/gi;
+  tagRegex.lastIndex = contentStart;
+
+  let tagMatch: RegExpExecArray | null;
+  while ((tagMatch = tagRegex.exec(source)) !== null) {
+    if (tagMatch[0].startsWith('</')) {
+      depth -= 1;
+      if (depth === 0) {
+        return source.slice(contentStart, tagMatch.index);
+      }
+    } else {
+      depth += 1;
+    }
+  }
+
+  return source.slice(contentStart);
+}
+
+function htmlMessageTextToPlain(rawHtml: string): string {
+  const withBreaks = rawHtml
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<\/(p|blockquote|pre|li)>/gi, '\n');
+  const stripped = withBreaks.replace(/<[^>]+>/g, '');
+  return decodeHtmlEntities(stripped).replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function toProxiedTelegramMediaUrl(rawUrl: string): string {
+  const cleaned = decodeHtmlEntities(rawUrl).replace(/^\/\//, 'https://');
+  if (!/^https?:\/\//i.test(cleaned)) return cleaned;
+  return `/api/telegram/avatar?url=${encodeURIComponent(cleaned)}`;
+}
+
+export interface ParsedTelegramChannelPage {
+  channelId: string;
+  channelName: string;
+  channelHandle: string;
+  verified: boolean;
+  posts: PulledTelegramPost[];
+  latestMessageId: number | null;
+}
+
+export function parseTelegramChannelHtml(
+  html: string,
+  channelUsername: string,
+  now = Date.now()
+): ParsedTelegramChannelPage {
+  const cleanChannel = channelUsername.replace(/^@+/, '').trim().toLowerCase();
+  const channelId = `ch-${cleanChannel}`;
+  const channelHandle = `@${cleanChannel}`;
+
+  // Channel header title & verification
+  const headerTitleHtml = extractDivInnerHtml(html, 'tgme_channel_info_header_title');
+  const ogTitle = html.match(
+    /<meta\s+property=["']og:title["']\s+content=["']([^"']+)["']/i
+  )?.[1];
+  const rawChannelTitle = headerTitleHtml
+    ? decodeHtmlEntities(headerTitleHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '))
+    : ogTitle
+      ? decodeHtmlEntities(ogTitle)
+      : formatChannelTitle(cleanChannel);
+
+  const verified =
+    Boolean(headerTitleHtml && /verified-icon/i.test(headerTitleHtml)) ||
+    /[✓✔☑]/.test(rawChannelTitle);
+
+  const channelName =
+    rawChannelTitle
+      .replace(/[✓✔☑]/g, '')
+      .replace(/^Telegram:\s*View\s*@\S+/i, '')
+      .replace(/\s+/g, ' ')
+      .trim() || formatChannelTitle(cleanChannel);
+
+  const messageChunks = html.split('<div class="tgme_widget_message_wrap');
+  const posts: PulledTelegramPost[] = [];
+  const seenIds = new Set<number>();
+
+  for (let i = 1; i < messageChunks.length; i += 1) {
+    const chunk = messageChunks[i];
+
+    // Skip Telegram service messages (pinned notifications, channel created, etc.)
+    if (/\bservice_message\b/i.test(chunk)) {
+      continue;
+    }
+
+    // Keep ONLY original posts from the channel: exclude forwarded messages
+    if (/tgme_widget_message_forwarded_from/i.test(chunk)) {
+      continue;
+    }
+
+    const postMatch = chunk.match(/data-post="([^/"]+)\/(\d+)"/i);
+    if (!postMatch) continue;
+
+    const messageId = Number.parseInt(postMatch[2], 10);
+    if (!Number.isFinite(messageId) || seenIds.has(messageId)) {
+      continue;
+    }
+
+    const textHtml = extractDivInnerHtml(chunk, 'tgme_widget_message_text');
+    const text = textHtml ? htmlMessageTextToPlain(textHtml) : '';
+
+    const mediaItems: MediaItem[] = [];
+    const seenUrls = new Set<string>();
+
+    const photoRegex =
+      /class="[^"]*tgme_widget_message_photo_wrap[^"]*"[^>]*style="[^"]*background-image:\s*url\(['"]?([^'")]+)['"]?\)/gi;
+    let photoMatch: RegExpExecArray | null;
+    while ((photoMatch = photoRegex.exec(chunk)) !== null) {
+      const url = photoMatch[1];
+      if (url && !seenUrls.has(url)) {
+        seenUrls.add(url);
+        mediaItems.push({
+          id: `tg-m-${messageId}-${mediaItems.length + 1}`,
+          url: toProxiedTelegramMediaUrl(url),
+          type: 'image',
+          alt: `${channelName} post media`,
+        });
+      }
+    }
+
+    const videoThumbRegex =
+      /class="[^"]*tgme_widget_message_video_thumb[^"]*"[^>]*style="[^"]*background-image:\s*url\(['"]?([^'")]+)['"]?\)/gi;
+    let videoMatch: RegExpExecArray | null;
+    while ((videoMatch = videoThumbRegex.exec(chunk)) !== null) {
+      const url = videoMatch[1];
+      if (url && !seenUrls.has(url)) {
+        seenUrls.add(url);
+        mediaItems.push({
+          id: `tg-v-${messageId}-${mediaItems.length + 1}`,
+          url: toProxiedTelegramMediaUrl(url),
+          type: 'image',
+          alt: `${channelName} video preview`,
+        });
+      }
+    }
+
+    if (!text && mediaItems.length === 0) {
+      continue;
+    }
+
+    const timeMatch = chunk.match(/<time[^>]+datetime="([^"]+)"/i);
+    const parsedTime = timeMatch ? Date.parse(timeMatch[1]) : NaN;
+    const postedAtMs = Number.isFinite(parsedTime) ? parsedTime : now;
+
+    seenIds.add(messageId);
+    posts.push({
+      id: `tg-${cleanChannel}-${messageId}`,
+      messageId,
+      channelId,
+      channelName,
+      channelHandle,
+      verified,
+      text,
+      mediaItems,
+      postedAtMs,
+      timestamp: formatRelativeTimeLabel(postedAtMs, now),
+    });
+  }
+
+  posts.sort((a, b) => b.messageId - a.messageId);
+
+  return {
+    channelId,
+    channelName,
+    channelHandle,
+    verified,
+    posts,
+    latestMessageId: posts.length > 0 ? posts[0].messageId : null,
+  };
+}
+
+export function pulledPostToNewsPost(
+  pulled: PulledTelegramPost,
+  now = Date.now()
+): NewsPost {
+  const isProcessed = Boolean(pulled.processed || pulled.processedText?.trim());
+  const processedBody = isProcessed ? (pulled.processedText ?? pulled.text).trim() : '';
+
+  return {
+    id: pulled.id,
+    channelId: pulled.channelId,
+    sourceName: pulled.channelName,
+    sourceHandle: pulled.channelHandle,
+    verified: pulled.verified,
+    timestamp: pulled.postedAtMs ? formatRelativeTimeLabel(pulled.postedAtMs, now) : pulled.timestamp,
+    amharicText: processedBody,
+    originalText: isProcessed ? '' : pulled.text,
+    mediaItems: pulled.mediaItems.length > 0 ? pulled.mediaItems : undefined,
+    upCount: 0,
+    downCount: 0,
+    vote: null,
+    bookmarked: false,
+    viewsCount: 0,
+    viewed: false,
+    comments: [],
+    adjusted: false,
+    telegramMessageId: pulled.messageId,
+    rawPulled: !isProcessed,
+    postedAtMs: pulled.postedAtMs,
+  };
+}
+
+function areMediaListsEqual(a?: MediaItem[], b?: MediaItem[]): boolean {
+  const listA = a ?? [];
+  const listB = b ?? [];
+  if (listA.length !== listB.length) return false;
+  return listA.every((item, idx) => item.url === listB[idx]?.url);
+}
+
+export function applyPolledMessages(params: {
+  existingPosts: NewsPost[];
+  pendingPosts: NewsPost[];
+  incoming: PulledTelegramPost[];
+  isScrolledDown: boolean;
+  now?: number;
+}): {
+  posts: NewsPost[];
+  pendingPosts: NewsPost[];
+  addedCount: number;
+} {
+  const now = params.now ?? Date.now();
+  const existingById = new Map<string, NewsPost>();
+  for (const post of params.existingPosts) {
+    existingById.set(post.id, post);
+  }
+  const pendingById = new Map<string, NewsPost>();
+  for (const post of params.pendingPosts) {
+    pendingById.set(post.id, post);
+  }
+
+  const incomingOrdered = [...params.incoming].sort((a, b) => b.messageId - a.messageId);
+  const freshOrUpdated: NewsPost[] = [];
+  const updatedIds = new Set<string>();
+
+  for (const item of incomingOrdered) {
+    const existing = existingById.get(item.id);
+    const pending = pendingById.get(item.id);
+
+    if (!existing && !pending) {
+      freshOrUpdated.push(pulledPostToNewsPost(item, now));
+      continue;
+    }
+
+    const base = pending ?? existing!;
+    const isProcessedIncoming = Boolean(item.processed || item.processedText?.trim());
+    const nextProcessedBody = isProcessedIncoming
+      ? (item.processedText ?? item.text).trim()
+      : '';
+
+    const needsUpgradeFromRaw =
+      isProcessedIncoming && (Boolean(base.rawPulled) || !base.amharicText.trim());
+    const textChanged = isProcessedIncoming
+      ? !base.adjusted && base.amharicText !== nextProcessedBody
+      : base.originalText !== item.text;
+    const mediaChanged = !areMediaListsEqual(base.mediaItems, item.mediaItems);
+
+    if (needsUpgradeFromRaw || textChanged || mediaChanged) {
+      updatedIds.add(item.id);
+      freshOrUpdated.push({
+        ...base,
+        sourceName: item.channelName,
+        verified: item.verified,
+        amharicText: isProcessedIncoming
+          ? base.adjusted && !needsUpgradeFromRaw
+            ? base.amharicText
+            : nextProcessedBody
+          : base.amharicText,
+        originalText: isProcessedIncoming ? '' : item.text,
+        rawPulled: isProcessedIncoming ? false : base.rawPulled,
+        mediaItems: item.mediaItems.length > 0 ? item.mediaItems : undefined,
+        timestamp: item.postedAtMs
+          ? formatRelativeTimeLabel(item.postedAtMs, now)
+          : item.timestamp,
+        postedAtMs: item.postedAtMs,
+      });
+    }
+  }
+
+  const refreshTimestamp = (post: NewsPost): { post: NewsPost; changed: boolean } => {
+    if (!post.postedAtMs) return { post, changed: false };
+    const nextTs = formatRelativeTimeLabel(post.postedAtMs, now);
+    if (nextTs === post.timestamp) return { post, changed: false };
+    return { post: { ...post, timestamp: nextTs }, changed: true };
+  };
+
+  if (freshOrUpdated.length === 0) {
+    let anyTimestampChanged = false;
+    const refreshedExisting = params.existingPosts.map((p) => {
+      const res = refreshTimestamp(p);
+      if (res.changed) anyTimestampChanged = true;
+      return res.post;
+    });
+    const refreshedPending = params.pendingPosts.map((p) => {
+      const res = refreshTimestamp(p);
+      if (res.changed) anyTimestampChanged = true;
+      return res.post;
+    });
+    return {
+      posts: anyTimestampChanged ? refreshedExisting : params.existingPosts,
+      pendingPosts: anyTimestampChanged ? refreshedPending : params.pendingPosts,
+      addedCount: 0,
+    };
+  }
+
+  if (params.isScrolledDown) {
+    const remainingPending = params.pendingPosts
+      .filter((p) => !updatedIds.has(p.id))
+      .map((p) => refreshTimestamp(p).post);
+    const remainingExisting = params.existingPosts
+      .filter((p) => !updatedIds.has(p.id))
+      .map((p) => refreshTimestamp(p).post);
+    return {
+      posts: remainingExisting,
+      pendingPosts: [...freshOrUpdated, ...remainingPending],
+      addedCount: freshOrUpdated.length,
+    };
+  }
+
+  const remainingExisting = params.existingPosts
+    .filter((p) => !updatedIds.has(p.id))
+    .map((p) => refreshTimestamp(p).post);
+  const mergedPending = params.pendingPosts
+    .filter((p) => !updatedIds.has(p.id))
+    .map((p) => refreshTimestamp(p).post);
+  return {
+    posts: [...freshOrUpdated, ...mergedPending, ...remainingExisting],
+    pendingPosts: [],
+    addedCount: freshOrUpdated.length,
+  };
+}
+
+export function shouldTriggerImmediatePoll(
+  lastPollAtMs: number,
+  now = Date.now(),
+  minGapMs = 3000
+): boolean {
+  if (!Number.isFinite(lastPollAtMs) || lastPollAtMs <= 0) return true;
+  return now - lastPollAtMs >= minGapMs;
+}
+
+export function flushPendingPosts(
+  existingPosts: NewsPost[],
+  pendingPosts: NewsPost[]
+): { posts: NewsPost[]; pendingPosts: NewsPost[] } {
+  if (pendingPosts.length === 0) {
+    return { posts: existingPosts, pendingPosts: [] };
+  }
+  const pendingIds = new Set(pendingPosts.map((p) => p.id));
+  const filteredExisting = existingPosts.filter((p) => !pendingIds.has(p.id));
+  return {
+    posts: [...pendingPosts, ...filteredExisting],
+    pendingPosts: [],
+  };
+}

@@ -1,0 +1,218 @@
+export type PostCategory = 'All' | 'World' | 'Tech' | 'Economy' | 'Culture';
+
+export type NavTab = 'feed' | 'explore' | 'drafts' | 'sources' | 'profile';
+
+export type ExploreFilter = 'liked' | 'disliked' | 'bookmarked' | null;
+
+export type VoteState = 'up' | 'down' | null;
+
+export interface MediaItem {
+  id: string;
+  url: string;
+  type: 'image' | 'video';
+  alt?: string;
+}
+
+export interface AdjustmentComment {
+  id: string;
+  author: 'user' | 'ai';
+  text: string;
+  timestamp: string;
+  revisedSnapshot?: string;
+}
+
+export interface NewsPost {
+  id: string;
+  channelId: string;
+  sourceName: string;
+  sourceHandle: string;
+  verified: boolean;
+  forwardedFrom?: string;
+  category?: Exclude<PostCategory, 'All'>;
+  timestamp: string;
+  amharicText: string;
+  originalText: string;
+  mediaItems?: MediaItem[];
+  upCount: number;
+  downCount: number;
+  vote: VoteState;
+  bookmarked: boolean;
+  viewsCount: number;
+  viewed: boolean;
+  comments: AdjustmentComment[];
+  adjusted: boolean;
+  telegramMessageId?: number;
+  rawPulled?: boolean;
+  postedAtMs?: number;
+}
+
+export interface PulledTelegramPost {
+  id: string;
+  messageId: number;
+  channelId: string;
+  channelName: string;
+  channelHandle: string;
+  verified: boolean;
+  text: string;
+  processedText?: string;
+  processed?: boolean;
+  mediaItems: MediaItem[];
+  postedAtMs: number;
+  timestamp: string;
+}
+
+export interface TelegramPollResponse {
+  ok: boolean;
+  available: boolean;
+  reason?: string;
+  source?: string;
+  channel: string;
+  channelName: string;
+  channelHandle: string;
+  verified: boolean;
+  posts: PulledTelegramPost[];
+  latestMessageId: number | null;
+  fetchedAt: number;
+}
+
+export interface TelegramRefreshResponse {
+  ok: boolean;
+  refreshedAt: number;
+  lastSyncedAt: string | null;
+  connected: boolean;
+  results: TelegramPollResponse[];
+}
+
+export interface DraftPost {
+  id: string;
+  sourceText: string;
+  amharicText: string;
+  sourceName: string;
+  sourceHandle: string;
+  mediaItems: MediaItem[];
+  updatedAt: number;
+  timestampLabel: string;
+}
+
+export interface ComposerSessionDraft {
+  editingDraftId: string | null;
+  sourceText: string;
+  amharicText: string;
+  sourceName: string;
+  sourceHandle: string;
+  mediaItems: MediaItem[];
+  stage: 'compose' | 'review';
+}
+
+export interface TelegramChannel {
+  id: string;
+  name: string;
+  handle: string;
+  verified: boolean;
+  active: boolean;
+  postCount: number;
+}
+
+export interface ActivityNotification {
+  id: string;
+  postId: string;
+  type: 'adjusted' | 'translated' | 'approved';
+  title: string;
+  timestamp: string;
+  read: boolean;
+}
+
+export type ProfileTab = 'identity' | 'admins' | 'group';
+
+export interface TelegramUserProfile {
+  id: string;
+  telegramId?: string;
+  name: string;
+  username: string;
+  phone?: string;
+  bio: string;
+  avatarUrl?: string | null;
+  lastSeen: string;
+  verified: boolean;
+  role: 'owner' | 'admin';
+  muted?: boolean;
+  groupsInCommon?: number;
+  fetchedFromTelegram?: boolean;
+  invitationCode?: string;
+  addedAt: number;
+}
+
+export interface InviteSession {
+  role: 'owner' | 'admin';
+  code: string;
+  unlockedAt: number;
+  adminId?: string;
+  adminProfile?: TelegramUserProfile;
+}
+
+export interface TelegramAuthStatusResponse {
+  authenticated: boolean;
+  apiConfigured: boolean;
+  sessionConfigured: boolean;
+  lastSyncedAt?: string | null;
+  lastMonitoredEventAt?: number | null;
+  error?: string | null;
+  user: TelegramUserProfile | null;
+}
+
+export interface DirectMessageReply {
+  id: string;
+  senderName: string;
+  text: string;
+}
+
+export interface PinnedMessageInfo {
+  id: string;
+  senderName: string;
+  text: string;
+}
+
+export interface GroupMessageReaction {
+  emoji: string;
+  count: number;
+  reactedByOwner?: boolean;
+}
+
+export interface DirectMessage {
+  id: string;
+  adminId: string;
+  sender: 'owner' | 'admin';
+  text: string;
+  timestamp: string;
+  createdAt: number;
+  status: 'sent' | 'read';
+  replyTo?: DirectMessageReply;
+  mediaUrl?: string;
+  reactions?: GroupMessageReaction[];
+}
+
+export interface AdminGroupConfig {
+  name: string;
+  avatarUrl: string | null;
+  pinnedMessage?: PinnedMessageInfo | null;
+}
+
+export interface GroupMessage {
+  id: string;
+  senderId: string;
+  senderName: string;
+  senderUsername?: string;
+  senderRole: 'owner' | 'admin';
+  senderVerified?: boolean;
+  senderAvatarUrl?: string | null;
+  text: string;
+  timestamp: string;
+  dateLabel: string;
+  createdAt: number;
+  edited?: boolean;
+  replyTo?: DirectMessageReply;
+  mediaUrl?: string;
+  reactions?: GroupMessageReaction[];
+}
+
+

@@ -1,0 +1,6 @@
+{
+  "name": "Journalist AI",
+  "description": "Minimal monochrome Amharic news feed and AI editorial workspace.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

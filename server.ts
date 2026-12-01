@@ -1,0 +1,1331 @@
+import 'dotenv/config';
+import express from 'express';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  decodeHtmlEntities,
+  normalizeChannelHandles,
+  parseTelegramChannelHtml,
+} from './src/utils/telegramPollParser.js';
+import { formatChannelTitle as formatDisplayFromUsername } from './src/utils/feedLogic.js';
+import {
+  OWNER_INVITATION_CODE,
+  parseTelegramUsernameInput,
+} from './src/utils/profileLogic.js';
+import type { PulledTelegramPost, TelegramUserProfile } from './src/types.js';
+import {
+  buildAdjustmentSystemInstruction,
+  buildTranslationSystemInstruction,
+  computeLengthGuidance,
+  createBoundedTranslationCache,
+  normalizeTextCacheKey,
+  sanitizeProcessedAmharic,
+} from './server/prompts.js';
+import {
+  cancelTelegramAuthFlow,
+  downloadMtprotoMessageMedia,
+  downloadMtprotoProfilePhoto,
+  fetchMtprotoOriginalMessages,
+  fetchMtprotoUserProfile,
+  getMtprotoClient,
+  getMtprotoStatus,
+  logoutTelegramSession,
+  notifyTelegramChannelUpdate,
+  pollTelegramQrAuth,
+  resendTelegramCode,
+  startTelegramPhoneAuth,
+  startTelegramQrAuth,
+  subscribeTelegramUpdates,
+  verifyTelegram2FA,
+  verifyTelegramCode,
+} from './server/telegramClient.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number.parseInt(process.env.PORT || '3000', 10);
+
+function getAiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey || apiKey === 'MY_GEMINI_API_KEY') {
+    return null;
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+const processedPostCache = createBoundedTranslationCache(500);
+const inFlightTranslations = new Map<string, Promise<string | null>>();
+
+async function translatePostWithEditorialSkill(
+  rawSource: string
+): Promise<{ amharicText: string | null; error?: string }> {
+  const trimmed = rawSource.trim();
+  if (!trimmed) {
+    return { amharicText: '' };
+  }
+
+  const cached = processedPostCache.get(trimmed);
+  if (cached) {
+    return { amharicText: cached };
+  }
+
+  const ai = getAiClient();
+  if (!ai) {
+    return {
+      amharicText: null,
+      error:
+        'GEMINI_API_KEY is not configured in Secrets yet. Add your key in Settings > Secrets to process posts.',
+    };
+  }
+
+  const cacheKey = normalizeTextCacheKey(trimmed);
+  const existingTask = inFlightTranslations.get(cacheKey);
+  if (existingTask) {
+    const shared = await existingTask;
+    return { amharicText: shared };
+  }
+
+  const lengthInfo = computeLengthGuidance(trimmed);
+  const prompt = [
+    'Process the following sports/football dispatch strictly following the 2-stage pipeline:',
+    '1) Convert every non-English language (e.g. Arabic, Persian, Spanish, French, Italian) or mixed segment individually into clear, natural English football prose in `englishDraft`.',
+    '2) Translate `englishDraft` into natural, human-like native Ethiopian football Amharic in `amharicText`, transliterating English football competitions/terms (such as Champions League -> ቻምፕየንስ ሊግ, Premier League -> ፕሪምየር ሊግ, Ballon d Or -> ባሎን ዶር, Penalty -> ፔናልቲ, Hat-trick -> ሃት-ትሪክ, Clean sheet -> ክሊን ሺት) and avoiding robotic literal calques like የአሸናፊዎች ውድድር or መተየብ ትግበራ ራስገዝ.',
+    `Tone & Length rule: Match tone dynamically to the news type (breaking, match result, injury, tactical, official) and follow length guidance: ${lengthInfo.guidance}`,
+    `\nSource dispatch:\n${trimmed}`,
+  ].join('\n\n');
+
+  let lastError: string | undefined;
+
+  const task = (async (): Promise<string | null> => {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const response = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: prompt,
+          config: {
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            systemInstruction: buildTranslationSystemInstruction(),
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                englishDraft: {
+                  type: Type.STRING,
+                  description:
+                    'Stage 1: Complete, natural football English normalization of all foreign or mixed parts of the dispatch.',
+                },
+                amharicText: {
+                  type: Type.STRING,
+                  description:
+                    'Stage 2: Natural Ethiopian sports journalist Amharic with football transliterations (no robotic literal calques).',
+                },
+              },
+              required: ['englishDraft', 'amharicText'],
+            },
+          },
+        });
+
+        const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+          englishDraft?: string;
+          amharicText?: string;
+        };
+        const cleaned = parsed.amharicText ? sanitizeProcessedAmharic(parsed.amharicText) : '';
+        if (cleaned) {
+          processedPostCache.set(trimmed, cleaned);
+          return cleaned;
+        }
+        lastError = 'Translation response was empty.';
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : 'Translation failed.';
+        const transient = /503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand/i.test(lastError);
+        if (transient && attempt < 2) {
+          await new Promise((r) => setTimeout(r, 450 * (attempt + 1)));
+          continue;
+        }
+        break;
+      }
+    }
+    return null;
+  })();
+
+  inFlightTranslations.set(cacheKey, task);
+  try {
+    const result = await task;
+    return { amharicText: result, error: result ? undefined : lastError };
+  } finally {
+    inFlightTranslations.delete(cacheKey);
+  }
+}
+
+async function processPulledPostsForFeed(
+  rawPosts: PulledTelegramPost[]
+): Promise<PulledTelegramPost[]> {
+  const candidates = rawPosts.slice(0, 12);
+  const processedResults: Array<PulledTelegramPost | null> = new Array(candidates.length).fill(null);
+
+  const concurrency = 4;
+  let nextIdx = 0;
+
+  async function worker() {
+    while (nextIdx < candidates.length) {
+      const idx = nextIdx;
+      nextIdx += 1;
+      const post = candidates[idx];
+      if (!post) continue;
+
+      if (!post.text.trim()) {
+        processedResults[idx] = {
+          ...post,
+          text: '',
+          processedText: '',
+          processed: true,
+        };
+        continue;
+      }
+
+      const { amharicText } = await translatePostWithEditorialSkill(post.text);
+      if (amharicText && amharicText.trim()) {
+        processedResults[idx] = {
+          ...post,
+          text: amharicText,
+          processedText: amharicText,
+          processed: true,
+        };
+      }
+    }
+  }
+
+  await Promise.all(
+    Array.from({ length: Math.min(concurrency, Math.max(1, candidates.length)) }, () => worker())
+  );
+
+  return processedResults.filter((item): item is PulledTelegramPost => item !== null);
+}
+
+// Runtime Telegram link state (tracks lastSyncedAt alongside live MTProto status)
+let lastSyncedAt: string | null = null;
+
+type WatchedChannelState = { refs: number; lastSignature: string | null };
+const watchedChannels = new Map<string, WatchedChannelState>();
+let watcherTimer: ReturnType<typeof setInterval> | null = null;
+let watcherBusy = false;
+
+function buildPostsSignature(
+  posts: Array<{ id: string; text: string; mediaItems?: Array<{ url: string }> }>
+): string {
+  return posts
+    .slice(0, 5)
+    .map(
+      (p) =>
+        `${p.id}:${p.text}:${(p.mediaItems ?? []).map((m) => m.url).join(',')}`
+    )
+    .join('|');
+}
+
+function recordChannelSignature(channel: string, signature: string) {
+  const existing = watchedChannels.get(channel);
+  if (existing) {
+    existing.lastSignature = signature;
+  }
+}
+
+async function runWatcherTick() {
+  if (watcherBusy || watchedChannels.size === 0) return;
+  watcherBusy = true;
+  try {
+    const channels = Array.from(watchedChannels.keys());
+    const changed: string[] = [];
+
+    for (const ch of channels) {
+      const state = watchedChannels.get(ch);
+      if (!state) continue;
+
+      try {
+        const mtResult = await fetchMtprotoOriginalMessages(ch, 5).catch(() => null);
+        let sig: string | null = null;
+
+        if (mtResult) {
+          sig = buildPostsSignature(mtResult.posts);
+        } else {
+          const upstream = await fetch(`https://t.me/s/${ch}`, {
+            redirect: 'manual',
+            signal: AbortSignal.timeout(4500),
+            headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'text/html' },
+          }).catch(() => null);
+          if (upstream && upstream.ok) {
+            const html = await upstream.text();
+            if (/tgme_channel_info|tgme_widget_message/i.test(html)) {
+              const parsed = parseTelegramChannelHtml(html, ch);
+              sig = buildPostsSignature(parsed.posts);
+            }
+          }
+        }
+
+        if (sig !== null) {
+          if (state.lastSignature !== null && state.lastSignature !== sig) {
+            changed.push(ch);
+          }
+          state.lastSignature = sig;
+        }
+      } catch {
+        // Ignore transient per-channel watcher errors
+      }
+    }
+
+    if (changed.length > 0) {
+      notifyTelegramChannelUpdate(changed);
+    }
+  } finally {
+    watcherBusy = false;
+  }
+}
+
+function ensureWatcherRunning() {
+  if (watchedChannels.size > 0 && !watcherTimer) {
+    watcherTimer = setInterval(() => {
+      void runWatcherTick();
+    }, 12_000);
+  } else if (watchedChannels.size === 0 && watcherTimer) {
+    clearInterval(watcherTimer);
+    watcherTimer = null;
+  }
+}
+
+const app = express();
+app.use(express.json({ limit: '1mb' }));
+
+app.get('/api/health', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ ok: true, status: 'healthy', timestamp: Date.now() });
+});
+
+app.get('/api/status', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ ok: true, service: 'JournalistAI', uptime: process.uptime(), timestamp: Date.now() });
+});
+
+app.get('/api/telegram/status', async (_req, res) => {
+  const status = await getMtprotoStatus();
+  res.json({
+    ...status,
+    lastSyncedAt,
+  });
+});
+
+app.get('/api/telegram/owner', async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const status = await getMtprotoStatus();
+  const mtOwner = status.connected ? await fetchMtprotoUserProfile('me').catch(() => null) : null;
+  res.json({
+    connected: Boolean(status.connected && mtOwner),
+    owner: mtOwner
+      ? {
+          ...mtOwner,
+          role: 'owner',
+          addedAt: Date.now(),
+        }
+      : null,
+  });
+});
+
+app.post('/api/telegram/user', async (req, res) => {
+  const rawInput = typeof req.body?.input === 'string' ? req.body.input : '';
+  const parsed = parseTelegramUsernameInput(rawInput);
+  if (!parsed.ok) {
+    res.status(400).json({ valid: false, error: parsed.error });
+    return;
+  }
+
+  try {
+    const mtUser = await fetchMtprotoUserProfile(parsed.cleanUsername).catch(() => null);
+    if (mtUser) {
+      res.json({
+        valid: true,
+        ...mtUser,
+        fetchedFromTelegram: true,
+      });
+      return;
+    }
+
+    const upstream = await fetch(`https://t.me/${parsed.cleanUsername}`, {
+      signal: AbortSignal.timeout(2500),
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+    }).catch(() => null);
+
+    if (upstream && upstream.ok) {
+      const html = await upstream.text();
+      const ogTitle = html.match(
+        /<meta\s+property=["']og:title["']\s+content=["']([^"']+)["']/i
+      )?.[1];
+      const ogDesc = html.match(
+        /<meta\s+property=["']og:description["']\s+content=["']([^"']+)["']/i
+      )?.[1];
+      const ogImage = html.match(
+        /<meta\s+property=["']og:image["']\s+content=["']([^"']+)["']/i
+      )?.[1];
+
+      const cleanTitle =
+        ogTitle && !/telegram:\s*(contact|join)/i.test(ogTitle)
+          ? decodeHtmlEntities(ogTitle).replace(/[✓✔☑]/g, '').trim()
+          : '';
+
+      res.json({
+        valid: true,
+        id: parsed.id,
+        name: cleanTitle || parsed.formattedName,
+        username: parsed.username,
+        bio: ogDesc ? decodeHtmlEntities(ogDesc).trim() : '',
+        avatarUrl:
+          ogImage && ogImage.startsWith('https://')
+            ? `/api/telegram/avatar?url=${encodeURIComponent(ogImage)}`
+            : null,
+        lastSeen: 'last seen recently',
+        verified: /[✓✔☑]|verified-icon/i.test(html),
+        fetchedFromTelegram: Boolean(cleanTitle),
+      });
+      return;
+    }
+  } catch {
+    // Fall back cleanly when Telegram lookup is unavailable
+  }
+
+  res.json({
+    valid: true,
+    id: parsed.id,
+    name: parsed.formattedName,
+    username: parsed.username,
+    bio: '',
+    avatarUrl: null,
+    lastSeen: 'last seen recently',
+    verified: false,
+    fetchedFromTelegram: false,
+  });
+});
+
+const registeredInvites = new Map<string, TelegramUserProfile>();
+let invitesInitialized = false;
+
+app.post('/api/invites/register', (req, res) => {
+  const ownerCode = typeof req.body?.ownerCode === 'string' ? req.body.ownerCode.trim() : '';
+  if (ownerCode !== OWNER_INVITATION_CODE) {
+    res.status(403).json({ ok: false, error: 'Only the owner can register admin invitations.' });
+    return;
+  }
+
+  const isFullListSync = Array.isArray(req.body?.admins);
+  const shouldReplace = req.body?.replace === true || isFullListSync;
+  const incoming: TelegramUserProfile[] = isFullListSync
+    ? req.body.admins
+    : req.body?.admin
+      ? [req.body.admin]
+      : [];
+
+  if (shouldReplace) {
+    registeredInvites.clear();
+    invitesInitialized = true;
+  }
+
+  let count = 0;
+  for (const item of incoming) {
+    if (
+      item &&
+      typeof item === 'object' &&
+      typeof item.id === 'string' &&
+      typeof item.username === 'string' &&
+      typeof item.invitationCode === 'string'
+    ) {
+      const normalized = item.invitationCode.trim().toUpperCase();
+      if (normalized && normalized !== OWNER_INVITATION_CODE) {
+        const sanitizedAdmin: TelegramUserProfile = {
+          id: item.id,
+          telegramId: typeof item.telegramId === 'string' ? item.telegramId : undefined,
+          name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : item.username,
+          username: item.username,
+          bio: typeof item.bio === 'string' ? item.bio : '',
+          avatarUrl: typeof item.avatarUrl === 'string' ? item.avatarUrl : null,
+          lastSeen: typeof item.lastSeen === 'string' ? item.lastSeen : 'online',
+          verified: Boolean(item.verified),
+          role: 'admin',
+          muted: Boolean(item.muted),
+          groupsInCommon: typeof item.groupsInCommon === 'number' ? item.groupsInCommon : 1,
+          fetchedFromTelegram: Boolean(item.fetchedFromTelegram),
+          addedAt: typeof item.addedAt === 'number' ? item.addedAt : Date.now(),
+        };
+        registeredInvites.set(normalized, sanitizedAdmin);
+        invitesInitialized = true;
+        count += 1;
+      }
+    }
+  }
+
+  res.json({ ok: true, registered: count });
+});
+
+app.get('/api/invites/status', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawCode = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+  if (!rawCode) {
+    res.status(400).json({ ok: false, valid: false, error: 'Missing invitation code.' });
+    return;
+  }
+
+  if (rawCode === OWNER_INVITATION_CODE) {
+    res.json({ ok: true, valid: true, role: 'owner', muted: false });
+    return;
+  }
+
+  const normalized = rawCode.toUpperCase();
+  const matchedAdmin = registeredInvites.get(normalized);
+  if (matchedAdmin) {
+    res.json({
+      ok: true,
+      valid: true,
+      role: 'admin',
+      muted: Boolean(matchedAdmin.muted),
+      admin: matchedAdmin,
+    });
+    return;
+  }
+
+  if (invitesInitialized) {
+    res.json({ ok: true, valid: false, revoked: true });
+    return;
+  }
+
+  res.json({ ok: true, valid: true, unverifiedColdStart: true });
+});
+
+app.post('/api/invites/verify', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawCode = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
+  if (!rawCode) {
+    res.status(400).json({ ok: false, error: 'Enter your invitation code.' });
+    return;
+  }
+
+  if (rawCode === OWNER_INVITATION_CODE) {
+    res.json({ ok: true, role: 'owner' });
+    return;
+  }
+
+  const normalized = rawCode.toUpperCase();
+  const matchedAdmin = registeredInvites.get(normalized);
+  if (matchedAdmin) {
+    res.json({ ok: true, role: 'admin', admin: matchedAdmin });
+    return;
+  }
+
+  res.status(401).json({ ok: false, error: 'Invalid invitation code.' });
+});
+
+app.get('/api/telegram/auth/status', async (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const status = await getMtprotoStatus();
+  const mtOwner = status.connected ? await fetchMtprotoUserProfile('me').catch(() => null) : null;
+
+  res.json({
+    authenticated: Boolean(status.connected && mtOwner),
+    apiConfigured: status.apiIdConfigured && status.apiHashConfigured,
+    sessionConfigured: status.sessionConfigured,
+    lastSyncedAt,
+    lastMonitoredEventAt: status.lastMonitoredEventAt,
+    error: status.error,
+    user: mtOwner
+      ? {
+          ...mtOwner,
+          role: 'owner',
+          addedAt: Date.now(),
+        }
+      : null,
+  });
+});
+
+app.post('/api/telegram/auth/send-code', async (req, res) => {
+  const phoneNumber = typeof req.body?.phoneNumber === 'string' ? req.body.phoneNumber : '';
+  const result = await startTelegramPhoneAuth(phoneNumber);
+  if (!result.ok) {
+    res.status(result.statusCode || 400).json({ ok: false, error: result.error });
+    return;
+  }
+  if (result.stage === 'authenticated') {
+    res.json({
+      ok: true,
+      flowId: result.flowId,
+      phoneNumber: result.phoneNumber,
+      stage: 'authenticated',
+      user: {
+        ...result.user,
+        role: 'owner',
+        addedAt: Date.now(),
+      },
+    });
+    return;
+  }
+  res.json(result);
+});
+
+app.post('/api/telegram/auth/resend-code', async (req, res) => {
+  const flowId = typeof req.body?.flowId === 'string' ? req.body.flowId.trim() : '';
+  if (!flowId) {
+    res.status(400).json({ ok: false, error: 'Missing authentication flow.' });
+    return;
+  }
+  const result = await resendTelegramCode(flowId);
+  if (!result.ok) {
+    res.status(result.statusCode || 400).json({ ok: false, error: result.error });
+    return;
+  }
+  res.json(result);
+});
+
+app.post('/api/telegram/auth/qr/start', async (_req, res) => {
+  const result = await startTelegramQrAuth();
+  if (!result.ok) {
+    res.status(result.statusCode || 400).json({ ok: false, error: result.error });
+    return;
+  }
+  res.json(result);
+});
+
+app.post('/api/telegram/auth/qr/poll', async (req, res) => {
+  const flowId = typeof req.body?.flowId === 'string' ? req.body.flowId.trim() : '';
+  if (!flowId) {
+    res.status(400).json({ ok: false, error: 'Missing QR login session.' });
+    return;
+  }
+  const result = await pollTelegramQrAuth(flowId);
+  if (!result.ok) {
+    res.status(result.statusCode || 400).json({ ok: false, error: result.error });
+    return;
+  }
+  if (result.status === 'authenticated') {
+    res.json({
+      ok: true,
+      status: 'authenticated',
+      user: {
+        ...result.user,
+        role: 'owner',
+        addedAt: Date.now(),
+      },
+    });
+    return;
+  }
+  res.json(result);
+});
+
+app.post('/api/telegram/auth/cancel', async (req, res) => {
+  const flowId = typeof req.body?.flowId === 'string' ? req.body.flowId.trim() : '';
+  if (flowId) {
+    await cancelTelegramAuthFlow(flowId);
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/telegram/auth/verify-code', async (req, res) => {
+  const flowId = typeof req.body?.flowId === 'string' ? req.body.flowId.trim() : '';
+  const code = typeof req.body?.code === 'string' ? req.body.code : '';
+  if (!flowId) {
+    res.status(400).json({ ok: false, error: 'Missing authentication flow.' });
+    return;
+  }
+  if (!code) {
+    res.status(400).json({ ok: false, error: 'Enter the verification code.' });
+    return;
+  }
+  const result = await verifyTelegramCode(flowId, code);
+  if (!result.ok) {
+    res.status(result.statusCode || 400).json({ ok: false, error: result.error });
+    return;
+  }
+  if (result.status === 'authenticated') {
+    res.json({
+      ok: true,
+      status: 'authenticated',
+      user: {
+        ...result.user,
+        role: 'owner',
+        addedAt: Date.now(),
+      },
+    });
+    return;
+  }
+  res.json(result);
+});
+
+app.post('/api/telegram/auth/verify-2fa', async (req, res) => {
+  const flowId = typeof req.body?.flowId === 'string' ? req.body.flowId.trim() : '';
+  const password = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!flowId) {
+    res.status(400).json({ ok: false, error: 'Missing authentication flow.' });
+    return;
+  }
+  if (!password) {
+    res.status(400).json({ ok: false, error: 'Enter your 2FA cloud password.' });
+    return;
+  }
+  const result = await verifyTelegram2FA(flowId, password);
+  if (!result.ok) {
+    res.status(result.statusCode || 400).json({ ok: false, error: result.error });
+    return;
+  }
+  if (result.status === 'authenticated') {
+    res.json({
+      ok: true,
+      status: 'authenticated',
+      user: {
+        ...result.user,
+        role: 'owner',
+        addedAt: Date.now(),
+      },
+    });
+    return;
+  }
+  res.json(result);
+});
+
+app.post('/api/telegram/auth/logout', async (_req, res) => {
+  await logoutTelegramSession();
+  res.json({ ok: true });
+});
+
+const handleAvatarProxy: express.RequestHandler = async (req, res) => {
+  const rawTarget = typeof req.query.target === 'string' ? req.query.target.trim() : '';
+  if (!rawTarget) {
+    res.status(400).end();
+    return;
+  }
+  const photo = await downloadMtprotoProfilePhoto(rawTarget).catch(() => null);
+  if (!photo) {
+    res.status(404).end();
+    return;
+  }
+  res.setHeader('Content-Type', photo.contentType);
+  res.setHeader('Cache-Control', 'public, max-age=300');
+  res.send(photo.buffer);
+};
+
+app.get('/api/telegram/avatar-proxy', handleAvatarProxy);
+app.get('/api/telegram/mtproto-avatar', handleAvatarProxy);
+
+app.get('/api/telegram/mtproto-media', async (req, res) => {
+  const channel = typeof req.query.channel === 'string' ? req.query.channel.trim() : '';
+  const msgId = Number.parseInt(
+    typeof req.query.msgId === 'string' ? req.query.msgId : '',
+    10
+  );
+  if (
+    !channel ||
+    !/^@?[a-zA-Z][a-zA-Z0-9_]{3,31}$/.test(channel) ||
+    !Number.isFinite(msgId) ||
+    msgId <= 0
+  ) {
+    res.status(400).end();
+    return;
+  }
+  const media = await downloadMtprotoMessageMedia(channel, msgId).catch(() => null);
+  if (!media) {
+    res.status(404).end();
+    return;
+  }
+  res.setHeader('Content-Type', media.contentType);
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.send(media.buffer);
+});
+
+app.get('/api/telegram/avatar', async (req, res) => {
+  const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
+  if (!rawUrl) {
+    res.status(400).end();
+    return;
+  }
+  try {
+    const parsed = new URL(rawUrl);
+    const allowedHost =
+      parsed.protocol === 'https:' &&
+      (/(^|\.)telegram-cdn\.org$/i.test(parsed.hostname) ||
+        /(^|\.)cdn-telegram\.org$/i.test(parsed.hostname) ||
+        /(^|\.)telesco\.pe$/i.test(parsed.hostname) ||
+        parsed.hostname.toLowerCase() === 't.me');
+    if (!allowedHost) {
+      res.status(403).end();
+      return;
+    }
+
+    const upstream = await fetch(parsed.toString(), {
+      signal: AbortSignal.timeout(2500),
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+    });
+    if (!upstream.ok) {
+      res.status(404).end();
+      return;
+    }
+
+    const contentType = upstream.headers.get('content-type') || 'image/jpeg';
+    if (!contentType.startsWith('image/')) {
+      res.status(415).end();
+      return;
+    }
+
+    const arrayBuffer = await upstream.arrayBuffer();
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(Buffer.from(arrayBuffer));
+  } catch {
+    res.status(404).end();
+  }
+});
+
+app.get('/api/telegram/stream', async (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const rawChannelsParam =
+    typeof req.query.channels === 'string' ? req.query.channels : '';
+  const requestedChannels = Array.from(
+    new Set(
+      rawChannelsParam
+        .split(',')
+        .map((c) => c.replace(/^@+/, '').trim().toLowerCase())
+        .filter((c) => /^[a-z][a-z0-9_]{3,31}$/i.test(c))
+    )
+  );
+
+  for (const ch of requestedChannels) {
+    const prev = watchedChannels.get(ch);
+    if (prev) {
+      prev.refs += 1;
+    } else {
+      watchedChannels.set(ch, { refs: 1, lastSignature: null });
+    }
+  }
+  ensureWatcherRunning();
+
+  const client = await getMtprotoClient().catch(() => null);
+  res.write(`event: connected\ndata: ${JSON.stringify({ ok: Boolean(client), ts: Date.now() })}\n\n`);
+
+  const unsubscribe = subscribeTelegramUpdates((notice) => {
+    if (!res.writableEnded) {
+      res.write(`event: telegram_update\ndata: ${JSON.stringify(notice)}\n\n`);
+    }
+  });
+
+  const heartbeat = setInterval(() => {
+    if (!res.writableEnded) {
+      res.write(`: ping ${Date.now()}\n\n`);
+    }
+  }, 25_000);
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    unsubscribe();
+    for (const ch of requestedChannels) {
+      const entry = watchedChannels.get(ch);
+      if (!entry) continue;
+      entry.refs -= 1;
+      if (entry.refs <= 0) {
+        watchedChannels.delete(ch);
+      }
+    }
+    ensureWatcherRunning();
+  });
+});
+
+async function fetchSingleChannelPoll(cleanChannel: string) {
+  // 1. Try authenticated MTProto user session first (works for channels, groups, & direct chats)
+  try {
+    const mtResult = await fetchMtprotoOriginalMessages(cleanChannel, 25);
+    if (mtResult) {
+      lastSyncedAt = new Date().toISOString();
+      recordChannelSignature(cleanChannel, buildPostsSignature(mtResult.posts));
+      const processedPosts = await processPulledPostsForFeed(mtResult.posts);
+      return {
+        ok: true,
+        available: true,
+        source: 'mtproto',
+        channel: cleanChannel,
+        channelName: mtResult.channelName,
+        channelHandle: mtResult.channelHandle,
+        verified: mtResult.verified,
+        posts: processedPosts,
+        latestMessageId: mtResult.latestMessageId,
+        fetchedAt: Date.now(),
+      };
+    }
+  } catch (err) {
+    console.warn(
+      `[telegram/poll] MTProto fetch failed for @${cleanChannel}:`,
+      err instanceof Error ? err.message : String(err)
+    );
+    // Fall back to public web preview check if MTProto entity lookup fails
+  }
+
+  // 2. Fallback to public Telegram channel web preview (t.me/s/<channel>)
+  try {
+    const upstream = await fetch(`https://t.me/s/${cleanChannel}`, {
+      redirect: 'manual',
+      signal: AbortSignal.timeout(6500),
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+        Accept: 'text/html,application/xhtml+xml',
+      },
+    });
+
+    if (upstream.status >= 300 && upstream.status < 400) {
+      return {
+        ok: true,
+        available: false,
+        reason: 'not_public_channel',
+        source: 'none',
+        channel: cleanChannel,
+        channelName: formatDisplayFromUsername(cleanChannel),
+        channelHandle: `@${cleanChannel}`,
+        verified: false,
+        posts: [],
+        latestMessageId: null,
+        fetchedAt: Date.now(),
+      };
+    }
+
+    if (!upstream.ok) {
+      return {
+        ok: true,
+        available: false,
+        reason: 'upstream_error',
+        source: 'none',
+        channel: cleanChannel,
+        channelName: formatDisplayFromUsername(cleanChannel),
+        channelHandle: `@${cleanChannel}`,
+        verified: false,
+        posts: [],
+        latestMessageId: null,
+        fetchedAt: Date.now(),
+      };
+    }
+
+    const html = await upstream.text();
+    if (!/tgme_channel_info|tgme_widget_message/i.test(html)) {
+      return {
+        ok: true,
+        available: false,
+        reason: 'not_public_channel',
+        source: 'none',
+        channel: cleanChannel,
+        channelName: formatDisplayFromUsername(cleanChannel),
+        channelHandle: `@${cleanChannel}`,
+        verified: false,
+        posts: [],
+        latestMessageId: null,
+        fetchedAt: Date.now(),
+      };
+    }
+
+    const parsed = parseTelegramChannelHtml(html, cleanChannel);
+    lastSyncedAt = new Date().toISOString();
+    recordChannelSignature(cleanChannel, buildPostsSignature(parsed.posts));
+    const processedPosts = await processPulledPostsForFeed(parsed.posts);
+
+    return {
+      ok: true,
+      available: true,
+      source: 'web_preview',
+      channel: cleanChannel,
+      channelName: parsed.channelName,
+      channelHandle: parsed.channelHandle,
+      verified: parsed.verified,
+      posts: processedPosts,
+      latestMessageId: parsed.latestMessageId,
+      fetchedAt: Date.now(),
+    };
+  } catch {
+    return {
+      ok: true,
+      available: false,
+      reason: 'network_error',
+      source: 'none',
+      channel: cleanChannel,
+      channelName: formatDisplayFromUsername(cleanChannel),
+      channelHandle: `@${cleanChannel}`,
+      verified: false,
+      posts: [],
+      latestMessageId: null,
+      fetchedAt: Date.now(),
+    };
+  }
+}
+
+const handleCronRefresh: express.RequestHandler = async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawBodyChannels: string[] = Array.isArray(req.body?.channels)
+    ? req.body.channels.filter((item: unknown): item is string => typeof item === 'string')
+    : [];
+  const rawQueryChannels: string[] =
+    typeof req.query.channels === 'string'
+      ? req.query.channels.split(',').map((s) => s.trim()).filter(Boolean)
+      : [];
+  const targets = normalizeChannelHandles(
+    rawBodyChannels.length > 0 ? rawBodyChannels : rawQueryChannels,
+    20
+  );
+
+  const client = await getMtprotoClient().catch(() => null);
+  const results =
+    targets.length > 0
+      ? await Promise.all(targets.map((channel) => fetchSingleChannelPoll(channel)))
+      : undefined;
+
+  if (!lastSyncedAt && client) {
+    lastSyncedAt = new Date().toISOString();
+  }
+
+  res.json({
+    ok: true,
+    cronAt: Date.now(),
+    connected: Boolean(client && client.connected),
+    lastSyncedAt,
+    ...(results ? { results } : {}),
+  });
+};
+
+app.route('/api/telegram/cron-refresh').get(handleCronRefresh).post(handleCronRefresh);
+
+app.post('/api/telegram/refresh', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawChannels: string[] = Array.isArray(req.body?.channels)
+    ? req.body.channels.filter((item: unknown): item is string => typeof item === 'string')
+    : [];
+  const targets = normalizeChannelHandles(rawChannels, 20);
+
+  const client = await getMtprotoClient().catch(() => null);
+  const results =
+    targets.length > 0
+      ? await Promise.all(targets.map((channel) => fetchSingleChannelPoll(channel)))
+      : [];
+
+  if (!lastSyncedAt && client) {
+    lastSyncedAt = new Date().toISOString();
+  }
+
+  res.json({
+    ok: true,
+    refreshedAt: Date.now(),
+    lastSyncedAt,
+    connected: Boolean(client && client.connected),
+    results,
+  });
+});
+
+app.get('/api/telegram/poll', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawChannel =
+    typeof req.query.channel === 'string' ? req.query.channel.trim() : '';
+  const cleanChannel = rawChannel
+    .replace(/^https?:\/\/(www\.)?(t\.me|telegram\.me)\/(s\/)?/i, '')
+    .replace(/^@+/, '')
+    .replace(/\/+.*$/, '')
+    .trim()
+    .toLowerCase();
+
+  if (!/^[a-z][a-z0-9_]{3,31}$/i.test(cleanChannel)) {
+    res.status(400).json({
+      ok: false,
+      available: false,
+      reason: 'invalid_channel',
+      channel: cleanChannel,
+      channelName: cleanChannel,
+      channelHandle: `@${cleanChannel}`,
+      verified: false,
+      posts: [],
+      latestMessageId: null,
+      fetchedAt: Date.now(),
+    });
+    return;
+  }
+
+  const payload = await fetchSingleChannelPoll(cleanChannel);
+  res.json(payload);
+});
+
+app.post('/api/telegram/check', async (req, res) => {
+  const rawInput = typeof req.body?.input === 'string' ? req.body.input.trim() : '';
+  if (!rawInput) {
+    res.status(400).json({ valid: false, error: 'Enter a Telegram link or @username.' });
+    return;
+  }
+
+  let candidate = rawInput;
+  if (/^(https?:\/\/)?(www\.)?(t\.me|telegram\.me)\//i.test(candidate)) {
+    const normalizedUrl = /^https?:\/\//i.test(candidate)
+      ? candidate
+      : `https://${candidate}`;
+    try {
+      const url = new URL(normalizedUrl);
+      const segments = url.pathname.split('/').filter(Boolean);
+      if (segments.length === 0) {
+        res.status(400).json({ valid: false, error: 'Telegram link is missing a username.' });
+        return;
+      }
+      if (segments[0].startsWith('+') || segments[0].toLowerCase() === 'joinchat') {
+        res.status(400).json({
+          valid: false,
+          error: 'Private invite links are not supported. Use a public @username or t.me/username.',
+        });
+        return;
+      }
+      candidate = segments[0].toLowerCase() === 's' && segments[1] ? segments[1] : segments[0];
+    } catch {
+      res.status(400).json({ valid: false, error: 'Invalid Telegram link format.' });
+      return;
+    }
+  } else if (/^https?:\/\//i.test(candidate)) {
+    res.status(400).json({ valid: false, error: 'Use a valid t.me link or @username.' });
+    return;
+  }
+
+  const username = candidate.replace(/^@+/, '').replace(/\/+$/, '').trim();
+  if (!/^[a-zA-Z][a-zA-Z0-9_]{3,31}$/.test(username)) {
+    res.status(400).json({
+      valid: false,
+      error: 'Username must be 4-32 characters (letters, numbers, underscores).',
+    });
+    return;
+  }
+
+  let resolvedName = formatDisplayFromUsername(username);
+  let verified = false;
+  let isPublicChannel = false;
+
+  try {
+    const mtRes = await fetchMtprotoOriginalMessages(username, 1).catch(() => null);
+    if (mtRes) {
+      resolvedName = mtRes.channelName;
+      verified = mtRes.verified;
+      isPublicChannel = true;
+    } else {
+      const [previewRes, infoRes] = await Promise.all([
+        fetch(`https://t.me/s/${username.toLowerCase()}`, {
+          redirect: 'manual',
+          signal: AbortSignal.timeout(2000),
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+        }).catch(() => null),
+        fetch(`https://t.me/${username}`, {
+          signal: AbortSignal.timeout(1500),
+          headers: { 'User-Agent': 'Mozilla/5.0' },
+        }).catch(() => null),
+      ]);
+
+      if (previewRes && previewRes.ok) {
+        const previewHtml = await previewRes.text();
+        if (/tgme_channel_info|tgme_widget_message/i.test(previewHtml)) {
+          const parsed = parseTelegramChannelHtml(previewHtml, username);
+          resolvedName = parsed.channelName;
+          verified = parsed.verified;
+          isPublicChannel = true;
+        }
+      }
+
+      if (!isPublicChannel && infoRes && infoRes.ok) {
+        const html = await infoRes.text();
+        const ogTitle = html.match(
+          /<meta\s+property=["']og:title["']\s+content=["']([^"']+)["']/i
+        )?.[1];
+        if (ogTitle && !/telegram:\s*(contact|join)/i.test(ogTitle)) {
+          resolvedName = decodeHtmlEntities(ogTitle).replace(/[✓✔☑]/g, '').trim();
+          verified = /[✓✔☑]|verified-icon/i.test(html);
+        }
+      }
+    }
+  } catch {
+    // Fallback to clean formatted name when offline
+  }
+
+  res.json({
+    valid: true,
+    id: `ch-${username.toLowerCase()}`,
+    handle: `@${username.toLowerCase()}`,
+    name: resolvedName || username,
+    verified,
+    isPublicChannel,
+  });
+});
+
+app.post('/api/ai/translate', async (req, res) => {
+  const rawSource = typeof req.body?.sourceText === 'string' ? req.body.sourceText.trim() : '';
+  if (!rawSource) {
+    res.status(400).json({ error: 'Source post text is required.' });
+    return;
+  }
+
+  const ai = getAiClient();
+  if (!ai) {
+    res.status(503).json({
+      error:
+        'GEMINI_API_KEY is not configured in Secrets yet. Add your key in Settings > Secrets to translate posts.',
+    });
+    return;
+  }
+
+  const { amharicText, error } = await translatePostWithEditorialSkill(rawSource);
+  if (!amharicText) {
+    res.status(502).json({ error: error || 'Translation response was empty.' });
+    return;
+  }
+
+  res.json({ amharicText });
+});
+
+app.post('/api/ai/adjust', async (req, res) => {
+  const { originalText, currentAmharic, instruction, history } = req.body ?? {};
+
+  const amharicDraft = typeof currentAmharic === 'string' ? currentAmharic.trim() : '';
+  const sourceText = typeof originalText === 'string' ? originalText.trim() : '';
+  const effectiveText = amharicDraft || sourceText;
+
+  if (!effectiveText) {
+    res.status(400).json({ error: 'Post text is required before adjusting.' });
+    return;
+  }
+  if (typeof instruction !== 'string' || !instruction.trim()) {
+    res.status(400).json({ error: 'Please enter an adjustment instruction.' });
+    return;
+  }
+
+  const ai = getAiClient();
+  if (!ai) {
+    res.status(503).json({
+      error:
+        'GEMINI_API_KEY is not configured in Secrets yet. Add your key in Settings > Secrets to run live AI adjustments.',
+    });
+    return;
+  }
+
+  const recentHistory = Array.isArray(history)
+    ? history
+        .slice(-6)
+        .filter(
+          (item): item is { author?: string; text?: string } =>
+            Boolean(item && typeof item === 'object' && typeof item.text === 'string')
+        )
+        .map((item) => `${item.author === 'ai' ? 'AI' : 'Editor'}: ${item.text!.trim()}`)
+        .join('\n')
+    : '';
+
+  const lengthInfo = computeLengthGuidance(sourceText || amharicDraft);
+
+  const promptParts = [
+    sourceText ? `Original source text:\n${sourceText}` : null,
+    amharicDraft ? `Current post text:\n${amharicDraft}` : null,
+    recentHistory ? `Recent revision thread:\n${recentHistory}` : null,
+    `Editor instruction:\n${instruction.trim()}`,
+    `Two-stage editorial pipeline:\n1) Normalize any foreign/mixed parts to clear football English in \`englishDraft\`.\n2) Output natural, human Ethiopian sports journalist Amharic in \`revisedAmharic\` using native everyday Amharic + exact football transliterations (e.g. Champions League -> ቻምፕየንስ ሊግ, NOT የአሸናፊዎች ውድድር or መተየብ ትግበራ ራስገዝ).\n3) Match tone dynamically and follow length guidance: ${lengthInfo.guidance}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+
+  let lastError = 'AI adjustment failed.';
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: promptParts,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          systemInstruction: buildAdjustmentSystemInstruction(),
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              englishDraft: {
+                type: Type.STRING,
+                description:
+                  'Stage 1: Natural football English interpretation preserving all facts and foreign-language normalization.',
+              },
+              revisedAmharic: {
+                type: Type.STRING,
+                description:
+                  'Stage 2: Updated Amharic post text in Ethiopic script with natural football tone and transliteration.',
+              },
+              editorNote: {
+                type: Type.STRING,
+                description: 'Brief 1-sentence note confirming the edit applied.',
+              },
+            },
+            required: ['englishDraft', 'revisedAmharic', 'editorNote'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+        englishDraft?: string;
+        revisedAmharic?: string;
+        editorNote?: string;
+      };
+      const cleaned = parsed.revisedAmharic ? sanitizeProcessedAmharic(parsed.revisedAmharic) : '';
+      if (!cleaned) {
+        res.status(502).json({ error: 'AI adjustment response was empty.' });
+        return;
+      }
+
+      res.json({
+        revisedAmharic: cleaned,
+        editorNote: parsed.editorNote || 'Updated Amharic post.',
+      });
+      return;
+    } catch (err) {
+      lastError = err instanceof Error ? err.message : 'AI adjustment failed.';
+      const transient = /503|429|UNAVAILABLE|RESOURCE_EXHAUSTED|high demand/i.test(lastError);
+      if (transient && attempt < 2) {
+        await new Promise((r) => setTimeout(r, 450 * (attempt + 1)));
+        continue;
+      }
+      break;
+    }
+  }
+  res.status(500).json({ error: lastError });
+});
+
+if (process.env.NODE_ENV !== 'production') {
+  const viteModule = 'vite';
+  const { createServer: createViteServer } = (await import(
+    /* @vite-ignore */ viteModule
+  )) as typeof import('vite');
+  const vite = await createViteServer({
+    server: {
+      middlewareMode: true,
+      hmr: process.env.DISABLE_HMR !== 'true',
+    },
+    appType: 'spa',
+  });
+  app.use(vite.middlewares);
+} else {
+  const distPath = path.resolve(__dirname, 'dist');
+  const indexPath = path.join(distPath, 'index.html');
+  if (fs.existsSync(indexPath)) {
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(indexPath);
+    });
+  }
+}
+
+// Export app for serverless deployment (Vercel)
+export default app;
+
+if (process.env.NODE_ENV !== 'production' || !process.env.VERCEL) {
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Server running at http://0.0.0.0:${PORT}`);
+    void getMtprotoClient().catch(() => {});
+  });
+}

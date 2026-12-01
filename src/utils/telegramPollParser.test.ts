@@ -1,0 +1,279 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  applyPolledMessages,
+  flushPendingPosts,
+  parseTelegramChannelHtml,
+} from './telegramPollParser';
+import type { NewsPost } from '../types';
+
+const SAMPLE_CHANNEL_HTML = `
+<div class="tgme_channel_info_header_title"><span dir="auto">TrustedPay Updates</span><i class="verified-icon"></i></div>
+<div class="tgme_widget_message_wrap js-widget_message_wrap">
+  <div class="tgme_widget_message service_message" data-post="trustedpay1/1">
+    <div class="tgme_widget_message_text">Channel created</div>
+  </div>
+</div>
+<div class="tgme_widget_message_wrap js-widget_message_wrap">
+  <div class="tgme_widget_message" data-post="trustedpay1/10">
+    <div class="tgme_widget_message_forwarded_from">Forwarded from <a href="https://t.me/other_channel">Other Channel</a></div>
+    <div class="tgme_widget_message_text" dir="auto">This forwarded post should be excluded.</div>
+    <time datetime="2026-11-29T17:50:00+00:00">17:50</time>
+  </div>
+</div>
+<div class="tgme_widget_message_wrap js-widget_message_wrap">
+  <div class="tgme_widget_message" data-post="trustedpay1/11">
+    <div class="tgme_widget_message_text" dir="auto">Original release note &amp; update.<br/><br/>Line two <tg-emoji emoji-id="1"><b>🔥</b></tg-emoji></div>
+    <a class="tgme_widget_message_photo_wrap" href="https://t.me/trustedpay1/11" style="background-image:url('https://cdn4.telesco.pe/file/photo11.jpg')"></a>
+    <time datetime="2026-11-29T17:58:00+00:00">17:58</time>
+  </div>
+</div>
+<div class="tgme_widget_message_wrap js-widget_message_wrap">
+  <div class="tgme_widget_message" data-post="trustedpay1/12">
+    <div class="tgme_widget_message_text" dir="auto">Second original post at the top!</div>
+    <time datetime="2026-11-29T18:00:00+00:00">18:00</time>
+  </div>
+</div>
+`;
+
+test('parseTelegramChannelHtml extracts only original posts and excludes forwarded & service messages', () => {
+  const now = Date.parse('2026-11-29T18:02:00+00:00');
+  const parsed = parseTelegramChannelHtml(SAMPLE_CHANNEL_HTML, 'trustedpay1', now);
+
+  assert.equal(parsed.channelName, 'TrustedPay Updates');
+  assert.equal(parsed.channelHandle, '@trustedpay1');
+  assert.equal(parsed.verified, true);
+  assert.equal(parsed.latestMessageId, 12);
+  assert.equal(parsed.posts.length, 2);
+
+  // Ordered newest-first
+  assert.equal(parsed.posts[0].messageId, 12);
+  assert.equal(parsed.posts[0].text, 'Second original post at the top!');
+  assert.equal(parsed.posts[0].timestamp, '2m');
+
+  assert.equal(parsed.posts[1].messageId, 11);
+  assert.equal(parsed.posts[1].text, 'Original release note & update.\n\nLine two 🔥');
+  assert.equal(parsed.posts[1].mediaItems.length, 1);
+  assert.match(parsed.posts[1].mediaItems[0].url, /^\/api\/telegram\/avatar\?url=/);
+});
+
+test('applyPolledMessages puts new/updated posts at top when at top, and queues pending banner count when scrolled down', () => {
+  const now = Date.parse('2026-11-29T18:02:00+00:00');
+  const parsed = parseTelegramChannelHtml(SAMPLE_CHANNEL_HTML, 'trustedpay1', now);
+
+  const seedExisting: NewsPost[] = [
+    {
+      id: 'post-seed',
+      channelId: 'ch-pitch',
+      sourceName: 'Addis Pitch',
+      sourceHandle: '@addispitch',
+      verified: true,
+      timestamp: '1h',
+      amharicText: 'Existing post',
+      originalText: 'Existing post',
+      upCount: 0,
+      downCount: 0,
+      vote: null,
+      bookmarked: false,
+      viewsCount: 0,
+      viewed: false,
+      comments: [],
+      adjusted: false,
+    },
+  ];
+
+  // Poll 1 while at top -> new posts come straight to the top
+  const res1 = applyPolledMessages({
+    existingPosts: seedExisting,
+    pendingPosts: [],
+    incoming: parsed.posts,
+    isScrolledDown: false,
+    now,
+  });
+  assert.equal(res1.addedCount, 2);
+  assert.equal(res1.pendingPosts.length, 0);
+  assert.equal(res1.posts[0].id, 'tg-trustedpay1-12');
+  assert.equal(res1.posts[0].rawPulled, true);
+  assert.equal(res1.posts[2].id, 'post-seed');
+
+  // Repeat same poll -> 0 duplicates added
+  const resDup = applyPolledMessages({
+    existingPosts: res1.posts,
+    pendingPosts: res1.pendingPosts,
+    incoming: parsed.posts,
+    isScrolledDown: true,
+    now,
+  });
+  assert.equal(resDup.addedCount, 0);
+  assert.equal(resDup.pendingPosts.length, 0);
+
+  // Poll 2 while scrolled down with 1 new message + 1 edited existing message
+  const poll2 = [
+    {
+      ...parsed.posts[0],
+      id: 'tg-trustedpay1-13',
+      messageId: 13,
+      text: 'Brand new breaking update',
+    },
+    {
+      ...parsed.posts[1],
+      text: 'Original release note (edited)',
+    },
+  ];
+  const res2 = applyPolledMessages({
+    existingPosts: res1.posts,
+    pendingPosts: res1.pendingPosts,
+    incoming: poll2,
+    isScrolledDown: true,
+    now,
+  });
+  assert.equal(res2.addedCount, 2);
+  assert.equal(res2.pendingPosts.length, 2);
+  assert.equal(res2.posts[0].id, 'tg-trustedpay1-12'); // stays anchored while scrolled down
+
+  // User clicks "↑ 2 new messages" -> flushes to top
+  const flushed = flushPendingPosts(res2.posts, res2.pendingPosts);
+  assert.equal(flushed.pendingPosts.length, 0);
+  assert.equal(flushed.posts[0].id, 'tg-trustedpay1-13');
+  assert.equal(flushed.posts[1].id, 'tg-trustedpay1-11');
+  assert.equal(flushed.posts[1].originalText, 'Original release note (edited)');
+});
+
+import {
+  getPollTargetUsernames,
+  normalizeChannelHandles,
+  QUICK_POLL_DELAYS_MS,
+  shouldTriggerImmediatePoll,
+} from './telegramPollParser';
+
+test('getPollTargetUsernames polls strictly active added channels and returns empty when none are added', () => {
+  assert.deepEqual(getPollTargetUsernames([]), []);
+
+  const targets = getPollTargetUsernames([
+    { id: 'ch-durov', name: 'Pavel Durov', handle: '@durov', verified: true, active: true, postCount: 0 },
+    { id: 'ch-muted', name: 'Muted', handle: '@mutedchan', verified: false, active: false, postCount: 0 },
+    { id: 'ch-telegram', name: 'Telegram News', handle: '@telegram', verified: true, active: true, postCount: 0 },
+    { id: 'ch-durov-dup', name: 'Pavel Durov', handle: '@DUROV', verified: true, active: true, postCount: 0 },
+  ]);
+  assert.deepEqual(targets, ['durov', 'telegram']);
+});
+
+test('normalizeChannelHandles sanitizes links, deduplicates, and filters invalid usernames', () => {
+  assert.deepEqual(
+    normalizeChannelHandles([
+      'https://t.me/s/TrustedPay1',
+      '@trustedpay1',
+      'durov',
+      'bad',
+      'https://t.me/+invitehash',
+    ]),
+    ['trustedpay1', 'durov']
+  );
+  assert.deepEqual(QUICK_POLL_DELAYS_MS, [5000, 10000, 15000]);
+});
+
+test('applyPolledMessages refreshes relative timestamps on unchanged posts without flagging them as new', () => {
+  const initialNow = Date.parse('2026-11-29T18:02:00+00:00');
+  const parsed = parseTelegramChannelHtml(SAMPLE_CHANNEL_HTML, 'trustedpay1', initialNow);
+  const firstPass = applyPolledMessages({
+    existingPosts: [],
+    pendingPosts: [],
+    incoming: parsed.posts,
+    isScrolledDown: false,
+    now: initialNow,
+  });
+  assert.equal(firstPass.posts[0].timestamp, '2m');
+
+  const tenMinutesLater = initialNow + 10 * 60_000;
+  const secondPass = applyPolledMessages({
+    existingPosts: firstPass.posts,
+    pendingPosts: [],
+    incoming: parsed.posts,
+    isScrolledDown: false,
+    now: tenMinutesLater,
+  });
+  assert.equal(secondPass.addedCount, 0);
+  assert.equal(secondPass.posts[0].timestamp, '12m');
+});
+
+test('shouldTriggerImmediatePoll enforces minimum cooldown between dynamic syncs', () => {
+  assert.equal(shouldTriggerImmediatePoll(0, 10_000, 3000), true);
+  assert.equal(shouldTriggerImmediatePoll(8_500, 10_000, 3000), false);
+  assert.equal(shouldTriggerImmediatePoll(6_500, 10_000, 3000), true);
+});
+
+test('applyPolledMessages uses processed Amharic posts without originalText and upgrades legacy rawPulled posts', () => {
+  const now = Date.parse('2026-12-01T10:00:00+00:00');
+  const legacyRaw: NewsPost = {
+    id: 'tg-fabrizio-100',
+    channelId: 'ch-fabrizio',
+    sourceName: 'Fabrizio Romano',
+    sourceHandle: '@fabrizio',
+    verified: true,
+    timestamp: '5m',
+    amharicText: '',
+    originalText: 'Champions League quarter-final draw is out!',
+    upCount: 0,
+    downCount: 0,
+    vote: null,
+    bookmarked: false,
+    viewsCount: 0,
+    viewed: false,
+    comments: [],
+    adjusted: false,
+    rawPulled: true,
+    postedAtMs: now - 5 * 60_000,
+  };
+
+  const processedIncoming = [
+    {
+      id: 'tg-fabrizio-100',
+      messageId: 100,
+      channelId: 'ch-fabrizio',
+      channelName: 'Fabrizio Romano',
+      channelHandle: '@fabrizio',
+      verified: true,
+      text: 'የቻምፕየንስ ሊግ የሩብ ፍጻሜ ዕጣ ይፋ ሆኗል!',
+      processedText: 'የቻምፕየንስ ሊግ የሩብ ፍጻሜ ዕጣ ይፋ ሆኗል!',
+      processed: true,
+      mediaItems: [],
+      postedAtMs: now - 5 * 60_000,
+      timestamp: '5m',
+    },
+    {
+      id: 'tg-fabrizio-101',
+      messageId: 101,
+      channelId: 'ch-fabrizio',
+      channelName: 'Fabrizio Romano',
+      channelHandle: '@fabrizio',
+      verified: true,
+      text: 'አርሰናል በፕሪምየር ሊግ አዲስ ድል አስመዘገበ።',
+      processedText: 'አርሰናል በፕሪምየር ሊግ አዲስ ድል አስመዘገበ።',
+      processed: true,
+      mediaItems: [],
+      postedAtMs: now - 60_000,
+      timestamp: '1m',
+    },
+  ];
+
+  const upgraded = applyPolledMessages({
+    existingPosts: [legacyRaw],
+    pendingPosts: [],
+    incoming: processedIncoming,
+    isScrolledDown: false,
+    now,
+  });
+
+  assert.equal(upgraded.addedCount, 2);
+  assert.equal(upgraded.posts[0].id, 'tg-fabrizio-101');
+  assert.equal(upgraded.posts[0].rawPulled, false);
+  assert.equal(upgraded.posts[0].originalText, '');
+  assert.equal(upgraded.posts[0].amharicText, 'አርሰናል በፕሪምየር ሊግ አዲስ ድል አስመዘገበ።');
+
+  assert.equal(upgraded.posts[1].id, 'tg-fabrizio-100');
+  assert.equal(upgraded.posts[1].rawPulled, false);
+  assert.equal(upgraded.posts[1].originalText, '');
+  assert.equal(upgraded.posts[1].amharicText, 'የቻምፕየንስ ሊግ የሩብ ፍጻሜ ዕጣ ይፋ ሆኗል!');
+});
+
+

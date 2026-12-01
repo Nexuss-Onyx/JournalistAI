@@ -1,0 +1,1767 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowUp, Plus, X, Layers } from 'lucide-react';
+import {
+  EMPTY_OWNER_PROFILE,
+  INITIAL_ADMINS,
+  INITIAL_ADMIN_GROUP,
+  INITIAL_CHANNELS,
+  INITIAL_DIRECT_MESSAGES,
+  INITIAL_DRAFTS,
+  INITIAL_GROUP_MESSAGES,
+  INITIAL_POSTS,
+} from './data/seedPosts';
+import type {
+  AdminGroupConfig,
+  ComposerSessionDraft,
+  DirectMessage,
+  DirectMessageReply,
+  DraftPost,
+  ExploreFilter,
+  GroupMessage,
+  InviteSession,
+  NavTab,
+  NewsPost,
+  PinnedMessageInfo,
+  TelegramAuthStatusResponse,
+  TelegramChannel,
+  TelegramPollResponse,
+  TelegramRefreshResponse,
+  TelegramUserProfile,
+} from './types';
+import {
+  addTelegramChannel,
+  applyAiAdjustment,
+  computeChannelPostCounts,
+  computeExploreCounts,
+  createTranslatedPost,
+  filterPosts,
+  markPostViewed,
+  removeDraft,
+  toggleBookmark,
+  toggleVote,
+  unfollowChannel,
+  upsertDraft,
+} from './utils/feedLogic';
+import {
+  OWNER_INVITATION_CODE,
+  addAdminProfile,
+  appendDirectMessage,
+  appendGroupMessage,
+  canManageAdmins,
+  canWriteWorkspace,
+  ensureAdminsHaveInvitationCodes,
+  isAdminMutedReadOnly,
+  removeAdminProfile,
+  toggleAdminMute,
+  toggleDirectMessageReaction,
+  toggleGroupMessageReaction,
+  updateAdminProfile,
+  updateGroupConfig,
+  verifyLocalInvitationCode,
+} from './utils/profileLogic';
+import {
+  applyPolledMessages,
+  flushPendingPosts,
+  getPollTargetUsernames,
+  QUICK_POLL_DELAYS_MS,
+  shouldTriggerImmediatePoll,
+} from './utils/telegramPollParser';
+import { TopBar } from './components/TopBar';
+import { PostCard } from './components/PostCard';
+import { InstagramCommentSheet } from './components/InstagramCommentSheet';
+import { ComposeModal } from './components/ComposeModal';
+import { DesktopNavRail } from './components/DesktopNavRail';
+import { MobileBottomNav } from './components/MobileBottomNav';
+import { ChannelsView } from './components/ChannelsView';
+import { DraftsView } from './components/DraftsView';
+import { ExploreView } from './components/ExploreView';
+import { ProfileView } from './components/ProfileView';
+import { InvitationGate } from './components/InvitationGate';
+import { BrandMark } from './components/BrandMark';
+
+const STORAGE_KEY_POSTS = 'journalist_ai_posts_v4';
+const STORAGE_KEY_DRAFTS = 'journalist_ai_drafts_v2';
+const STORAGE_KEY_COMPOSER = 'journalist_ai_composer_v2';
+const STORAGE_KEY_CHANNELS = 'journalist_ai_channels_v2';
+const STORAGE_KEY_THEME = 'journalist_ai_theme_v1';
+const STORAGE_KEY_ADMINS = 'journalist_ai_admins_v2';
+const STORAGE_KEY_DMS = 'journalist_ai_dm_v2';
+const STORAGE_KEY_DM_PINS = 'journalist_ai_dm_pins_v2';
+const STORAGE_KEY_ADMIN_GROUP = 'journalist_ai_admin_group_v2';
+const STORAGE_KEY_GROUP_MSGS = 'journalist_ai_group_msgs_v2';
+const STORAGE_KEY_INVITE_SESSION = 'journalist_ai_invite_session_v1';
+const POLL_INTERVAL_MS = 60_000;
+
+const LEGACY_SEEDED_STORAGE_KEYS = [
+  'journalist_ai_posts_v3',
+  'journalist_ai_drafts_v1',
+  'journalist_ai_composer_v1',
+  'journalist_ai_channels_v1',
+  'journalist_ai_admins_v1',
+  'journalist_ai_dm_v1',
+  'journalist_ai_admin_group_v1',
+  'journalist_ai_group_msgs_v1',
+  'journalist_ai_owner_v1',
+];
+
+const EMPTY_COMPOSER_DRAFT: ComposerSessionDraft = {
+  editingDraftId: null,
+  sourceText: '',
+  amharicText: '',
+  sourceName: '',
+  sourceHandle: '',
+  mediaItems: [],
+  stage: 'compose',
+};
+
+function loadInitialPosts(): NewsPost[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_POSTS);
+    if (!raw) return INITIAL_POSTS;
+    const parsed = JSON.parse(raw) as NewsPost[];
+    return Array.isArray(parsed) ? parsed : INITIAL_POSTS;
+  } catch {
+    return INITIAL_POSTS;
+  }
+}
+
+function loadInitialDrafts(): DraftPost[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_DRAFTS);
+    if (!raw) return INITIAL_DRAFTS;
+    const parsed = JSON.parse(raw) as DraftPost[];
+    return Array.isArray(parsed) ? parsed : INITIAL_DRAFTS;
+  } catch {
+    return INITIAL_DRAFTS;
+  }
+}
+
+function loadInitialComposerDraft(): ComposerSessionDraft {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_COMPOSER);
+    if (!raw) return EMPTY_COMPOSER_DRAFT;
+    const parsed = JSON.parse(raw) as Partial<ComposerSessionDraft>;
+    return {
+      editingDraftId: parsed.editingDraftId ?? null,
+      sourceText: typeof parsed.sourceText === 'string' ? parsed.sourceText : '',
+      amharicText: typeof parsed.amharicText === 'string' ? parsed.amharicText : '',
+      sourceName: typeof parsed.sourceName === 'string' ? parsed.sourceName : '',
+      sourceHandle: typeof parsed.sourceHandle === 'string' ? parsed.sourceHandle : '',
+      mediaItems: Array.isArray(parsed.mediaItems) ? parsed.mediaItems : [],
+      stage: parsed.stage === 'review' ? 'review' : 'compose',
+    };
+  } catch {
+    return EMPTY_COMPOSER_DRAFT;
+  }
+}
+
+function loadInitialDarkMode(): boolean {
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY_THEME);
+    if (saved === 'light') return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+function loadInitialChannels(): TelegramChannel[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_CHANNELS);
+    if (!raw) return INITIAL_CHANNELS;
+    const parsed = JSON.parse(raw) as TelegramChannel[];
+    return Array.isArray(parsed) ? parsed : INITIAL_CHANNELS;
+  } catch {
+    return INITIAL_CHANNELS;
+  }
+}
+
+function loadInitialAdmins(): TelegramUserProfile[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_ADMINS);
+    if (!raw) return INITIAL_ADMINS;
+    const parsed = JSON.parse(raw) as TelegramUserProfile[];
+    return Array.isArray(parsed) ? ensureAdminsHaveInvitationCodes(parsed) : INITIAL_ADMINS;
+  } catch {
+    return INITIAL_ADMINS;
+  }
+}
+
+function loadInitialInviteSession(): InviteSession | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_INVITE_SESSION);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<InviteSession>;
+    if (parsed.role !== 'owner' && parsed.role !== 'admin') return null;
+    if (typeof parsed.code !== 'string' || !parsed.code.trim()) return null;
+    return {
+      role: parsed.role,
+      code: parsed.code,
+      unlockedAt: typeof parsed.unlockedAt === 'number' ? parsed.unlockedAt : Date.now(),
+      adminId: typeof parsed.adminId === 'string' ? parsed.adminId : undefined,
+      adminProfile: parsed.adminProfile,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function loadInitialDirectMessages(): Record<string, DirectMessage[]> {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_DMS);
+    if (!raw) return INITIAL_DIRECT_MESSAGES;
+    const parsed = JSON.parse(raw) as Record<string, DirectMessage[]>;
+    return parsed && typeof parsed === 'object' ? parsed : INITIAL_DIRECT_MESSAGES;
+  } catch {
+    return INITIAL_DIRECT_MESSAGES;
+  }
+}
+
+function loadInitialAdminGroup(): AdminGroupConfig {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_ADMIN_GROUP);
+    if (!raw) return INITIAL_ADMIN_GROUP;
+    const parsed = JSON.parse(raw) as AdminGroupConfig;
+    return parsed && typeof parsed.name === 'string' && parsed.name.trim()
+      ? parsed
+      : INITIAL_ADMIN_GROUP;
+  } catch {
+    return INITIAL_ADMIN_GROUP;
+  }
+}
+
+function loadInitialGroupMessages(): GroupMessage[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_GROUP_MSGS);
+    if (!raw) return INITIAL_GROUP_MESSAGES;
+    const parsed = JSON.parse(raw) as GroupMessage[];
+    return Array.isArray(parsed) ? parsed : INITIAL_GROUP_MESSAGES;
+  } catch {
+    return INITIAL_GROUP_MESSAGES;
+  }
+}
+
+function loadInitialDirectPins(): Record<string, PinnedMessageInfo | null> {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_DM_PINS);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, PinnedMessageInfo | null>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+export default function App() {
+  const [sessionChecking, setSessionChecking] = useState(true);
+  const [retryingEnvSession, setRetryingEnvSession] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [inviteSession, setInviteSession] = useState<InviteSession | null>(loadInitialInviteSession);
+  const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
+  const [lastMonitoredEventAt, setLastMonitoredEventAt] = useState<number | null>(null);
+  const isOwnerSession = canManageAdmins(inviteSession?.role);
+
+  const [posts, setPosts] = useState<NewsPost[]>(loadInitialPosts);
+  const [drafts, setDrafts] = useState<DraftPost[]>(loadInitialDrafts);
+  const [composerDraft, setComposerDraft] = useState<ComposerSessionDraft>(
+    loadInitialComposerDraft
+  );
+  const [channels, setChannels] = useState<TelegramChannel[]>(loadInitialChannels);
+  const [ownerProfile, setOwnerProfile] = useState<TelegramUserProfile>(EMPTY_OWNER_PROFILE);
+  const [admins, setAdmins] = useState<TelegramUserProfile[]>(loadInitialAdmins);
+  const [messagesByAdmin, setMessagesByAdmin] = useState<Record<string, DirectMessage[]>>(
+    loadInitialDirectMessages
+  );
+  const [pinnedByAdmin, setPinnedByAdmin] = useState<Record<string, PinnedMessageInfo | null>>(
+    loadInitialDirectPins
+  );
+  const [adminGroup, setAdminGroup] = useState<AdminGroupConfig>(loadInitialAdminGroup);
+  const [groupMessages, setGroupMessages] = useState<GroupMessage[]>(loadInitialGroupMessages);
+  const [selectedAdminId, setSelectedAdminId] = useState<string | null>(null);
+  const [darkMode, setDarkMode] = useState<boolean>(loadInitialDarkMode);
+  const [activeTab, setActiveTab] = useState<NavTab>('feed');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [exploreFilter, setExploreFilter] = useState<ExploreFilter>(null);
+  const [selectedChannelId, setSelectedChannelId] = useState<string | null>(null);
+  const [commentPostId, setCommentPostId] = useState<string | null>(null);
+  const [composeOpen, setComposeOpen] = useState(false);
+  const [pendingNewPosts, setPendingNewPosts] = useState<NewsPost[]>([]);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const [telegramStatus, setTelegramStatus] = useState({
+    connected: false,
+    apiIdConfigured: false,
+    sessionConfigured: false,
+  });
+
+  const feedTopRef = useRef<HTMLDivElement>(null);
+  const postsRef = useRef<NewsPost[]>(posts);
+  const pendingPostsRef = useRef<NewsPost[]>(pendingNewPosts);
+  const channelsRef = useRef<TelegramChannel[]>(channels);
+  const isScrolledDownRef = useRef(false);
+  const inFlightPollsRef = useRef<Map<string, Promise<void>>>(new Map());
+  const lastPollAtRef = useRef<number>(0);
+  const quickPollTimersRef = useRef<number[]>([]);
+
+  postsRef.current = posts;
+  pendingPostsRef.current = pendingNewPosts;
+  channelsRef.current = channels;
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (darkMode) {
+      root.classList.add('dark');
+      localStorage.setItem(STORAGE_KEY_THEME, 'dark');
+    } else {
+      root.classList.remove('dark');
+      localStorage.setItem(STORAGE_KEY_THEME, 'light');
+    }
+  }, [darkMode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_POSTS, JSON.stringify(posts));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [posts]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_DRAFTS, JSON.stringify(drafts));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [drafts]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_COMPOSER, JSON.stringify(composerDraft));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [composerDraft]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_CHANNELS, JSON.stringify(channels));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [channels]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_ADMINS, JSON.stringify(admins));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [admins]);
+
+  useEffect(() => {
+    try {
+      if (inviteSession) {
+        localStorage.setItem(STORAGE_KEY_INVITE_SESSION, JSON.stringify(inviteSession));
+      } else {
+        localStorage.removeItem(STORAGE_KEY_INVITE_SESSION);
+      }
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [inviteSession]);
+
+  useEffect(() => {
+    if (!isOwnerSession) return;
+    void fetch('/api/invites/register', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ownerCode: OWNER_INVITATION_CODE,
+        replace: true,
+        admins,
+      }),
+    }).catch(() => {});
+  }, [isOwnerSession, admins]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    function handleStorageSync(e: StorageEvent) {
+      if (e.key === STORAGE_KEY_ADMINS && e.newValue) {
+        try {
+          const parsed = JSON.parse(e.newValue) as TelegramUserProfile[];
+          if (Array.isArray(parsed)) {
+            setAdmins(ensureAdminsHaveInvitationCodes(parsed));
+          }
+        } catch {
+          // Ignore malformed storage payload
+        }
+      }
+    }
+    window.addEventListener('storage', handleStorageSync);
+    return () => window.removeEventListener('storage', handleStorageSync);
+  }, []);
+
+  useEffect(() => {
+    if (!inviteSession || inviteSession.role !== 'admin') return;
+    let cancelled = false;
+
+    async function checkAdminInviteStatus() {
+      if (!inviteSession || inviteSession.role !== 'admin') return;
+      try {
+        const res = await fetch(
+          `/api/invites/status?code=${encodeURIComponent(inviteSession.code)}`,
+          { cache: 'no-store' }
+        );
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as {
+          valid?: boolean;
+          revoked?: boolean;
+          admin?: TelegramUserProfile;
+        };
+        if (cancelled) return;
+        if (data.valid === false && data.revoked) {
+          try {
+            localStorage.removeItem(STORAGE_KEY_INVITE_SESSION);
+          } catch {
+            // Ignore storage removal errors
+          }
+          setInviteSession(null);
+          setSelectedAdminId(null);
+          setActiveTab('feed');
+          return;
+        }
+        if (data.valid && data.admin) {
+          const serverAdmin = data.admin;
+          setInviteSession((prev) => {
+            if (!prev || prev.role !== 'admin') return prev;
+            if (prev.adminProfile?.muted === serverAdmin.muted) return prev;
+            return {
+              ...prev,
+              adminId: serverAdmin.id,
+              adminProfile: {
+                ...(prev.adminProfile ?? serverAdmin),
+                ...serverAdmin,
+              },
+            };
+          });
+        }
+      } catch {
+        // Ignore transient network errors during invite status check
+      }
+    }
+
+    void checkAdminInviteStatus();
+    const timer = window.setInterval(() => {
+      void checkAdminInviteStatus();
+    }, 15_000);
+    const onFocus = () => {
+      void checkAdminInviteStatus();
+    };
+    window.addEventListener('focus', onFocus);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [inviteSession?.role, inviteSession?.code]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_DMS, JSON.stringify(messagesByAdmin));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [messagesByAdmin]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_DM_PINS, JSON.stringify(pinnedByAdmin));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [pinnedByAdmin]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_ADMIN_GROUP, JSON.stringify(adminGroup));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [adminGroup]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_GROUP_MSGS, JSON.stringify(groupMessages));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [groupMessages]);
+
+  const fetchSessionStatus = useCallback(async (isRetry = false): Promise<boolean> => {
+    try {
+      const res = await fetch('/api/telegram/auth/status', { cache: 'no-store' });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const data = (await res.json()) as TelegramAuthStatusResponse;
+      setLastSyncedAt(data.lastSyncedAt ?? null);
+      setLastMonitoredEventAt(data.lastMonitoredEventAt ?? null);
+      setTelegramStatus({
+        connected: Boolean(data.authenticated),
+        apiIdConfigured: Boolean(data.apiConfigured),
+        sessionConfigured: Boolean(data.sessionConfigured),
+      });
+      if (data.authenticated && data.user) {
+        setOwnerProfile({ ...data.user, lastSeen: 'online' });
+        setAuthError(null);
+      } else {
+        setOwnerProfile(EMPTY_OWNER_PROFILE);
+        setAuthError(
+          data.error ||
+            (!data.apiConfigured || !data.sessionConfigured
+              ? 'Vercel Telegram environment variables (TELEGRAM_API_ID, TELEGRAM_API_HASH, SESSION_STRING) are not configured.'
+              : 'Configured Telegram session could not connect.')
+        );
+      }
+      return true;
+    } catch {
+      if (!isRetry) {
+        setOwnerProfile(EMPTY_OWNER_PROFILE);
+        setTelegramStatus({
+          connected: false,
+          apiIdConfigured: false,
+          sessionConfigured: false,
+        });
+        setAuthError('Could not connect to Telegram session endpoint.');
+      }
+      return false;
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    try {
+      for (const key of LEGACY_SEEDED_STORAGE_KEYS) {
+        localStorage.removeItem(key);
+      }
+    } catch {
+      // Ignore storage removal errors
+    }
+
+    async function initSession() {
+      const ok = await fetchSessionStatus(true);
+      if (cancelled) return;
+      if (ok) {
+        setSessionChecking(false);
+        return;
+      }
+      window.setTimeout(() => {
+        if (cancelled) return;
+        void fetchSessionStatus(false).finally(() => {
+          if (!cancelled) setSessionChecking(false);
+        });
+      }, 1200);
+    }
+
+    void initSession();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [fetchSessionStatus]);
+
+  // Track feed scroll position; auto-flush pending new posts when user returns to top
+  useEffect(() => {
+    function handleScroll() {
+      const scrolledDown = window.scrollY > 120;
+      isScrolledDownRef.current = scrolledDown;
+
+      if (window.scrollY <= 40 && pendingPostsRef.current.length > 0) {
+        const flushed = flushPendingPosts(postsRef.current, pendingPostsRef.current);
+        postsRef.current = flushed.posts;
+        pendingPostsRef.current = [];
+        setPosts(flushed.posts);
+        setPendingNewPosts([]);
+      }
+    }
+
+    handleScroll();
+    window.addEventListener('scroll', handleScroll, { passive: true });
+    return () => window.removeEventListener('scroll', handleScroll);
+  }, []);
+
+  const applyPollPayload = useCallback((data: TelegramPollResponse) => {
+    if (!data.ok || !Array.isArray(data.posts) || data.posts.length === 0) {
+      return;
+    }
+
+    const stillTracked = channelsRef.current.find(
+      (ch) =>
+        ch.active &&
+        (ch.id === `ch-${data.channel}` ||
+          ch.handle.replace(/^@+/, '').trim().toLowerCase() === data.channel)
+    );
+    if (!stillTracked) {
+      return;
+    }
+
+    if (
+      (data.channelName && data.channelName !== stillTracked.name) ||
+      (data.verified && !stillTracked.verified)
+    ) {
+      setChannels((prev) =>
+        prev.map((ch) =>
+          ch.id === stillTracked.id
+            ? {
+                ...ch,
+                name: data.channelName || ch.name,
+                verified: data.verified || ch.verified,
+              }
+            : ch
+        )
+      );
+    }
+
+    const merged = applyPolledMessages({
+      existingPosts: postsRef.current,
+      pendingPosts: pendingPostsRef.current,
+      incoming: data.posts,
+      isScrolledDown: isScrolledDownRef.current,
+    });
+
+    if (
+      merged.addedCount > 0 ||
+      merged.posts !== postsRef.current ||
+      merged.pendingPosts !== pendingPostsRef.current
+    ) {
+      postsRef.current = merged.posts;
+      pendingPostsRef.current = merged.pendingPosts;
+      setPosts(merged.posts);
+      setPendingNewPosts(merged.pendingPosts);
+      if (merged.addedCount > 0) {
+        setLastMonitoredEventAt(Date.now());
+      }
+    }
+  }, []);
+
+  const pollTelegramChannel = useCallback(
+    async (channelUsername: string) => {
+      const clean = channelUsername.replace(/^@+/, '').trim().toLowerCase();
+      if (!clean) return;
+
+      const existingPromise = inFlightPollsRef.current.get(clean);
+      if (existingPromise) {
+        return existingPromise;
+      }
+
+      const task = (async () => {
+        const controller =
+          typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timeoutId = controller
+          ? window.setTimeout(() => controller.abort(), 15_000)
+          : null;
+        try {
+          const response = await fetch(
+            `/api/telegram/poll?channel=${encodeURIComponent(clean)}`,
+            { cache: 'no-store', signal: controller?.signal }
+          );
+          if (!response.ok) return;
+          const data = (await response.json()) as TelegramPollResponse;
+          applyPollPayload(data);
+        } catch {
+          // Ignore transient network errors during background poll
+        } finally {
+          if (timeoutId !== null) window.clearTimeout(timeoutId);
+          inFlightPollsRef.current.delete(clean);
+        }
+      })();
+
+      inFlightPollsRef.current.set(clean, task);
+      return task;
+    },
+    [applyPollPayload]
+  );
+
+  const activeChannelKeys = useMemo(
+    () => getPollTargetUsernames(channels).join(','),
+    [channels]
+  );
+
+  const hasConnectedTelegramEnv =
+    telegramStatus.connected && Boolean(ownerProfile.fetchedFromTelegram);
+  const canAccessApp = Boolean(inviteSession) && !sessionChecking && hasConnectedTelegramEnv;
+
+  // 1-minute polling engine + live MTProto SSE trigger + visibility/focus catch-up
+  useEffect(() => {
+    if (!canAccessApp) return;
+
+    let cancelled = false;
+
+    async function pollAllActiveChannels() {
+      const targets = getPollTargetUsernames(channelsRef.current);
+      if (targets.length === 0) return;
+
+      lastPollAtRef.current = Date.now();
+      await Promise.all(
+        targets.map(async (target) => {
+          if (cancelled) return;
+          await pollTelegramChannel(target);
+        })
+      );
+      if (!cancelled) {
+        setLastSyncedAt(new Date().toISOString());
+      }
+    }
+
+    function handleWakeSync() {
+      if (cancelled) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      if (!shouldTriggerImmediatePoll(lastPollAtRef.current, Date.now(), 3000)) {
+        return;
+      }
+      void pollAllActiveChannels();
+    }
+
+    void pollAllActiveChannels();
+    const timer = window.setInterval(() => {
+      void pollAllActiveChannels();
+    }, POLL_INTERVAL_MS);
+
+    document.addEventListener('visibilitychange', handleWakeSync);
+    window.addEventListener('focus', handleWakeSync);
+    window.addEventListener('online', handleWakeSync);
+    window.addEventListener('pageshow', handleWakeSync);
+
+    let eventSource: EventSource | null = null;
+    if (activeChannelKeys && typeof EventSource !== 'undefined') {
+      eventSource = new EventSource(
+        `/api/telegram/stream?channels=${encodeURIComponent(activeChannelKeys)}`
+      );
+      eventSource.addEventListener('connected', () => {
+        if (cancelled) return;
+        if (shouldTriggerImmediatePoll(lastPollAtRef.current, Date.now(), 5000)) {
+          void pollAllActiveChannels();
+        }
+      });
+      eventSource.addEventListener('telegram_update', (evt) => {
+        if (cancelled) return;
+        const activeTargets = getPollTargetUsernames(channelsRef.current);
+        if (activeTargets.length === 0) return;
+
+        let updatedChannels: string[] = ['*'];
+        try {
+          const payload = JSON.parse((evt as MessageEvent<string>).data) as {
+            channels?: string[];
+          };
+          if (Array.isArray(payload.channels) && payload.channels.length > 0) {
+            updatedChannels = payload.channels.map((c) => c.toLowerCase());
+          }
+        } catch {
+          updatedChannels = ['*'];
+        }
+
+        const targetsToRefresh = updatedChannels.includes('*')
+          ? activeTargets
+          : activeTargets.filter((target) => updatedChannels.includes(target));
+
+        if (targetsToRefresh.length > 0) {
+          lastPollAtRef.current = Date.now();
+          void Promise.all(targetsToRefresh.map((t) => pollTelegramChannel(t))).then(() => {
+            if (!cancelled) {
+              setLastSyncedAt(new Date().toISOString());
+            }
+          });
+        }
+      });
+    }
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleWakeSync);
+      window.removeEventListener('focus', handleWakeSync);
+      window.removeEventListener('online', handleWakeSync);
+      window.removeEventListener('pageshow', handleWakeSync);
+      eventSource?.close();
+    };
+  }, [canAccessApp, activeChannelKeys, pollTelegramChannel]);
+
+  const exploreCounts = useMemo(() => computeExploreCounts(posts), [posts]);
+
+  const channelsWithCounts = useMemo(
+    () => computeChannelPostCounts(channels, posts),
+    [channels, posts]
+  );
+
+  const activeChannelSet = useMemo(() => {
+    const map = new Map<string, boolean>();
+    for (const ch of channels) {
+      map.set(ch.id, ch.active);
+    }
+    return map;
+  }, [channels]);
+
+  const visiblePosts = useMemo(() => {
+    const filtered = filterPosts(posts, {
+      searchQuery,
+      channelId: selectedChannelId,
+      exploreFilter: activeTab === 'explore' ? exploreFilter : null,
+    });
+    return filtered.filter((post) => activeChannelSet.get(post.channelId) ?? true);
+  }, [posts, activeTab, exploreFilter, searchQuery, selectedChannelId, activeChannelSet]);
+
+  const activeCommentPost = useMemo(
+    () => posts.find((p) => p.id === commentPostId) ?? null,
+    [posts, commentPostId]
+  );
+
+  const selectedChannel = useMemo(
+    () => channels.find((c) => c.id === selectedChannelId) ?? null,
+    [channels, selectedChannelId]
+  );
+
+  function handleVote(postId: string, direction: 'up' | 'down') {
+    if (!canWrite) return;
+    setPosts((prev) =>
+      prev.map((post) => (post.id === postId ? toggleVote(post, direction) : post))
+    );
+  }
+
+  function handleToggleBookmark(postId: string) {
+    if (!canWrite) return;
+    setPosts((prev) =>
+      prev.map((post) => (post.id === postId ? toggleBookmark(post) : post))
+    );
+  }
+
+  const handleMarkViewed = useCallback((postId: string) => {
+    setPosts((prev) =>
+      prev.map((post) => (post.id === postId ? markPostViewed(post) : post))
+    );
+  }, []);
+
+  function handleApplyRevision(
+    postId: string,
+    instruction: string,
+    revisedAmharic: string,
+    editorNote: string
+  ) {
+    if (!canWrite) return;
+    setPosts((prev) =>
+      prev.map((post) =>
+        post.id === postId
+          ? applyAiAdjustment(post, instruction, revisedAmharic, editorNote, 'now')
+          : post
+      )
+    );
+  }
+
+  function handleSaveDraft(currentDraft: ComposerSessionDraft) {
+    if (!canWrite) return;
+    const fallbackHandle =
+      ownerProfile.username || (ownerProfile.phone ? ownerProfile.phone : '@telegram');
+    const rawHandle = currentDraft.sourceHandle.trim() || fallbackHandle;
+    const normalizedHandle = rawHandle.startsWith('@') ? rawHandle : `@${rawHandle}`;
+    const draftToSave: DraftPost = {
+      id: currentDraft.editingDraftId ?? `draft-${Date.now()}`,
+      sourceText: currentDraft.sourceText.trim(),
+      amharicText: currentDraft.amharicText.trim(),
+      sourceName: currentDraft.sourceName.trim() || ownerProfile.name || 'Telegram User',
+      sourceHandle: normalizedHandle,
+      mediaItems: currentDraft.mediaItems,
+      updatedAt: Date.now(),
+      timestampLabel: 'now',
+    };
+
+    setDrafts((prev) => upsertDraft(prev, draftToSave));
+    setComposerDraft(EMPTY_COMPOSER_DRAFT);
+    setComposeOpen(false);
+    setActiveTab('drafts');
+  }
+
+  function handlePublishPost(currentDraft: ComposerSessionDraft) {
+    if (!canWrite) return;
+    const amharicBody = currentDraft.amharicText.trim() || currentDraft.sourceText.trim();
+    if (!amharicBody) return;
+
+    const fallbackHandle =
+      ownerProfile.username || (ownerProfile.phone ? ownerProfile.phone : '@telegram');
+    const newPost = createTranslatedPost({
+      sourceText: currentDraft.sourceText.trim() || amharicBody,
+      amharicText: amharicBody,
+      sourceName: currentDraft.sourceName.trim() || ownerProfile.name || 'Telegram User',
+      sourceHandle: currentDraft.sourceHandle.trim() || fallbackHandle,
+      mediaItems: currentDraft.mediaItems,
+    });
+
+    setPosts((prev) => [newPost, ...prev]);
+    if (currentDraft.editingDraftId) {
+      setDrafts((prev) => removeDraft(prev, currentDraft.editingDraftId!));
+    }
+    setComposerDraft(EMPTY_COMPOSER_DRAFT);
+    setComposeOpen(false);
+    setActiveTab('feed');
+    setSelectedChannelId(null);
+  }
+
+  function handleOpenSavedDraft(draftId: string) {
+    if (!canWrite) return;
+    const target = drafts.find((d) => d.id === draftId);
+    if (!target) return;
+    setComposerDraft({
+      editingDraftId: target.id,
+      sourceText: target.sourceText,
+      amharicText: target.amharicText,
+      sourceName: target.sourceName,
+      sourceHandle: target.sourceHandle,
+      mediaItems: target.mediaItems,
+      stage: target.amharicText.trim() ? 'review' : 'compose',
+    });
+    setComposeOpen(true);
+  }
+
+  function handleDeleteDraft(draftId: string) {
+    if (!canWrite) return;
+    setDrafts((prev) => removeDraft(prev, draftId));
+    if (composerDraft.editingDraftId === draftId) {
+      setComposerDraft(EMPTY_COMPOSER_DRAFT);
+    }
+  }
+
+  function handleStartNewDraft() {
+    if (!canWrite) return;
+    setComposerDraft(EMPTY_COMPOSER_DRAFT);
+    setComposeOpen(true);
+  }
+
+  function handleToggleChannel(channelId: string) {
+    if (!canWrite) return;
+    const toggled = channelsRef.current.find((ch) => ch.id === channelId);
+    const nextChannels = channelsRef.current.map((ch) =>
+      ch.id === channelId ? { ...ch, active: !ch.active } : ch
+    );
+    channelsRef.current = nextChannels;
+    setChannels(nextChannels);
+    if (toggled && !toggled.active) {
+      void pollTelegramChannel(toggled.handle);
+    }
+  }
+
+  function handleUnfollowChannel(channelId: string) {
+    if (!canWrite) return;
+    const nextChannels = unfollowChannel(channelsRef.current, channelId);
+    channelsRef.current = nextChannels;
+    setChannels(nextChannels);
+
+    const remainingPosts = postsRef.current.filter((p) => p.channelId !== channelId);
+    const remainingPending = pendingPostsRef.current.filter((p) => p.channelId !== channelId);
+    postsRef.current = remainingPosts;
+    pendingPostsRef.current = remainingPending;
+    setPosts(remainingPosts);
+    setPendingNewPosts(remainingPending);
+
+    if (selectedChannelId === channelId) {
+      setSelectedChannelId(null);
+    }
+  }
+
+  function handleAddChannel(nextChannel: {
+    id: string;
+    name: string;
+    handle: string;
+    verified?: boolean;
+  }): { added: boolean; error?: string } {
+    if (!canWrite) {
+      return { added: false, error: 'Read-only permission active.' };
+    }
+    const outcome = addTelegramChannel(channelsRef.current, nextChannel);
+    if (outcome.added) {
+      channelsRef.current = outcome.channels;
+      setChannels(outcome.channels);
+      void pollTelegramChannel(nextChannel.handle);
+    }
+    return { added: outcome.added, error: outcome.error };
+  }
+
+  async function handleRefreshOwner(): Promise<{ ok: boolean; error?: string }> {
+    try {
+      const response = await fetch('/api/telegram/owner');
+      const data = (await response.json()) as {
+        connected?: boolean;
+        owner?: TelegramUserProfile | null;
+      };
+      if (!response.ok || !data.connected || !data.owner) {
+        return { ok: false, error: 'Could not refresh authenticated Telegram profile.' };
+      }
+      setOwnerProfile({ ...data.owner, lastSeen: 'online' });
+      setLastSyncedAt(new Date().toISOString());
+      return { ok: true };
+    } catch {
+      return { ok: false, error: 'Network error while refreshing Telegram profile.' };
+    }
+  }
+
+  async function handleVerifyInvitationCode(
+    rawCode: string
+  ): Promise<{ ok: boolean; error?: string }> {
+    const localResult = verifyLocalInvitationCode(rawCode, admins);
+    if (localResult.ok) {
+      const nextSession: InviteSession =
+        localResult.role === 'owner'
+          ? { role: 'owner', code: localResult.code, unlockedAt: Date.now() }
+          : {
+              role: 'admin',
+              code: localResult.code,
+              unlockedAt: Date.now(),
+              adminId: localResult.admin.id,
+              adminProfile: localResult.admin,
+            };
+      try {
+        localStorage.setItem(STORAGE_KEY_INVITE_SESSION, JSON.stringify(nextSession));
+      } catch {
+        // Ignore storage quota errors
+      }
+      setInviteSession(nextSession);
+      return { ok: true };
+    }
+
+    try {
+      const res = await fetch('/api/invites/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: rawCode }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        role?: 'owner' | 'admin';
+        admin?: TelegramUserProfile;
+        error?: string;
+      };
+      if (res.ok && data.ok && data.role) {
+        const nextSession: InviteSession =
+          data.role === 'owner'
+            ? { role: 'owner', code: OWNER_INVITATION_CODE, unlockedAt: Date.now() }
+            : {
+                role: 'admin',
+                code: rawCode.trim().toUpperCase(),
+                unlockedAt: Date.now(),
+                adminId: data.admin?.id,
+                adminProfile: data.admin,
+              };
+        try {
+          localStorage.setItem(STORAGE_KEY_INVITE_SESSION, JSON.stringify(nextSession));
+        } catch {
+          // Ignore storage quota errors
+        }
+        setInviteSession(nextSession);
+        return { ok: true };
+      }
+      return { ok: false, error: data.error || localResult.error };
+    } catch {
+      return { ok: false, error: localResult.error };
+    }
+  }
+
+  async function handleSignOut(): Promise<void> {
+    try {
+      localStorage.removeItem(STORAGE_KEY_INVITE_SESSION);
+    } catch {
+      // Ignore storage error
+    }
+    setInviteSession(null);
+    setSelectedAdminId(null);
+    setActiveTab('feed');
+  }
+
+  async function handleAddAdminByUsername(
+    usernameInput: string
+  ): Promise<{ added: boolean; error?: string }> {
+    if (!isOwnerSession) {
+      return { added: false, error: 'Only the owner can add admins.' };
+    }
+
+    try {
+      const response = await fetch('/api/telegram/user', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ input: usernameInput }),
+      });
+      const data = (await response.json()) as {
+        valid?: boolean;
+        id?: string;
+        name?: string;
+        username?: string;
+        bio?: string;
+        avatarUrl?: string | null;
+        lastSeen?: string;
+        verified?: boolean;
+        fetchedFromTelegram?: boolean;
+        error?: string;
+      };
+      if (!response.ok || !data.valid || !data.username || !data.name) {
+        return { added: false, error: data.error || 'Could not verify Telegram username.' };
+      }
+      const outcome = addAdminProfile(
+        admins,
+        {
+          id: data.id,
+          name: data.name,
+          username: data.username,
+          bio: data.bio,
+          avatarUrl: data.avatarUrl,
+          lastSeen: data.lastSeen,
+          verified: data.verified,
+          groupsInCommon: Math.max(1, Math.min(channels.length, 3)),
+          fetchedFromTelegram: data.fetchedFromTelegram,
+        },
+        ownerProfile.username,
+        inviteSession?.role ?? 'admin'
+      );
+      if (outcome.added && outcome.addedAdmin) {
+        setAdmins(outcome.admins);
+        void fetch('/api/invites/register', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ownerCode: OWNER_INVITATION_CODE, admin: outcome.addedAdmin }),
+        }).catch(() => {});
+      }
+      return { added: outcome.added, error: outcome.error };
+    } catch {
+      return { added: false, error: 'Network error while loading Telegram details.' };
+    }
+  }
+
+  async function handleRefreshAdmin(admin: TelegramUserProfile) {
+    try {
+      const response = await fetch('/api/telegram/user', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ input: admin.username }),
+      });
+      if (!response.ok) return;
+      const data = (await response.json()) as {
+        valid?: boolean;
+        name?: string;
+        bio?: string;
+        avatarUrl?: string | null;
+        verified?: boolean;
+        lastSeen?: string;
+        fetchedFromTelegram?: boolean;
+      };
+      if (data.valid) {
+        setAdmins((prev) =>
+          updateAdminProfile(prev, {
+            id: admin.id,
+            name: data.name || admin.name,
+            bio: data.bio || admin.bio,
+            avatarUrl: data.avatarUrl ?? admin.avatarUrl,
+            verified: Boolean(data.verified || admin.verified),
+            lastSeen: data.lastSeen || admin.lastSeen,
+            fetchedFromTelegram: Boolean(data.fetchedFromTelegram),
+          })
+        );
+      }
+    } catch {
+      // Ignore refresh error when offline
+    }
+  }
+
+  function handleToggleAdminMute(adminId: string) {
+    if (!isOwnerSession) return;
+    setAdmins((prev) => toggleAdminMute(prev, adminId, inviteSession?.role ?? 'admin'));
+  }
+
+  function handleRemoveAdmin(adminId: string) {
+    if (!isOwnerSession) return;
+    setAdmins((prev) => removeAdminProfile(prev, adminId, inviteSession?.role ?? 'admin'));
+    if (selectedAdminId === adminId) {
+      setSelectedAdminId(null);
+    }
+  }
+
+  function handleSendDirectMessage(
+    adminId: string,
+    params: { text: string; replyTo?: DirectMessageReply; mediaUrl?: string }
+  ) {
+    if (!canWrite) return;
+    setMessagesByAdmin((prev) =>
+      appendDirectMessage(prev, {
+        adminId,
+        sender: isOwnerSession ? 'owner' : 'admin',
+        text: params.text,
+        replyTo: params.replyTo,
+        mediaUrl: params.mediaUrl,
+      })
+    );
+  }
+
+  function handleToggleDirectReaction(adminId: string, messageId: string, emoji: string) {
+    if (!canWrite) return;
+    setMessagesByAdmin((prev) =>
+      toggleDirectMessageReaction(prev, adminId, messageId, emoji)
+    );
+  }
+
+  function handlePinDirectMessage(adminId: string, msg: DirectMessage | null) {
+    if (!canWrite) return;
+    const adminName = admins.find((a) => a.id === adminId)?.name ?? 'Admin';
+    setPinnedByAdmin((prev) => ({
+      ...prev,
+      [adminId]: msg
+        ? {
+            id: msg.id,
+            senderName: msg.sender === 'owner' ? ownerProfile.name : adminName,
+            text: msg.text || 'Photo',
+          }
+        : null,
+    }));
+  }
+
+  function handleUpdateGroup(patch: Partial<AdminGroupConfig>) {
+    if (!canWrite) return;
+    setAdminGroup((prev) => updateGroupConfig(prev, patch));
+  }
+
+  function handleSendGroupMessage(params: {
+    text: string;
+    replyTo?: DirectMessageReply;
+    mediaUrl?: string;
+  }) {
+    if (!canWrite) return;
+    setGroupMessages((prev) =>
+      appendGroupMessage(prev, {
+        sender: currentUserProfile,
+        text: params.text,
+        replyTo: params.replyTo,
+        mediaUrl: params.mediaUrl,
+      })
+    );
+  }
+
+  function handleToggleGroupReaction(messageId: string, emoji: string) {
+    if (!canWrite) return;
+    setGroupMessages((prev) => toggleGroupMessageReaction(prev, messageId, emoji));
+  }
+
+  function handlePinGroupMessage(msg: GroupMessage | null) {
+    if (!canWrite) return;
+    setAdminGroup((prev) =>
+      updateGroupConfig(prev, {
+        pinnedMessage: msg
+          ? {
+              id: msg.id,
+              senderName: msg.senderName,
+              text: msg.text || 'Photo',
+            }
+          : null,
+      })
+    );
+  }
+
+  useEffect(() => {
+    return () => {
+      for (const id of quickPollTimersRef.current) {
+        window.clearTimeout(id);
+      }
+      quickPollTimersRef.current = [];
+    };
+  }, []);
+
+  const handleManualRefresh = useCallback(async () => {
+    if (isRefreshing) return;
+    setIsRefreshing(true);
+
+    for (const id of quickPollTimersRef.current) {
+      window.clearTimeout(id);
+    }
+    quickPollTimersRef.current = [];
+
+    const targets = getPollTargetUsernames(channelsRef.current);
+    const controller =
+      typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller
+      ? window.setTimeout(() => controller.abort(), 15_000)
+      : null;
+
+    try {
+      const response = await fetch('/api/telegram/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        signal: controller?.signal,
+        body: JSON.stringify({ channels: targets }),
+      });
+      if (response.ok) {
+        const data = (await response.json()) as TelegramRefreshResponse;
+        lastPollAtRef.current = Date.now();
+        if (Array.isArray(data.results)) {
+          for (const item of data.results) {
+            applyPollPayload(item);
+          }
+        }
+        if (data.lastSyncedAt) {
+          setLastSyncedAt(data.lastSyncedAt);
+        }
+        setTelegramStatus((prev) => ({
+          ...prev,
+          connected: Boolean(data.connected),
+        }));
+      }
+    } catch {
+      // Fall back to regular single-channel polls below
+    } finally {
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
+      setIsRefreshing(false);
+    }
+
+    // Trigger short quick-poll burst (5s, 10s, 15s) right after manual refresh
+    if (targets.length > 0) {
+      quickPollTimersRef.current = QUICK_POLL_DELAYS_MS.map((delayMs) =>
+        window.setTimeout(() => {
+          const activeTargets = getPollTargetUsernames(channelsRef.current);
+          if (activeTargets.length === 0) return;
+          lastPollAtRef.current = Date.now();
+          void Promise.all(activeTargets.map((t) => pollTelegramChannel(t))).then(() => {
+            setLastSyncedAt(new Date().toISOString());
+          });
+        }, delayMs)
+      );
+    }
+  }, [isRefreshing, applyPollPayload, pollTelegramChannel]);
+
+  function handleScrollTop() {
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function handleRevealNewMessages() {
+    const flushed = flushPendingPosts(postsRef.current, pendingPostsRef.current);
+    postsRef.current = flushed.posts;
+    pendingPostsRef.current = [];
+    setPosts(flushed.posts);
+    setPendingNewPosts([]);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }
+
+  function handleSelectTab(nextTab: NavTab) {
+    setActiveTab(nextTab);
+    if (nextTab !== 'profile') {
+      setSelectedAdminId(null);
+    }
+    window.scrollTo({ top: 0 });
+  }
+
+  const currentUserProfile: TelegramUserProfile = useMemo(() => {
+    if (inviteSession?.role === 'admin') {
+      const matched =
+        admins.find((a) => a.id === inviteSession.adminId) ?? inviteSession.adminProfile;
+      if (matched) {
+        return { ...matched, role: 'admin', lastSeen: 'online' };
+      }
+      return {
+        ...EMPTY_OWNER_PROFILE,
+        id: inviteSession.adminId || 'admin-session',
+        name: 'Admin',
+        role: 'admin',
+      };
+    }
+    return ownerProfile;
+  }, [inviteSession, admins, ownerProfile]);
+
+  const isReadOnly = isAdminMutedReadOnly(inviteSession?.role, currentUserProfile.muted);
+  const canWrite = canWriteWorkspace(inviteSession?.role, currentUserProfile.muted);
+
+  useEffect(() => {
+    if (isReadOnly && composeOpen) {
+      setComposeOpen(false);
+    }
+  }, [isReadOnly, composeOpen]);
+
+  const activeChannelCount = channels.filter((c) => c.active).length;
+
+  if (sessionChecking) {
+    return (
+      <div
+        data-testid="auth-checking-screen"
+        className="min-h-screen bg-white text-neutral-950 dark:bg-black dark:text-neutral-50 flex items-center justify-center transition-colors"
+      >
+        <BrandMark className="w-16 h-16 sm:w-20 sm:h-20 animate-pulse" />
+      </div>
+    );
+  }
+
+  if (!inviteSession) {
+    return (
+      <InvitationGate
+        darkMode={darkMode}
+        onToggleTheme={() => setDarkMode((prev) => !prev)}
+        onVerifyCode={handleVerifyInvitationCode}
+      />
+    );
+  }
+
+  if (!hasConnectedTelegramEnv) {
+    return (
+      <div
+        data-testid="telegram-env-gate"
+        className="min-h-screen bg-white text-neutral-950 dark:bg-black dark:text-neutral-50 flex items-center justify-center px-4 transition-colors"
+      >
+        <div className="w-full max-w-[380px] flex flex-col items-center text-center">
+          <BrandMark className="w-14 h-14 text-neutral-950 dark:text-white mb-6" />
+          <h1 className="text-xl font-bold tracking-tight text-neutral-950 dark:text-white">
+            Telegram session unavailable
+          </h1>
+          <p className="mt-2 text-xs text-neutral-500 leading-relaxed">
+            {authError ||
+              'Waiting for the configured Vercel Telegram environment session.'}
+          </p>
+          <div className="mt-6 w-full flex flex-col gap-2.5">
+            <button
+              type="button"
+              disabled={retryingEnvSession}
+              data-testid="retry-env-session-btn"
+              onClick={() => {
+                if (retryingEnvSession) return;
+                setRetryingEnvSession(true);
+                void fetchSessionStatus(false).finally(() => setRetryingEnvSession(false));
+              }}
+              className="w-full h-11 px-5 rounded-full bg-neutral-950 text-white dark:bg-white dark:text-black text-sm font-semibold hover:opacity-90 disabled:opacity-45 transition-opacity cursor-pointer"
+            >
+              {retryingEnvSession ? 'Checking...' : 'Retry'}
+            </button>
+            <button
+              type="button"
+              data-testid="env-gate-signout-btn"
+              onClick={() => void handleSignOut()}
+              className="w-full h-11 px-5 rounded-full border border-neutral-200 dark:border-neutral-800 text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-900 transition-colors cursor-pointer"
+            >
+              Sign out
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-white text-neutral-950 dark:bg-black dark:text-neutral-50 transition-colors">
+      <div className="min-h-screen w-full flex">
+        {/* Left Navigation Rail (Icon-Only Desktop) */}
+        <DesktopNavRail
+          activeTab={activeTab}
+          onSelectTab={handleSelectTab}
+          onOpenCompose={() => {
+            if (canWrite) setComposeOpen(true);
+          }}
+          draftCount={drafts.length}
+          channelCount={activeChannelCount}
+          adminCount={admins.length}
+          ownerProfile={currentUserProfile}
+          readOnly={isReadOnly}
+        />
+
+        {/* Central Focus Column */}
+        <main
+          className={`flex-1 min-w-0 min-h-screen ${
+            activeTab === 'profile' && selectedAdminId ? '' : 'pb-24 md:pb-12'
+          }`}
+        >
+          <div ref={feedTopRef} />
+
+          <TopBar
+            activeTab={activeTab}
+            darkMode={darkMode}
+            onToggleTheme={() => setDarkMode((prev) => !prev)}
+            onScrollTop={handleScrollTop}
+            exploreActive={activeTab === 'explore'}
+            onOpenExplore={() => handleSelectTab('explore')}
+            refreshing={isRefreshing}
+            onRefresh={() => void handleManualRefresh()}
+          />
+
+          {/* Main Tab Content */}
+          {activeTab === 'profile' ? (
+            <ProfileView
+              owner={currentUserProfile}
+              workspaceOwner={ownerProfile}
+              isOwner={isOwnerSession}
+              readOnly={isReadOnly}
+              admins={admins}
+              messagesByAdmin={messagesByAdmin}
+              pinnedByAdmin={pinnedByAdmin}
+              adminGroup={adminGroup}
+              groupMessages={groupMessages}
+              selectedAdminId={selectedAdminId}
+              telegramStatus={telegramStatus}
+              lastSyncedAt={lastSyncedAt}
+              lastMonitoredEventAt={lastMonitoredEventAt}
+              channelsCount={channels.length}
+              publishedCount={posts.length}
+              onSelectAdmin={setSelectedAdminId}
+              onRefreshOwner={handleRefreshOwner}
+              onSignOut={handleSignOut}
+              onAddAdminByUsername={handleAddAdminByUsername}
+              onRefreshAdmin={handleRefreshAdmin}
+              onToggleAdminMute={handleToggleAdminMute}
+              onRemoveAdmin={handleRemoveAdmin}
+              onSendMessage={handleSendDirectMessage}
+              onToggleDirectReaction={handleToggleDirectReaction}
+              onPinDirectMessage={handlePinDirectMessage}
+              onUpdateGroup={handleUpdateGroup}
+              onSendGroupMessage={handleSendGroupMessage}
+              onToggleGroupReaction={handleToggleGroupReaction}
+              onPinGroupMessage={handlePinGroupMessage}
+            />
+          ) : activeTab === 'sources' ? (
+            <ChannelsView
+              channels={channelsWithCounts}
+              telegramStatus={telegramStatus}
+              readOnly={isReadOnly}
+              onToggleChannel={handleToggleChannel}
+              onUnfollowChannel={handleUnfollowChannel}
+              onAddChannel={handleAddChannel}
+              onFilterByChannel={(channelId) => {
+                setSelectedChannelId(channelId);
+                handleSelectTab('feed');
+              }}
+            />
+          ) : activeTab === 'drafts' ? (
+            <DraftsView
+              drafts={drafts}
+              readOnly={isReadOnly}
+              onOpenDraft={handleOpenSavedDraft}
+              onDeleteDraft={handleDeleteDraft}
+              onNewDraft={handleStartNewDraft}
+            />
+          ) : activeTab === 'explore' ? (
+            <ExploreView
+              searchQuery={searchQuery}
+              onSearchChange={setSearchQuery}
+              exploreFilter={exploreFilter}
+              onChangeFilter={setExploreFilter}
+              counts={exploreCounts}
+              posts={visiblePosts}
+              channels={channelsWithCounts}
+              selectedChannelId={selectedChannelId}
+              readOnly={isReadOnly}
+              onSelectChannel={setSelectedChannelId}
+              onVote={handleVote}
+              onOpenComments={setCommentPostId}
+              onToggleBookmark={handleToggleBookmark}
+              onMarkViewed={handleMarkViewed}
+            />
+          ) : (
+            <>
+              {/* Scrolled-down ArrowUp + New Message Count Pill */}
+              {pendingNewPosts.length > 0 && (
+                <div className="sticky top-[53px] z-30 h-0 overflow-visible flex justify-center pointer-events-none">
+                  <button
+                    type="button"
+                    onClick={handleRevealNewMessages}
+                    data-testid="new-messages-banner"
+                    aria-label={`${pendingNewPosts.length} new ${
+                      pendingNewPosts.length === 1 ? 'message' : 'messages'
+                    }, scroll to top`}
+                    className="mt-3 pointer-events-auto h-9 px-4 rounded-full bg-neutral-950 text-white dark:bg-white dark:text-black shadow-lg border border-neutral-800 dark:border-neutral-200 text-xs font-semibold flex items-center gap-1.5 hover:opacity-90 active:scale-95 transition-all cursor-pointer"
+                  >
+                    <ArrowUp className="w-3.5 h-3.5" strokeWidth={2.25} />
+                    <span>
+                      {pendingNewPosts.length}{' '}
+                      {pendingNewPosts.length === 1 ? 'new message' : 'new messages'}
+                    </span>
+                  </button>
+                </div>
+              )}
+
+              {/* X-Style Channel Filter Tabs */}
+              {channels.length > 0 && (
+                <div
+                  role="tablist"
+                  aria-label="Channel feed filter"
+                  className="flex items-center overflow-x-auto border-b border-neutral-200 dark:border-neutral-800/80 px-2 sm:px-4"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={selectedChannelId === null}
+                    onClick={() => setSelectedChannelId(null)}
+                    className={`relative shrink-0 px-4 h-11 text-sm font-medium transition-colors cursor-pointer ${
+                      selectedChannelId === null
+                        ? 'text-neutral-950 dark:text-white font-semibold'
+                        : 'text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200'
+                    }`}
+                  >
+                    <span>All</span>
+                    {selectedChannelId === null && (
+                      <span className="absolute inset-x-3 bottom-0 h-[3px] rounded-full bg-neutral-950 dark:bg-white" />
+                    )}
+                  </button>
+                  {channelsWithCounts.map((ch) => {
+                    const active = selectedChannelId === ch.id;
+                    return (
+                      <button
+                        key={ch.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => setSelectedChannelId(active ? null : ch.id)}
+                        className={`relative shrink-0 px-4 h-11 text-sm font-medium transition-colors flex items-center gap-1.5 cursor-pointer ${
+                          active
+                            ? 'text-neutral-950 dark:text-white font-semibold'
+                            : 'text-neutral-500 hover:text-neutral-800 dark:hover:text-neutral-200'
+                        }`}
+                      >
+                        <span className="whitespace-nowrap">{ch.name}</span>
+                        {active && (
+                          <span className="absolute inset-x-3 bottom-0 h-[3px] rounded-full bg-neutral-950 dark:bg-white" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Active Channel Filter Strip */}
+              {selectedChannel && (
+                <div className="px-4 sm:px-6 py-2.5 bg-neutral-50/70 dark:bg-white/[0.02] border-b border-neutral-200 dark:border-neutral-800/80 flex items-center justify-between text-xs">
+                  <span className="text-neutral-600 dark:text-neutral-400">
+                    Filtered by{' '}
+                    <strong className="text-neutral-950 dark:text-white">
+                      {selectedChannel.name}
+                    </strong>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedChannelId(null)}
+                    className="text-neutral-500 hover:text-neutral-950 dark:hover:text-white flex items-center gap-1 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Clear</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Feed Posts */}
+              {visiblePosts.length === 0 ? (
+                <div
+                  data-testid="feed-empty-state"
+                  className="px-6 py-24 sm:py-32 flex flex-col items-center justify-center text-center"
+                >
+                  <div className="w-12 h-12 rounded-full border border-neutral-200 dark:border-neutral-800 flex items-center justify-center text-neutral-500 mb-4">
+                    <Layers className="w-5 h-5" />
+                  </div>
+                  <h2 className="text-xl font-bold tracking-tight text-neutral-950 dark:text-white">
+                    {searchQuery || selectedChannelId
+                      ? 'No matching messages'
+                      : channels.length === 0
+                        ? 'No channels added yet'
+                        : 'No messages fetched yet'}
+                  </h2>
+                  <p className="text-sm text-neutral-500 mt-1.5 max-w-sm leading-relaxed">
+                    {searchQuery || selectedChannelId
+                      ? 'Adjust your search or channel filter to view messages.'
+                      : channels.length === 0
+                        ? isReadOnly
+                          ? 'Read-only permission active. Waiting for an editor to add Telegram channels.'
+                          : 'Add a Telegram channel to start fetching original messages every 60s.'
+                        : 'Original messages from your added Telegram channels will appear here.'}
+                  </p>
+                  {searchQuery || selectedChannelId ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchQuery('');
+                        setSelectedChannelId(null);
+                      }}
+                      className="mt-5 h-10 px-5 rounded-full bg-neutral-950 text-white dark:bg-white dark:text-black text-sm font-semibold hover:opacity-90 transition-opacity cursor-pointer"
+                    >
+                      Reset filters
+                    </button>
+                  ) : channels.length === 0 ? (
+                    !isReadOnly && (
+                      <button
+                        type="button"
+                        data-testid="empty-feed-add-channel-btn"
+                        onClick={() => handleSelectTab('sources')}
+                        className="mt-5 h-10 px-5 rounded-full bg-neutral-950 text-white dark:bg-white dark:text-black text-sm font-semibold hover:opacity-90 transition-opacity cursor-pointer"
+                      >
+                        Add Telegram channel
+                      </button>
+                    )
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        for (const target of getPollTargetUsernames(channelsRef.current)) {
+                          void pollTelegramChannel(target);
+                        }
+                      }}
+                      className="mt-5 h-10 px-5 rounded-full bg-neutral-950 text-white dark:bg-white dark:text-black text-sm font-semibold hover:opacity-90 transition-opacity cursor-pointer"
+                    >
+                      Refresh channels
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <div>
+                  {visiblePosts.map((post) => (
+                    <PostCard
+                      key={post.id}
+                      post={post}
+                      readOnly={isReadOnly}
+                      onVote={handleVote}
+                      onOpenComments={setCommentPostId}
+                      onToggleBookmark={handleToggleBookmark}
+                      onMarkViewed={handleMarkViewed}
+                    />
+                  ))}
+                </div>
+              )}
+            </>
+          )}
+        </main>
+      </div>
+
+      {/* Mobile Floating + Button (hidden on Telegram, Profile, or read-only muted admins) */}
+      {!isReadOnly && activeTab !== 'sources' && activeTab !== 'profile' && (
+        <button
+          type="button"
+          onClick={() => setComposeOpen(true)}
+          aria-label="Translate new post"
+          className="md:hidden fixed right-4 bottom-[calc(4.25rem+env(safe-area-inset-bottom))] z-30 w-12 h-12 rounded-full bg-neutral-950 text-white dark:bg-white dark:text-black shadow-lg flex items-center justify-center active:scale-95 transition-transform cursor-pointer"
+        >
+          <Plus className="w-6 h-6" strokeWidth={2.25} />
+        </button>
+      )}
+
+      {/* Mobile Bottom Navigation */}
+      <MobileBottomNav
+        activeTab={activeTab}
+        onSelectTab={handleSelectTab}
+        draftCount={drafts.length}
+        channelCount={activeChannelCount}
+        adminCount={admins.length}
+      />
+
+      {/* Instagram-style Comment & AI Adjustment Sheet */}
+      <InstagramCommentSheet
+        post={activeCommentPost}
+        readOnly={isReadOnly}
+        onClose={() => setCommentPostId(null)}
+        onApplyRevision={handleApplyRevision}
+      />
+
+      {/* Big Modern Composer & Pre-Publish Editor Modal */}
+      <ComposeModal
+        open={composeOpen && canWrite}
+        draft={composerDraft}
+        onChangeDraft={setComposerDraft}
+        onResetDraft={() => setComposerDraft(EMPTY_COMPOSER_DRAFT)}
+        onClose={() => setComposeOpen(false)}
+        onSaveDraft={handleSaveDraft}
+        onPublishPost={handlePublishPost}
+      />
+    </div>
+  );
+}

@@ -1,0 +1,341 @@
+import type {
+  AdjustmentComment,
+  DraftPost,
+  ExploreFilter,
+  MediaItem,
+  NewsPost,
+  PostCategory,
+  TelegramChannel,
+  VoteState,
+} from '../types.js';
+
+export interface FilterOptions {
+  category?: PostCategory;
+  searchQuery: string;
+  channelId?: string | null;
+  exploreFilter?: ExploreFilter;
+}
+
+export function filterPosts(posts: NewsPost[], options: FilterOptions): NewsPost[] {
+  const query = options.searchQuery.trim().toLowerCase();
+
+  return posts.filter((post) => {
+    if (options.channelId && post.channelId !== options.channelId) {
+      return false;
+    }
+
+    if (options.category && options.category !== 'All' && post.category !== options.category) {
+      return false;
+    }
+
+    if (options.exploreFilter === 'liked' && post.vote !== 'up') {
+      return false;
+    }
+    if (options.exploreFilter === 'disliked' && post.vote !== 'down') {
+      return false;
+    }
+    if (options.exploreFilter === 'bookmarked' && !post.bookmarked) {
+      return false;
+    }
+
+    if (!query) {
+      return true;
+    }
+
+    return (
+      post.amharicText.toLowerCase().includes(query) ||
+      post.originalText.toLowerCase().includes(query) ||
+      post.sourceName.toLowerCase().includes(query) ||
+      post.sourceHandle.toLowerCase().includes(query) ||
+      (post.forwardedFrom?.toLowerCase().includes(query) ?? false)
+    );
+  });
+}
+
+export function toggleVote(post: NewsPost, direction: Exclude<VoteState, null>): NewsPost {
+  const previousVote = post.vote;
+  let upCount = post.upCount;
+  let downCount = post.downCount;
+  let nextVote: VoteState;
+
+  if (previousVote === direction) {
+    nextVote = null;
+    if (direction === 'up') {
+      upCount = Math.max(0, upCount - 1);
+    } else {
+      downCount = Math.max(0, downCount - 1);
+    }
+  } else {
+    nextVote = direction;
+    if (direction === 'up') {
+      upCount += 1;
+      if (previousVote === 'down') {
+        downCount = Math.max(0, downCount - 1);
+      }
+    } else {
+      downCount += 1;
+      if (previousVote === 'up') {
+        upCount = Math.max(0, upCount - 1);
+      }
+    }
+  }
+
+  return {
+    ...post,
+    vote: nextVote,
+    upCount,
+    downCount,
+  };
+}
+
+export function toggleBookmark(post: NewsPost): NewsPost {
+  return {
+    ...post,
+    bookmarked: !post.bookmarked,
+  };
+}
+
+export function markPostViewed(post: NewsPost): NewsPost {
+  if (post.viewed) {
+    return post;
+  }
+  return {
+    ...post,
+    viewed: true,
+    viewsCount: post.viewsCount + 1,
+  };
+}
+
+export function applyAiAdjustment(
+  post: NewsPost,
+  instruction: string,
+  revisedAmharic: string,
+  editorNote: string,
+  timestampLabel = 'now'
+): NewsPost {
+  const baseId = Date.now();
+  const userComment: AdjustmentComment = {
+    id: `c-user-${baseId}`,
+    author: 'user',
+    text: instruction.trim(),
+    timestamp: timestampLabel,
+  };
+
+  const aiComment: AdjustmentComment = {
+    id: `c-ai-${baseId + 1}`,
+    author: 'ai',
+    text: editorNote.trim(),
+    timestamp: timestampLabel,
+    revisedSnapshot: revisedAmharic.trim(),
+  };
+
+  return {
+    ...post,
+    amharicText: revisedAmharic.trim(),
+    adjusted: true,
+    comments: [...post.comments, userComment, aiComment],
+  };
+}
+
+export function createTranslatedPost(params: {
+  sourceText: string;
+  amharicText: string;
+  sourceName?: string;
+  sourceHandle?: string;
+  mediaItems?: MediaItem[];
+  forwardedFrom?: string;
+}): NewsPost {
+  const rawHandle = params.sourceHandle?.trim() || '@journalist_ai';
+  const normalizedHandle = rawHandle.startsWith('@') ? rawHandle : `@${rawHandle}`;
+
+  return {
+    id: `post-${Date.now()}`,
+    channelId: `custom-${normalizedHandle.slice(1).toLowerCase()}`,
+    sourceName: params.sourceName?.trim() || 'Journalist AI',
+    sourceHandle: normalizedHandle,
+    verified: true,
+    forwardedFrom: params.forwardedFrom?.trim() || undefined,
+    timestamp: 'now',
+    amharicText: params.amharicText.trim(),
+    originalText: params.sourceText.trim(),
+    mediaItems: params.mediaItems && params.mediaItems.length > 0 ? params.mediaItems : undefined,
+    upCount: 0,
+    downCount: 0,
+    vote: null,
+    bookmarked: false,
+    viewsCount: 0,
+    viewed: false,
+    comments: [],
+    adjusted: false,
+  };
+}
+
+export function upsertDraft(drafts: DraftPost[], draft: DraftPost): DraftPost[] {
+  const existingIndex = drafts.findIndex((item) => item.id === draft.id);
+  if (existingIndex === -1) {
+    return [draft, ...drafts];
+  }
+  const updated = drafts.filter((item) => item.id !== draft.id);
+  return [draft, ...updated];
+}
+
+export function removeDraft(drafts: DraftPost[], draftId: string): DraftPost[] {
+  return drafts.filter((item) => item.id !== draftId);
+}
+
+export function computeChannelPostCounts(
+  channels: TelegramChannel[],
+  posts: NewsPost[]
+): TelegramChannel[] {
+  const counts = new Map<string, number>();
+  for (const post of posts) {
+    counts.set(post.channelId, (counts.get(post.channelId) ?? 0) + 1);
+  }
+  return channels.map((ch) => ({
+    ...ch,
+    postCount: counts.get(ch.id) ?? 0,
+  }));
+}
+
+export function computeFeedMetrics(posts: NewsPost[]): {
+  total: number;
+  approved: number;
+  flagged: number;
+  adjusted: number;
+} {
+  let approved = 0;
+  let flagged = 0;
+  let adjusted = 0;
+
+  for (const post of posts) {
+    if (post.vote === 'up') approved += 1;
+    if (post.vote === 'down') flagged += 1;
+    if (post.adjusted) adjusted += 1;
+  }
+
+  return {
+    total: posts.length,
+    approved,
+    flagged,
+    adjusted,
+  };
+}
+
+export function computeExploreCounts(posts: NewsPost[]): {
+  liked: number;
+  disliked: number;
+  bookmarked: number;
+} {
+  let liked = 0;
+  let disliked = 0;
+  let bookmarked = 0;
+
+  for (const post of posts) {
+    if (post.vote === 'up') liked += 1;
+    if (post.vote === 'down') disliked += 1;
+    if (post.bookmarked) bookmarked += 1;
+  }
+
+  return { liked, disliked, bookmarked };
+}
+
+export type ParsedTelegramChannel =
+  | { ok: true; id: string; handle: string; username: string; name: string }
+  | { ok: false; error: string };
+
+export function formatChannelTitle(username: string): string {
+  const parts = username
+    .replace(/[_-]+/g, ' ')
+    .replace(/([a-z])([A-Z])/g, '$1 $2')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  if (parts.length === 0) return username;
+  return parts
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join(' ');
+}
+
+export function parseTelegramChannelInput(raw: string): ParsedTelegramChannel {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: 'Enter a Telegram link or @username.' };
+  }
+
+  let candidate = trimmed;
+
+  if (/^(https?:\/\/)?(www\.)?(t\.me|telegram\.me)\//i.test(candidate)) {
+    const normalizedUrl = /^https?:\/\//i.test(candidate)
+      ? candidate
+      : `https://${candidate}`;
+    try {
+      const url = new URL(normalizedUrl);
+      const segments = url.pathname.split('/').filter(Boolean);
+      if (segments.length === 0) {
+        return { ok: false, error: 'Telegram link is missing a channel username.' };
+      }
+      if (segments[0].startsWith('+') || segments[0].toLowerCase() === 'joinchat') {
+        return {
+          ok: false,
+          error: 'Private invite links are not supported. Use a public @username or t.me/username.',
+        };
+      }
+      candidate = segments[0].toLowerCase() === 's' && segments[1] ? segments[1] : segments[0];
+    } catch {
+      return { ok: false, error: 'Invalid Telegram link format.' };
+    }
+  } else if (/^https?:\/\//i.test(candidate)) {
+    return { ok: false, error: 'Use a valid t.me link or @username.' };
+  }
+
+  const username = candidate.replace(/^@+/, '').replace(/\/+$/, '').trim();
+  if (!/^[a-zA-Z][a-zA-Z0-9_]{3,31}$/.test(username)) {
+    return {
+      ok: false,
+      error: 'Username must be 4-32 characters (letters, numbers, underscores).',
+    };
+  }
+
+  return {
+    ok: true,
+    id: `ch-${username.toLowerCase()}`,
+    username,
+    handle: `@${username.toLowerCase()}`,
+    name: formatChannelTitle(username),
+  };
+}
+
+export function addTelegramChannel(
+  channels: TelegramChannel[],
+  nextChannel: { id: string; name: string; handle: string; verified?: boolean }
+): { channels: TelegramChannel[]; added: boolean; error?: string } {
+  const normalizedHandle = nextChannel.handle.toLowerCase();
+  const exists = channels.some(
+    (ch) => ch.handle.toLowerCase() === normalizedHandle || ch.id === nextChannel.id
+  );
+  if (exists) {
+    return { channels, added: false, error: `${nextChannel.handle} is already in your list.` };
+  }
+
+  const channel: TelegramChannel = {
+    id: nextChannel.id,
+    name: nextChannel.name,
+    handle: nextChannel.handle,
+    verified: Boolean(nextChannel.verified),
+    active: true,
+    postCount: 0,
+  };
+
+  return {
+    channels: [...channels, channel],
+    added: true,
+  };
+}
+
+export function unfollowChannel(
+  channels: TelegramChannel[],
+  channelId: string
+): TelegramChannel[] {
+  return channels.filter((ch) => ch.id !== channelId);
+}
