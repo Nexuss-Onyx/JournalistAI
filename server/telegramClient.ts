@@ -351,8 +351,9 @@ export async function getMtprotoClient(): Promise<TelegramClient | null> {
         creds.apiId,
         creds.apiHash,
         {
-          connectionRetries: 3,
-          timeout: 12,
+          connectionRetries: 5,
+          timeout: 15,
+          autoReconnect: true,
           baseLogger: new Logger(LogLevel.NONE),
         }
       );
