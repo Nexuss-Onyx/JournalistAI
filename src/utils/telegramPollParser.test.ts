@@ -276,4 +276,77 @@ test('applyPolledMessages uses processed Amharic posts without originalText and 
   assert.equal(upgraded.posts[1].amharicText, 'የቻምፕየንስ ሊግ የሩብ ፍጻሜ ዕጣ ይፋ ሆኗል!');
 });
 
+import {
+  filterIncomingPostsSinceAdded,
+  normalizeIncomingPollCursor,
+} from './telegramPollParser';
 
+test('filterIncomingPostsSinceAdded excludes earlier posts by afterMessageId and keeps only newer incoming posts', () => {
+  const now = Date.parse('2026-12-01T12:00:00+00:00');
+  const parsed = parseTelegramChannelHtml(SAMPLE_CHANNEL_HTML, 'trustedpay1', now);
+  // SAMPLE_CHANNEL_HTML has original posts messageId 11 and 12
+  const noneNew = filterIncomingPostsSinceAdded(parsed.posts, {
+    afterMessageId: 12,
+    sinceMs: now,
+  });
+  assert.equal(noneNew.length, 0);
+
+  const onlyNewer = filterIncomingPostsSinceAdded(
+    [
+      ...parsed.posts,
+      {
+        ...parsed.posts[0],
+        id: 'tg-trustedpay1-13',
+        messageId: 13,
+        text: 'Brand new post after channel added',
+        postedAtMs: now - 500, // Telegram 1s resolution even slightly before addedAt ms
+      },
+    ],
+    {
+      afterMessageId: 12,
+      sinceMs: now,
+    }
+  );
+  assert.equal(onlyNewer.length, 1);
+  assert.equal(onlyNewer[0].messageId, 13);
+});
+
+test('filterIncomingPostsSinceAdded falls back to second-floored sinceMs when afterMessageId is null', () => {
+  const addedAt = Date.parse('2026-11-29T18:00:00.750+00:00');
+  const parsed = parseTelegramChannelHtml(SAMPLE_CHANNEL_HTML, 'trustedpay1', addedAt);
+  // messageId 11 is 17:58:00 (older), messageId 12 is 18:00:00.000 (same second as addedAt)
+  const filtered = filterIncomingPostsSinceAdded(parsed.posts, {
+    afterMessageId: null,
+    sinceMs: addedAt,
+  });
+  assert.deepEqual(
+    filtered.map((p) => p.messageId),
+    [12]
+  );
+
+  const res = applyPolledMessages({
+    existingPosts: [],
+    pendingPosts: [],
+    incoming: parsed.posts,
+    isScrolledDown: false,
+    now: addedAt,
+    cursor: { afterMessageId: 12, sinceMs: addedAt },
+  });
+  assert.equal(res.addedCount, 0);
+  assert.equal(res.posts.length, 0);
+});
+
+test('normalizeIncomingPollCursor parses query/body values safely', () => {
+  assert.deepEqual(normalizeIncomingPollCursor('42', '1764590400000'), {
+    afterMessageId: 42,
+    sinceMs: 1764590400000,
+  });
+  assert.deepEqual(normalizeIncomingPollCursor('-1', 'invalid'), {
+    afterMessageId: null,
+    sinceMs: null,
+  });
+  assert.deepEqual(normalizeIncomingPollCursor(0, null), {
+    afterMessageId: 0,
+    sinceMs: null,
+  });
+});

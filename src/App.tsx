@@ -34,6 +34,7 @@ import {
   computeChannelPostCounts,
   computeExploreCounts,
   createTranslatedPost,
+  ensureChannelCursors,
   filterPosts,
   markPostViewed,
   removeDraft,
@@ -61,6 +62,7 @@ import {
 } from './utils/profileLogic';
 import {
   applyPolledMessages,
+  filterIncomingPostsSinceAdded,
   flushPendingPosts,
   getPollTargetUsernames,
   QUICK_POLL_DELAYS_MS,
@@ -172,7 +174,9 @@ function loadInitialChannels(): TelegramChannel[] {
     const raw = localStorage.getItem(STORAGE_KEY_CHANNELS);
     if (!raw) return INITIAL_CHANNELS;
     const parsed = JSON.parse(raw) as TelegramChannel[];
-    return Array.isArray(parsed) ? parsed : INITIAL_CHANNELS;
+    return Array.isArray(parsed)
+      ? ensureChannelCursors(parsed, loadInitialPosts())
+      : INITIAL_CHANNELS;
   } catch {
     return INITIAL_CHANNELS;
   }
@@ -560,8 +564,9 @@ export default function App() {
             );
           }
           if (merged.channels.length > 0 || channelsRef.current.length === 0) {
-            channelsRef.current = merged.channels;
-            setChannels(merged.channels);
+            const normalizedChannels = ensureChannelCursors(merged.channels, merged.posts);
+            channelsRef.current = normalizedChannels;
+            setChannels(normalizedChannels);
           }
           if (merged.posts.length > 0) {
             postsRef.current = merged.posts;
@@ -762,7 +767,7 @@ export default function App() {
   }, []);
 
   const applyPollPayload = useCallback((data: TelegramPollResponse) => {
-    if (!data.ok || !Array.isArray(data.posts) || data.posts.length === 0) {
+    if (!data.ok || !Array.isArray(data.posts)) {
       return;
     }
 
@@ -776,27 +781,47 @@ export default function App() {
       return;
     }
 
+    const shouldSetBaseline =
+      stillTracked.baselineMessageId == null &&
+      typeof data.latestMessageId === 'number' &&
+      Number.isFinite(data.latestMessageId) &&
+      data.posts.length === 0;
+
     if (
       (data.channelName && data.channelName !== stillTracked.name) ||
-      (data.verified && !stillTracked.verified)
+      (data.verified && !stillTracked.verified) ||
+      shouldSetBaseline
     ) {
-      setChannels((prev) =>
-        prev.map((ch) =>
-          ch.id === stillTracked.id
-            ? {
-                ...ch,
-                name: data.channelName || ch.name,
-                verified: data.verified || ch.verified,
-              }
-            : ch
-        )
+      const nextChannels = channelsRef.current.map((ch) =>
+        ch.id === stillTracked.id
+          ? {
+              ...ch,
+              name: data.channelName || ch.name,
+              verified: data.verified || ch.verified,
+              baselineMessageId: shouldSetBaseline ? data.latestMessageId! : ch.baselineMessageId,
+            }
+          : ch
       );
+      channelsRef.current = nextChannels;
+      setChannels(nextChannels);
+    }
+
+    if (data.posts.length === 0) {
+      return;
+    }
+
+    const scopedIncoming = filterIncomingPostsSinceAdded(data.posts, {
+      afterMessageId: stillTracked.baselineMessageId,
+      sinceMs: stillTracked.addedAt,
+    });
+    if (scopedIncoming.length === 0) {
+      return;
     }
 
     const merged = applyPolledMessages({
       existingPosts: postsRef.current,
       pendingPosts: pendingPostsRef.current,
-      incoming: data.posts,
+      incoming: scopedIncoming,
       isScrolledDown: isScrolledDownRef.current,
     });
 
@@ -825,6 +850,27 @@ export default function App() {
         return existingPromise;
       }
 
+      const targetChannel = channelsRef.current.find(
+        (ch) =>
+          ch.id === `ch-${clean}` ||
+          ch.handle.replace(/^@+/, '').trim().toLowerCase() === clean
+      );
+      const queryParams = new URLSearchParams({ channel: clean });
+      if (
+        typeof targetChannel?.baselineMessageId === 'number' &&
+        Number.isFinite(targetChannel.baselineMessageId) &&
+        targetChannel.baselineMessageId >= 0
+      ) {
+        queryParams.set('afterMessageId', String(targetChannel.baselineMessageId));
+      }
+      if (
+        typeof targetChannel?.addedAt === 'number' &&
+        Number.isFinite(targetChannel.addedAt) &&
+        targetChannel.addedAt > 0
+      ) {
+        queryParams.set('sinceMs', String(targetChannel.addedAt));
+      }
+
       const task = (async () => {
         const controller =
           typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -833,7 +879,7 @@ export default function App() {
           : null;
         try {
           const response = await fetch(
-            `/api/telegram/poll?channel=${encodeURIComponent(clean)}`,
+            `/api/telegram/poll?${queryParams.toString()}`,
             { cache: 'no-store', signal: controller?.signal }
           );
           if (!response.ok) return;
@@ -1143,6 +1189,8 @@ export default function App() {
     name: string;
     handle: string;
     verified?: boolean;
+    addedAt?: number;
+    baselineMessageId?: number | null;
   }): { added: boolean; error?: string } {
     if (!canWrite) {
       return { added: false, error: 'Read-only permission active.' };
@@ -1466,6 +1514,18 @@ export default function App() {
     quickPollTimersRef.current = [];
 
     const targets = getPollTargetUsernames(channelsRef.current);
+    const channelCursors = targets.map((target) => {
+      const matched = channelsRef.current.find(
+        (ch) =>
+          ch.id === `ch-${target}` ||
+          ch.handle.replace(/^@+/, '').trim().toLowerCase() === target
+      );
+      return {
+        channel: target,
+        afterMessageId: matched?.baselineMessageId ?? null,
+        sinceMs: matched?.addedAt ?? null,
+      };
+    });
     const controller =
       typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timeoutId = controller
@@ -1478,7 +1538,7 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         cache: 'no-store',
         signal: controller?.signal,
-        body: JSON.stringify({ channels: targets }),
+        body: JSON.stringify({ channels: targets, channelCursors }),
       });
       if (response.ok) {
         const data = (await response.json()) as TelegramRefreshResponse;
@@ -1827,7 +1887,7 @@ export default function App() {
                       ? 'No matching messages'
                       : channels.length === 0
                         ? 'No channels added yet'
-                        : 'No messages fetched yet'}
+                        : 'Waiting for new messages'}
                   </h2>
                   <p className="text-sm text-neutral-500 mt-1.5 max-w-sm leading-relaxed">
                     {searchQuery || selectedChannelId
@@ -1835,8 +1895,8 @@ export default function App() {
                       : channels.length === 0
                         ? isReadOnly
                           ? 'Read-only permission active. Waiting for an editor to add Telegram channels.'
-                          : 'Add a Telegram channel to start fetching original messages every 60s.'
-                        : 'Original messages from your added Telegram channels will appear here.'}
+                          : 'Add a Telegram channel to start monitoring for newly published posts every 60s.'
+                        : 'Only new original posts published after a channel is added will appear here.'}
                   </p>
                   {searchQuery || selectedChannelId ? (
                     <button

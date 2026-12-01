@@ -152,9 +152,18 @@ export function parseTelegramChannelHtml(
   const messageChunks = html.split('<div class="tgme_widget_message_wrap');
   const posts: PulledTelegramPost[] = [];
   const seenIds = new Set<number>();
+  let maxSeenPostId: number | null = null;
 
   for (let i = 1; i < messageChunks.length; i += 1) {
     const chunk = messageChunks[i];
+
+    const postMatch = chunk.match(/data-post="([^/"]+)\/(\d+)"/i);
+    if (postMatch) {
+      const rawId = Number.parseInt(postMatch[2], 10);
+      if (Number.isFinite(rawId)) {
+        maxSeenPostId = maxSeenPostId === null ? rawId : Math.max(maxSeenPostId, rawId);
+      }
+    }
 
     // Skip Telegram service messages (pinned notifications, channel created, etc.)
     if (/\bservice_message\b/i.test(chunk)) {
@@ -166,7 +175,6 @@ export function parseTelegramChannelHtml(
       continue;
     }
 
-    const postMatch = chunk.match(/data-post="([^/"]+)\/(\d+)"/i);
     if (!postMatch) continue;
 
     const messageId = Number.parseInt(postMatch[2], 10);
@@ -243,8 +251,70 @@ export function parseTelegramChannelHtml(
     channelHandle,
     verified,
     posts,
-    latestMessageId: posts.length > 0 ? posts[0].messageId : null,
+    latestMessageId: maxSeenPostId ?? (posts.length > 0 ? posts[0].messageId : null),
   };
+}
+
+export interface IncomingPostCursor {
+  afterMessageId?: number | null;
+  sinceMs?: number | null;
+}
+
+export function normalizeIncomingPollCursor(
+  afterMessageIdRaw: unknown,
+  sinceMsRaw: unknown
+): IncomingPostCursor {
+  let afterMessageId: number | null = null;
+  if (typeof afterMessageIdRaw === 'number' && Number.isFinite(afterMessageIdRaw) && afterMessageIdRaw >= 0) {
+    afterMessageId = Math.floor(afterMessageIdRaw);
+  } else if (typeof afterMessageIdRaw === 'string' && afterMessageIdRaw.trim()) {
+    const parsed = Number.parseInt(afterMessageIdRaw.trim(), 10);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      afterMessageId = parsed;
+    }
+  }
+
+  let sinceMs: number | null = null;
+  if (typeof sinceMsRaw === 'number' && Number.isFinite(sinceMsRaw) && sinceMsRaw > 0) {
+    sinceMs = Math.floor(sinceMsRaw);
+  } else if (typeof sinceMsRaw === 'string' && sinceMsRaw.trim()) {
+    const parsed = Number.parseInt(sinceMsRaw.trim(), 10);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      sinceMs = parsed;
+    }
+  }
+
+  return { afterMessageId, sinceMs };
+}
+
+export function filterIncomingPostsSinceAdded(
+  posts: PulledTelegramPost[],
+  cursor?: IncomingPostCursor
+): PulledTelegramPost[] {
+  if (!cursor) return posts;
+
+  const hasAfterMessageId =
+    typeof cursor.afterMessageId === 'number' &&
+    Number.isFinite(cursor.afterMessageId) &&
+    cursor.afterMessageId >= 0;
+
+  if (hasAfterMessageId) {
+    const cutoffId = cursor.afterMessageId as number;
+    return posts.filter((post) => post.messageId > cutoffId);
+  }
+
+  const hasSinceMs =
+    typeof cursor.sinceMs === 'number' &&
+    Number.isFinite(cursor.sinceMs) &&
+    cursor.sinceMs > 0;
+
+  if (hasSinceMs) {
+    // Telegram message dates have 1-second resolution; floor cutoff to the start of that second
+    const cutoffSecMs = Math.floor((cursor.sinceMs as number) / 1000) * 1000;
+    return posts.filter((post) => post.postedAtMs >= cutoffSecMs);
+  }
+
+  return posts;
 }
 
 export function pulledPostToNewsPost(
@@ -291,6 +361,7 @@ export function applyPolledMessages(params: {
   incoming: PulledTelegramPost[];
   isScrolledDown: boolean;
   now?: number;
+  cursor?: IncomingPostCursor;
 }): {
   posts: NewsPost[];
   pendingPosts: NewsPost[];
@@ -306,7 +377,8 @@ export function applyPolledMessages(params: {
     pendingById.set(post.id, post);
   }
 
-  const incomingOrdered = [...params.incoming].sort((a, b) => b.messageId - a.messageId);
+  const scopedIncoming = filterIncomingPostsSinceAdded(params.incoming, params.cursor);
+  const incomingOrdered = [...scopedIncoming].sort((a, b) => b.messageId - a.messageId);
   const freshOrUpdated: NewsPost[] = [];
   const updatedIds = new Set<string>();
 

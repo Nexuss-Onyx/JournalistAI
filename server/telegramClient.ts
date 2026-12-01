@@ -1336,9 +1336,14 @@ export async function fetchMtprotoOriginalMessages(
 
   const now = Date.now();
   const posts: PulledTelegramPost[] = [];
+  let maxSeenMessageId: number | null = null;
 
   for (const msg of messages) {
     if (!(msg instanceof Api.Message)) continue;
+    if (typeof msg.id === 'number' && Number.isFinite(msg.id)) {
+      maxSeenMessageId =
+        maxSeenMessageId === null ? msg.id : Math.max(maxSeenMessageId, msg.id);
+    }
     // Only original posts from the target source: exclude forwarded messages
     if (msg.fwdFrom) continue;
 
@@ -1391,7 +1396,7 @@ export async function fetchMtprotoOriginalMessages(
     channelHandle: details.channelHandle,
     verified: details.verified,
     posts,
-    latestMessageId: posts.length > 0 ? posts[0].messageId : null,
+    latestMessageId: maxSeenMessageId ?? (posts.length > 0 ? posts[0].messageId : null),
   };
 }
 

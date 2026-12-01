@@ -225,3 +225,43 @@ test('addTelegramChannel and unfollowChannel add without duplicates and delist c
   assert.equal(afterUnfollow.length, 1);
   assert.equal(afterUnfollow[0].id, 'ch-ethio_sport');
 });
+
+import { ensureChannelCursors } from './feedLogic';
+
+test('addTelegramChannel records addedAt and baselineMessageId, and ensureChannelCursors anchors legacy channels', () => {
+  const added = addTelegramChannel([], {
+    id: 'ch-fabrizio',
+    name: 'Fabrizio Romano',
+    handle: '@fabrizio',
+    addedAt: 1764590400123,
+    baselineMessageId: 4512,
+  });
+  assert.equal(added.added, true);
+  assert.equal(added.channels[0].addedAt, 1764590400123);
+  assert.equal(added.channels[0].baselineMessageId, 4512);
+
+  const legacyChannels: TelegramChannel[] = [
+    {
+      id: 'ch-pitch',
+      name: 'Addis Pitch',
+      handle: '@addispitch',
+      verified: true,
+      active: true,
+      postCount: 1,
+    },
+    added.channels[0],
+  ];
+  const existingPosts: NewsPost[] = [
+    {
+      ...samplePosts[0],
+      channelId: 'ch-pitch',
+      telegramMessageId: 88,
+    },
+  ];
+  const anchored = ensureChannelCursors(legacyChannels, existingPosts, 1764590500000);
+  assert.equal(anchored[0].addedAt, 1764590500000);
+  assert.equal(anchored[0].baselineMessageId, 88);
+  assert.equal(anchored[1].addedAt, 1764590400123);
+  assert.equal(anchored[1].baselineMessageId, 4512);
+});
+

@@ -6,8 +6,11 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
   decodeHtmlEntities,
+  filterIncomingPostsSinceAdded,
   normalizeChannelHandles,
+  normalizeIncomingPollCursor,
   parseTelegramChannelHtml,
+  type IncomingPostCursor,
 } from './src/utils/telegramPollParser.js';
 import { formatChannelTitle as formatDisplayFromUsername } from './src/utils/feedLogic.js';
 import {
@@ -1055,7 +1058,7 @@ const CHANNEL_POLL_CACHE_TTL_MS = 12_000;
 const channelPollCache = new Map<string, { payload: ChannelPollResult; cachedAt: number }>();
 const inFlightChannelPolls = new Map<string, Promise<ChannelPollResult>>();
 
-async function fetchSingleChannelPoll(cleanChannel: string): Promise<ChannelPollResult> {
+async function fetchRawChannelPoll(cleanChannel: string): Promise<ChannelPollResult> {
   const cached = channelPollCache.get(cleanChannel);
   if (cached && Date.now() - cached.cachedAt < CHANNEL_POLL_CACHE_TTL_MS) {
     return cached.payload;
@@ -1066,7 +1069,7 @@ async function fetchSingleChannelPoll(cleanChannel: string): Promise<ChannelPoll
     return existingInFlight;
   }
 
-  const task = fetchSingleChannelPollUncached(cleanChannel).then((payload) => {
+  const task = fetchRawChannelPollUncached(cleanChannel).then((payload) => {
     if (payload.available) {
       channelPollCache.set(cleanChannel, { payload, cachedAt: Date.now() });
     }
@@ -1079,14 +1082,38 @@ async function fetchSingleChannelPoll(cleanChannel: string): Promise<ChannelPoll
   return task;
 }
 
-async function fetchSingleChannelPollUncached(cleanChannel: string): Promise<ChannelPollResult> {
+async function fetchSingleChannelPoll(
+  cleanChannel: string,
+  cursor?: IncomingPostCursor
+): Promise<ChannelPollResult> {
+  const rawResult = await fetchRawChannelPoll(cleanChannel);
+  if (!rawResult.available || rawResult.posts.length === 0) {
+    return rawResult;
+  }
+
+  // Filter strictly to newly published messages since the channel was added BEFORE translating.
+  const filteredPosts = filterIncomingPostsSinceAdded(rawResult.posts, cursor);
+  if (filteredPosts.length === 0) {
+    return {
+      ...rawResult,
+      posts: [],
+    };
+  }
+
+  const processedPosts = await processPulledPostsForFeed(filteredPosts);
+  return {
+    ...rawResult,
+    posts: processedPosts,
+  };
+}
+
+async function fetchRawChannelPollUncached(cleanChannel: string): Promise<ChannelPollResult> {
   // 1. Try authenticated MTProto user session first (works for channels, groups, & direct chats)
   try {
     const mtResult = await fetchMtprotoOriginalMessages(cleanChannel, 25);
     if (mtResult) {
       lastSyncedAt = new Date().toISOString();
       recordChannelSignature(cleanChannel, buildPostsSignature(mtResult.posts));
-      const processedPosts = await processPulledPostsForFeed(mtResult.posts);
       return {
         ok: true,
         available: true,
@@ -1095,7 +1122,7 @@ async function fetchSingleChannelPollUncached(cleanChannel: string): Promise<Cha
         channelName: mtResult.channelName,
         channelHandle: mtResult.channelHandle,
         verified: mtResult.verified,
-        posts: processedPosts,
+        posts: mtResult.posts,
         latestMessageId: mtResult.latestMessageId,
         fetchedAt: Date.now(),
       };
@@ -1172,7 +1199,6 @@ async function fetchSingleChannelPollUncached(cleanChannel: string): Promise<Cha
     const parsed = parseTelegramChannelHtml(html, cleanChannel);
     lastSyncedAt = new Date().toISOString();
     recordChannelSignature(cleanChannel, buildPostsSignature(parsed.posts));
-    const processedPosts = await processPulledPostsForFeed(parsed.posts);
 
     return {
       ok: true,
@@ -1182,7 +1208,7 @@ async function fetchSingleChannelPollUncached(cleanChannel: string): Promise<Cha
       channelName: parsed.channelName,
       channelHandle: parsed.channelHandle,
       verified: parsed.verified,
-      posts: processedPosts,
+      posts: parsed.posts,
       latestMessageId: parsed.latestMessageId,
       fetchedAt: Date.now(),
     };
@@ -1203,6 +1229,27 @@ async function fetchSingleChannelPollUncached(cleanChannel: string): Promise<Cha
   }
 }
 
+function parseChannelCursorList(rawCursors: unknown): Map<string, IncomingPostCursor> {
+  const cursorMap = new Map<string, IncomingPostCursor>();
+  if (!Array.isArray(rawCursors)) return cursorMap;
+  for (const item of rawCursors) {
+    if (!item || typeof item !== 'object') continue;
+    const entry = item as {
+      channel?: unknown;
+      afterMessageId?: unknown;
+      sinceMs?: unknown;
+    };
+    if (typeof entry.channel !== 'string') continue;
+    const [normalized] = normalizeChannelHandles([entry.channel], 1);
+    if (!normalized) continue;
+    cursorMap.set(
+      normalized,
+      normalizeIncomingPollCursor(entry.afterMessageId, entry.sinceMs)
+    );
+  }
+  return cursorMap;
+}
+
 const handleCronRefresh: express.RequestHandler = async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const rawBodyChannels: string[] = Array.isArray(req.body?.channels)
@@ -1212,15 +1259,22 @@ const handleCronRefresh: express.RequestHandler = async (req, res) => {
     typeof req.query.channels === 'string'
       ? req.query.channels.split(',').map((s) => s.trim()).filter(Boolean)
       : [];
+  const cursorMap = parseChannelCursorList(req.body?.channelCursors);
   const targets = normalizeChannelHandles(
-    rawBodyChannels.length > 0 ? rawBodyChannels : rawQueryChannels,
+    rawBodyChannels.length > 0
+      ? rawBodyChannels
+      : rawQueryChannels.length > 0
+        ? rawQueryChannels
+        : Array.from(cursorMap.keys()),
     20
   );
 
   const client = await getMtprotoClient().catch(() => null);
   const results =
     targets.length > 0
-      ? await Promise.all(targets.map((channel) => fetchSingleChannelPoll(channel)))
+      ? await Promise.all(
+          targets.map((channel) => fetchSingleChannelPoll(channel, cursorMap.get(channel)))
+        )
       : undefined;
 
   if (!lastSyncedAt && client) {
@@ -1243,12 +1297,18 @@ app.post('/api/telegram/refresh', async (req, res) => {
   const rawChannels: string[] = Array.isArray(req.body?.channels)
     ? req.body.channels.filter((item: unknown): item is string => typeof item === 'string')
     : [];
-  const targets = normalizeChannelHandles(rawChannels, 20);
+  const cursorMap = parseChannelCursorList(req.body?.channelCursors);
+  const targets = normalizeChannelHandles(
+    rawChannels.length > 0 ? rawChannels : Array.from(cursorMap.keys()),
+    20
+  );
 
   const client = await getMtprotoClient().catch(() => null);
   const results =
     targets.length > 0
-      ? await Promise.all(targets.map((channel) => fetchSingleChannelPoll(channel)))
+      ? await Promise.all(
+          targets.map((channel) => fetchSingleChannelPoll(channel, cursorMap.get(channel)))
+        )
       : [];
 
   if (!lastSyncedAt && client) {
@@ -1291,7 +1351,11 @@ app.get('/api/telegram/poll', async (req, res) => {
     return;
   }
 
-  const payload = await fetchSingleChannelPoll(cleanChannel);
+  const cursor = normalizeIncomingPollCursor(
+    req.query.afterMessageId,
+    req.query.sinceMs
+  );
+  const payload = await fetchSingleChannelPoll(cleanChannel, cursor);
   res.json(payload);
 });
 
@@ -1343,13 +1407,16 @@ app.post('/api/telegram/check', async (req, res) => {
   let resolvedName = formatDisplayFromUsername(username);
   let verified = false;
   let isPublicChannel = false;
+  let latestMessageId: number | null = null;
+  const checkedAt = Date.now();
 
   try {
-    const mtRes = await fetchMtprotoOriginalMessages(username, 1).catch(() => null);
+    const mtRes = await fetchMtprotoOriginalMessages(username, 3).catch(() => null);
     if (mtRes) {
       resolvedName = mtRes.channelName;
       verified = mtRes.verified;
       isPublicChannel = true;
+      latestMessageId = mtRes.latestMessageId ?? 0;
     } else {
       const [previewRes, infoRes] = await Promise.all([
         fetch(`https://t.me/s/${username.toLowerCase()}`, {
@@ -1370,6 +1437,7 @@ app.post('/api/telegram/check', async (req, res) => {
           resolvedName = parsed.channelName;
           verified = parsed.verified;
           isPublicChannel = true;
+          latestMessageId = parsed.latestMessageId ?? 0;
         }
       }
 
@@ -1395,6 +1463,8 @@ app.post('/api/telegram/check', async (req, res) => {
     name: resolvedName || username,
     verified,
     isPublicChannel,
+    latestMessageId,
+    checkedAt,
   });
 });
 

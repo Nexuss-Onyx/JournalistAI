@@ -308,7 +308,14 @@ export function parseTelegramChannelInput(raw: string): ParsedTelegramChannel {
 
 export function addTelegramChannel(
   channels: TelegramChannel[],
-  nextChannel: { id: string; name: string; handle: string; verified?: boolean }
+  nextChannel: {
+    id: string;
+    name: string;
+    handle: string;
+    verified?: boolean;
+    addedAt?: number;
+    baselineMessageId?: number | null;
+  }
 ): { channels: TelegramChannel[]; added: boolean; error?: string } {
   const normalizedHandle = nextChannel.handle.toLowerCase();
   const exists = channels.some(
@@ -318,6 +325,19 @@ export function addTelegramChannel(
     return { channels, added: false, error: `${nextChannel.handle} is already in your list.` };
   }
 
+  const addedAt =
+    typeof nextChannel.addedAt === 'number' &&
+    Number.isFinite(nextChannel.addedAt) &&
+    nextChannel.addedAt > 0
+      ? Math.floor(nextChannel.addedAt)
+      : Date.now();
+  const baselineMessageId =
+    typeof nextChannel.baselineMessageId === 'number' &&
+    Number.isFinite(nextChannel.baselineMessageId) &&
+    nextChannel.baselineMessageId >= 0
+      ? Math.floor(nextChannel.baselineMessageId)
+      : null;
+
   const channel: TelegramChannel = {
     id: nextChannel.id,
     name: nextChannel.name,
@@ -325,12 +345,59 @@ export function addTelegramChannel(
     verified: Boolean(nextChannel.verified),
     active: true,
     postCount: 0,
+    addedAt,
+    baselineMessageId,
   };
 
   return {
     channels: [...channels, channel],
     added: true,
   };
+}
+
+export function ensureChannelCursors(
+  channels: TelegramChannel[],
+  existingPosts: NewsPost[],
+  now = Date.now()
+): TelegramChannel[] {
+  const maxMsgByChannel = new Map<string, number>();
+  for (const post of existingPosts) {
+    if (
+      typeof post.telegramMessageId === 'number' &&
+      Number.isFinite(post.telegramMessageId) &&
+      post.telegramMessageId >= 0
+    ) {
+      const prev = maxMsgByChannel.get(post.channelId);
+      maxMsgByChannel.set(
+        post.channelId,
+        prev === undefined ? post.telegramMessageId : Math.max(prev, post.telegramMessageId)
+      );
+    }
+  }
+
+  return channels.map((ch) => {
+    const hasBaseline =
+      typeof ch.baselineMessageId === 'number' &&
+      Number.isFinite(ch.baselineMessageId) &&
+      ch.baselineMessageId >= 0;
+    const hasAddedAt =
+      typeof ch.addedAt === 'number' && Number.isFinite(ch.addedAt) && ch.addedAt > 0;
+
+    if (hasBaseline && hasAddedAt) {
+      return ch;
+    }
+
+    const inferredMax = maxMsgByChannel.get(ch.id);
+    return {
+      ...ch,
+      addedAt: hasAddedAt ? ch.addedAt : now,
+      baselineMessageId: hasBaseline
+        ? ch.baselineMessageId
+        : typeof inferredMax === 'number'
+          ? inferredMax
+          : ch.baselineMessageId ?? null,
+    };
+  });
 }
 
 export function unfollowChannel(

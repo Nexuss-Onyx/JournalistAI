@@ -111,6 +111,8 @@ export interface TelegramChannel {
   verified: boolean;
   active: boolean;
   postCount: number;
+  addedAt?: number;
+  baselineMessageId?: number | null;
 }
 
 export interface ActivityNotification {

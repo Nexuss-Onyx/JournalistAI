@@ -30,6 +30,8 @@ interface ChannelsViewProps {
     name: string;
     handle: string;
     verified?: boolean;
+    addedAt?: number;
+    baselineMessageId?: number | null;
   }) => { added: boolean; error?: string };
   onFilterByChannel: (channelId: string) => void;
 }
@@ -70,6 +72,8 @@ export function ChannelsView({
         name?: string;
         handle?: string;
         verified?: boolean;
+        latestMessageId?: number | null;
+        checkedAt?: number;
         error?: string;
       };
 
@@ -83,6 +87,11 @@ export function ChannelsView({
         name: data.name,
         handle: data.handle,
         verified: data.verified,
+        addedAt: typeof data.checkedAt === 'number' ? data.checkedAt : Date.now(),
+        baselineMessageId:
+          typeof data.latestMessageId === 'number' && Number.isFinite(data.latestMessageId)
+            ? data.latestMessageId
+            : null,
       });
 
       if (!result.added) {
@@ -131,8 +140,8 @@ export function ChannelsView({
               {readOnly
                 ? 'Read-only permission active. You can view channels and filter posts, while adding or modifying channels is disabled.'
                 : telegramStatus.connected
-                  ? 'Fetching original messages every 60s strictly from the Telegram channels you add below.'
-                  : 'Add public Telegram channels below to fetch their original messages every 60s.'}
+                  ? 'Monitoring every 60s for new original messages published after each channel is added.'
+                  : 'Add public Telegram channels below to monitor for new original messages published after adding.'}
             </p>
           </div>
         </div>
