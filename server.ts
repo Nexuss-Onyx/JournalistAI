@@ -3,7 +3,7 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 import {
   decodeHtmlEntities,
   filterIncomingPostsSinceAdded,
@@ -76,6 +76,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number.parseInt(process.env.PORT || '3000', 10);
+const GEMINI_TEXT_MODEL = 'gemini-3.5-flash-lite';
 
 const geminiKeyPool = new GeminiKeyPool(parseGeminiApiKeys(process.env.GEMINI_API_KEY));
 
@@ -147,10 +148,9 @@ async function translatePostWithEditorialSkill(
     const result = await pool.executeWithFallback(async (apiKey) => {
       const ai = createAiClientForKey(apiKey);
       const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
+        model: GEMINI_TEXT_MODEL,
         contents: prompt,
         config: {
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           systemInstruction: buildTranslationSystemInstruction(),
           responseMimeType: 'application/json',
           responseSchema: {
@@ -209,7 +209,7 @@ async function processPulledPostsForFeed(
   const candidates = rawPosts.slice(0, 12);
   const processedResults: Array<PulledTelegramPost | null> = new Array(candidates.length).fill(null);
 
-  const concurrency = 4;
+  const concurrency = 2;
   let nextIdx = 0;
 
   async function worker() {
@@ -1708,10 +1708,9 @@ app.post('/api/ai/adjust', async (req, res) => {
   const result = await pool.executeWithFallback(async (apiKey) => {
     const ai = createAiClientForKey(apiKey);
     const response = await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
+      model: GEMINI_TEXT_MODEL,
       contents: promptParts,
       config: {
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         systemInstruction: buildAdjustmentSystemInstruction(),
         responseMimeType: 'application/json',
         responseSchema: {
