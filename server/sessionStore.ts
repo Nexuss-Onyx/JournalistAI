@@ -111,6 +111,15 @@ export function normalizePersistedAppState(raw: unknown): PersistedAppState {
         rawWs.pinnedByAdmin && typeof rawWs.pinnedByAdmin === 'object'
           ? rawWs.pinnedByAdmin
           : emptyWs.pinnedByAdmin,
+      deletedPostIds: Array.isArray(rawWs.deletedPostIds)
+        ? Array.from(
+            new Set(
+              rawWs.deletedPostIds.filter(
+                (id): id is string => typeof id === 'string' && id.trim().length > 0
+              )
+            )
+          ).slice(-300)
+        : emptyWs.deletedPostIds,
       updatedAt: typeof rawWs.updatedAt === 'number' ? rawWs.updatedAt : 0,
     };
   }

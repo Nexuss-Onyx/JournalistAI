@@ -31,6 +31,9 @@ interface ExploreViewProps {
   onOpenComments: (postId: string) => void;
   onToggleBookmark: (postId: string) => void;
   onMarkViewed: (postId: string) => void;
+  onReactPost?: (postId: string, emoji: string) => void;
+  onCopyPost?: (post: NewsPost) => void;
+  onDeletePost?: (postId: string) => void;
   onSendPostToDraft?: (post: NewsPost) => void;
   onSendPostToChannel?: (post: NewsPost) => void;
 }
@@ -60,6 +63,9 @@ export function ExploreView({
   onOpenComments,
   onToggleBookmark,
   onMarkViewed,
+  onReactPost,
+  onCopyPost,
+  onDeletePost,
   onSendPostToDraft,
   onSendPostToChannel,
 }: ExploreViewProps) {
@@ -282,6 +288,9 @@ export function ExploreView({
               onOpenComments={onOpenComments}
               onToggleBookmark={onToggleBookmark}
               onMarkViewed={onMarkViewed}
+              onReactPost={onReactPost}
+              onCopyPost={onCopyPost}
+              onDeletePost={onDeletePost}
               onSendPostToDraft={onSendPostToDraft}
               onSendPostToChannel={onSendPostToChannel}
             />

@@ -350,3 +350,18 @@ test('normalizeIncomingPollCursor parses query/body values safely', () => {
     sinceMs: null,
   });
 });
+
+test('applyPolledMessages skips posts present in deletedPostIds', () => {
+  const parsed = parseTelegramChannelHtml(SAMPLE_CHANNEL_HTML, 'trustedpay1', Date.now());
+  const firstId = parsed.posts[0].id;
+  const res = applyPolledMessages({
+    existingPosts: [],
+    pendingPosts: [],
+    incoming: parsed.posts,
+    isScrolledDown: false,
+    deletedPostIds: [firstId],
+  });
+
+  assert.equal(res.posts.some((p) => p.id === firstId), false);
+  assert.equal(res.posts.length, parsed.posts.length - 1);
+});

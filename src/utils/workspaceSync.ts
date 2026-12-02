@@ -22,6 +22,7 @@ export interface SharedWorkspaceState {
   groupMessages: GroupMessage[];
   messagesByAdmin: Record<string, DirectMessage[]>;
   pinnedByAdmin: Record<string, PinnedMessageInfo | null>;
+  deletedPostIds?: string[];
   updatedAt: number;
 }
 
@@ -36,6 +37,7 @@ export function createEmptyWorkspaceState(): SharedWorkspaceState {
     groupMessages: [],
     messagesByAdmin: {},
     pinnedByAdmin: {},
+    deletedPostIds: [],
     updatedAt: 0,
   };
 }
@@ -91,11 +93,20 @@ export function mergeWorkspaceStates(
       : mergeById(incoming.channels, base.channels)
     : base.channels;
 
-  const nextPosts = Array.isArray(incoming.posts)
+  const nextDeletedPostIds = Array.from(
+    new Set([
+      ...(Array.isArray(base.deletedPostIds) ? base.deletedPostIds : []),
+      ...(Array.isArray(incoming.deletedPostIds) ? incoming.deletedPostIds : []),
+    ].filter((id): id is string => typeof id === 'string' && id.trim().length > 0))
+  ).slice(-300);
+  const deletedPostSet = new Set(nextDeletedPostIds);
+
+  const nextPosts = (Array.isArray(incoming.posts)
     ? preferIncoming
       ? mergeById(incoming.posts, base.posts)
       : mergeById(base.posts, incoming.posts)
-    : base.posts;
+    : base.posts
+  ).filter((post) => !deletedPostSet.has(post.id));
 
   const nextDrafts = Array.isArray(incoming.drafts)
     ? preferIncoming
@@ -154,6 +165,7 @@ export function mergeWorkspaceStates(
     groupMessages: nextGroupMessages,
     messagesByAdmin: nextMessagesByAdmin,
     pinnedByAdmin: nextPinnedByAdmin,
+    deletedPostIds: nextDeletedPostIds,
     updatedAt: Math.max(base.updatedAt, incoming.updatedAt ?? Date.now()),
   };
 }

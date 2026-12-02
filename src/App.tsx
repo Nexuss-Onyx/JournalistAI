@@ -38,9 +38,12 @@ import {
   createTranslatedPost,
   ensureChannelCursors,
   filterPosts,
+  getPostCopyText,
   markPostViewed,
   removeDraft,
+  removePostById,
   toggleBookmark,
+  togglePostReaction,
   toggleVote,
   unfollowChannel,
   upsertDraft,
@@ -108,6 +111,7 @@ const STORAGE_KEY_ADMIN_GROUP = 'journalist_ai_admin_group_v2';
 const STORAGE_KEY_GROUP_MSGS = 'journalist_ai_group_msgs_v2';
 const STORAGE_KEY_INVITE_SESSION = 'journalist_ai_invite_session_v1';
 const STORAGE_KEY_PUBLISHER = 'journalist_ai_publisher_v1';
+const STORAGE_KEY_DELETED_POST_IDS = 'journalist_ai_deleted_posts_v1';
 const POLL_INTERVAL_MS = 60_000;
 
 const LEGACY_SEEDED_STORAGE_KEYS = [
@@ -286,6 +290,19 @@ function loadInitialPublisherConfig(): PublisherConfig {
   }
 }
 
+function loadInitialDeletedPostIds(): string[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_DELETED_POST_IDS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(-300)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
 export default function App() {
   const [sessionChecking, setSessionChecking] = useState(true);
   const [retryingEnvSession, setRetryingEnvSession] = useState(false);
@@ -339,9 +356,11 @@ export default function App() {
   });
   const [telegramModalOpen, setTelegramModalOpen] = useState(false);
   const [dismissedTelegramBanner, setDismissedTelegramBanner] = useState(false);
+  const [deletedPostIds, setDeletedPostIds] = useState<string[]>(loadInitialDeletedPostIds);
 
   const feedTopRef = useRef<HTMLDivElement>(null);
   const postsRef = useRef<NewsPost[]>(posts);
+  const deletedPostIdsRef = useRef<string[]>(deletedPostIds);
   const draftsRef = useRef<DraftPost[]>(drafts);
   const publisherConfigRef = useRef<PublisherConfig>(publisherConfig);
   const pendingPostsRef = useRef<NewsPost[]>(pendingNewPosts);
@@ -354,6 +373,7 @@ export default function App() {
   const quickPollTimersRef = useRef<number[]>([]);
 
   postsRef.current = posts;
+  deletedPostIdsRef.current = deletedPostIds;
   draftsRef.current = drafts;
   publisherConfigRef.current = publisherConfig;
   pendingPostsRef.current = pendingNewPosts;
@@ -377,6 +397,14 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [posts]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_DELETED_POST_IDS, JSON.stringify(deletedPostIds));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [deletedPostIds]);
 
   useEffect(() => {
     try {
@@ -588,6 +616,7 @@ export default function App() {
           (remote.admins && remote.admins.length > 0) ||
             (remote.channels && remote.channels.length > 0) ||
             (remote.posts && remote.posts.length > 0) ||
+            (remote.deletedPostIds && remote.deletedPostIds.length > 0) ||
             (remote.drafts && remote.drafts.length > 0) ||
             remote.publisherConfig?.targetChannel ||
             (remote.groupMessages && remote.groupMessages.length > 0)
@@ -605,6 +634,7 @@ export default function App() {
               groupMessages,
               messagesByAdmin,
               pinnedByAdmin,
+              deletedPostIds: deletedPostIdsRef.current,
               updatedAt: 0,
             },
             remote,
@@ -626,7 +656,12 @@ export default function App() {
             channelsRef.current = normalizedChannels;
             setChannels(normalizedChannels);
           }
-          if (merged.posts.length > 0) {
+          const nextDeletedIds = merged.deletedPostIds ?? [];
+          if (nextDeletedIds.length > 0) {
+            deletedPostIdsRef.current = nextDeletedIds;
+            setDeletedPostIds(nextDeletedIds);
+          }
+          if (merged.posts.length > 0 || nextDeletedIds.length > 0) {
             postsRef.current = merged.posts;
             setPosts(merged.posts);
           }
@@ -682,6 +717,7 @@ export default function App() {
       ...(isOwnerSession ? { admins } : {}),
       channels,
       posts: posts.slice(0, 120),
+      deletedPostIds,
       drafts,
       publisherConfig,
       adminGroup,
@@ -696,6 +732,14 @@ export default function App() {
       channels,
       postsCount: posts.length,
       topPostId: posts[0]?.id,
+      postSignatures: posts.slice(0, 60).map((p) => ({
+        id: p.id,
+        vote: p.vote,
+        bookmarked: p.bookmarked,
+        reactions: p.reactions,
+        len: p.amharicText.length,
+      })),
+      deletedPostIds,
       drafts,
       publisherConfig,
       adminGroup,
@@ -727,6 +771,7 @@ export default function App() {
     admins,
     channels,
     posts,
+    deletedPostIds,
     drafts,
     publisherConfig,
     adminGroup,
@@ -973,6 +1018,7 @@ export default function App() {
       pendingPosts: pendingPostsRef.current,
       incoming: scopedIncoming,
       isScrolledDown: isScrolledDownRef.current,
+      deletedPostIds: deletedPostIdsRef.current,
     });
 
       const previousIds = new Set([
@@ -1209,6 +1255,39 @@ export default function App() {
     setPosts((prev) =>
       prev.map((post) => (post.id === postId ? toggleVote(post, direction) : post))
     );
+  }
+
+  function handleReactPost(postId: string, emoji: string) {
+    if (!canWrite) return;
+    setPosts((prev) =>
+      prev.map((post) => (post.id === postId ? togglePostReaction(post, emoji) : post))
+    );
+  }
+
+  function handleCopyPost(post: NewsPost) {
+    const text = getPostCopyText(post);
+    if (!text) return;
+    navigator.clipboard?.writeText(text).catch(() => {});
+    showTransientChannelNotice('Copied post');
+  }
+
+  function handleDeletePost(postId: string) {
+    if (!canWrite) return;
+    const nextDeleted = Array.from(new Set([...deletedPostIdsRef.current, postId])).slice(-300);
+    deletedPostIdsRef.current = nextDeleted;
+    setDeletedPostIds(nextDeleted);
+
+    const remainingPosts = removePostById(postsRef.current, postId);
+    const remainingPending = removePostById(pendingPostsRef.current, postId);
+    postsRef.current = remainingPosts;
+    pendingPostsRef.current = remainingPending;
+    setPosts(remainingPosts);
+    setPendingNewPosts(remainingPending);
+
+    if (commentPostId === postId) {
+      setCommentPostId(null);
+    }
+    showTransientChannelNotice('Post deleted');
   }
 
   function handleToggleBookmark(postId: string) {
@@ -2482,6 +2561,9 @@ export default function App() {
               onOpenComments={setCommentPostId}
               onToggleBookmark={handleToggleBookmark}
               onMarkViewed={handleMarkViewed}
+              onReactPost={handleReactPost}
+              onCopyPost={handleCopyPost}
+              onDeletePost={handleDeletePost}
               onSendPostToDraft={handleSendPostToDraft}
               onSendPostToChannel={(post) => void handleSendPostToChannel(post)}
             />
@@ -2648,6 +2730,9 @@ export default function App() {
                       onOpenComments={setCommentPostId}
                       onToggleBookmark={handleToggleBookmark}
                       onMarkViewed={handleMarkViewed}
+                      onReactPost={handleReactPost}
+                      onCopyPost={handleCopyPost}
+                      onDeletePost={handleDeletePost}
                       onSendPostToDraft={handleSendPostToDraft}
                       onSendPostToChannel={(targetPost) => void handleSendPostToChannel(targetPost)}
                     />

@@ -2,6 +2,7 @@ import type {
   AdjustmentComment,
   DraftPost,
   ExploreFilter,
+  GroupMessageReaction,
   MediaItem,
   NewsPost,
   PostCategory,
@@ -93,6 +94,49 @@ export function toggleBookmark(post: NewsPost): NewsPost {
     ...post,
     bookmarked: !post.bookmarked,
   };
+}
+
+export function togglePostReaction(post: NewsPost, emoji: string): NewsPost {
+  const cleanEmoji = emoji.trim();
+  if (!cleanEmoji) return post;
+  const current = post.reactions ?? [];
+  const existing = current.find((item) => item.emoji === cleanEmoji);
+
+  let nextReactions: GroupMessageReaction[];
+  if (!existing) {
+    nextReactions = [...current, { emoji: cleanEmoji, count: 1, reactedByOwner: true }];
+  } else if (existing.reactedByOwner) {
+    const nextCount = Math.max(0, existing.count - 1);
+    nextReactions =
+      nextCount === 0
+        ? current.filter((item) => item.emoji !== cleanEmoji)
+        : current.map((item) =>
+            item.emoji === cleanEmoji
+              ? { ...item, count: nextCount, reactedByOwner: false }
+              : item
+          );
+  } else {
+    nextReactions = current.map((item) =>
+      item.emoji === cleanEmoji
+        ? { ...item, count: item.count + 1, reactedByOwner: true }
+        : item
+    );
+  }
+
+  return {
+    ...post,
+    reactions: nextReactions,
+  };
+}
+
+export function getPostCopyText(post: NewsPost): string {
+  const isRawOriginalOnly = Boolean(post.rawPulled && !post.amharicText.trim());
+  const primary = isRawOriginalOnly ? post.originalText : post.amharicText;
+  return (primary || post.originalText || '').trim();
+}
+
+export function removePostById(posts: NewsPost[], postId: string): NewsPost[] {
+  return posts.filter((post) => post.id !== postId);
 }
 
 export function markPostViewed(post: NewsPost): NewsPost {

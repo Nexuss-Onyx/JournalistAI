@@ -10,12 +10,11 @@ import {
   Bookmark,
   MoreHorizontal,
   Sparkles,
-  FilePenLine,
-  Send,
 } from 'lucide-react';
 import type { NewsPost } from '../types';
 import { ChannelAvatar } from './BrandMark';
 import { MediaAlbumGrid } from './MediaAlbumGrid';
+import { PostContextMenu } from './PostContextMenu';
 
 interface PostCardProps {
   post: NewsPost;
@@ -24,6 +23,9 @@ interface PostCardProps {
   onOpenComments: (postId: string) => void;
   onToggleBookmark: (postId: string) => void;
   onMarkViewed: (postId: string) => void;
+  onReactPost?: (postId: string, emoji: string) => void;
+  onCopyPost?: (post: NewsPost) => void;
+  onDeletePost?: (postId: string) => void;
   onSendPostToDraft?: (post: NewsPost) => void;
   onSendPostToChannel?: (post: NewsPost) => void;
 }
@@ -35,14 +37,17 @@ export function PostCard({
   onOpenComments,
   onToggleBookmark,
   onMarkViewed,
+  onReactPost,
+  onCopyPost,
+  onDeletePost,
   onSendPostToDraft,
   onSendPostToChannel,
 }: PostCardProps) {
   const [expanded, setExpanded] = useState(false);
   const [showOriginal, setShowOriginal] = useState(false);
-  const [menuOpen, setMenuOpen] = useState(false);
-  const menuRef = useRef<HTMLDivElement>(null);
+  const [contextCoords, setContextCoords] = useState<{ x: number; y: number } | null>(null);
   const cardRef = useRef<HTMLElement>(null);
+  const longPressTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     if (post.viewed) return;
@@ -75,15 +80,12 @@ export function PostCard({
   }, [post.id, post.viewed, onMarkViewed]);
 
   useEffect(() => {
-    if (!menuOpen) return;
-    function handleOutside(e: MouseEvent) {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        setMenuOpen(false);
+    return () => {
+      if (longPressTimerRef.current) {
+        window.clearTimeout(longPressTimerRef.current);
       }
-    }
-    document.addEventListener('mousedown', handleOutside);
-    return () => document.removeEventListener('mousedown', handleOutside);
-  }, [menuOpen]);
+    };
+  }, []);
 
   const isRawOriginalOnly = Boolean(post.rawPulled && !post.amharicText.trim());
   const hasOriginalSource = Boolean(!isRawOriginalOnly && post.originalText.trim());
@@ -93,11 +95,46 @@ export function PostCard({
     isLong && !expanded
       ? `${displayBody.slice(0, 195).trimEnd()}...`
       : displayBody;
+  const reactions = post.reactions ?? [];
+
+  function openMenuAt(x: number, y: number) {
+    setContextCoords({ x, y });
+  }
 
   return (
     <article
       ref={cardRef}
       data-testid={`post-card-${post.id}`}
+      onContextMenu={(e) => {
+        const target = e.target as HTMLElement | null;
+        if (target?.closest('input, textarea')) return;
+        e.preventDefault();
+        openMenuAt(e.clientX, e.clientY);
+      }}
+      onTouchStart={(e) => {
+        const touch = e.touches[0];
+        if (!touch) return;
+        const tx = touch.clientX;
+        const ty = touch.clientY;
+        if (longPressTimerRef.current) {
+          window.clearTimeout(longPressTimerRef.current);
+        }
+        longPressTimerRef.current = window.setTimeout(() => {
+          openMenuAt(tx, ty);
+        }, 420);
+      }}
+      onTouchEnd={() => {
+        if (longPressTimerRef.current) {
+          window.clearTimeout(longPressTimerRef.current);
+          longPressTimerRef.current = null;
+        }
+      }}
+      onTouchMove={() => {
+        if (longPressTimerRef.current) {
+          window.clearTimeout(longPressTimerRef.current);
+          longPressTimerRef.current = null;
+        }
+      }}
       className="px-4 sm:px-6 py-4 border-b border-neutral-200 dark:border-neutral-800/80 hover:bg-neutral-50/70 dark:hover:bg-white/[0.03] transition-colors"
     >
       <div className="flex gap-3">
@@ -137,7 +174,7 @@ export function PostCard({
               )}
             </div>
 
-            <div className="flex items-center shrink-0 relative" ref={menuRef}>
+            <div className="flex items-center shrink-0 relative">
               {hasOriginalSource && (
                 <button
                   type="button"
@@ -157,77 +194,17 @@ export function PostCard({
 
               <button
                 type="button"
-                onClick={() => setMenuOpen((prev) => !prev)}
+                data-testid={`post-menu-btn-${post.id}`}
+                onClick={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  openMenuAt(rect.right - 24, rect.bottom + 6);
+                }}
                 aria-label={`More actions for ${post.sourceName} post`}
-                aria-expanded={menuOpen}
+                aria-expanded={Boolean(contextCoords)}
                 className="w-8 h-8 rounded-full flex items-center justify-center text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-900 hover:text-neutral-900 dark:hover:text-neutral-100 transition-colors cursor-pointer"
               >
                 <MoreHorizontal className="w-4 h-4" />
               </button>
-
-              {menuOpen && (
-                <div
-                  role="menu"
-                  className="absolute right-0 top-10 w-48 rounded-xl bg-white dark:bg-neutral-950 border border-neutral-200 dark:border-neutral-800 shadow-lg py-1 z-20"
-                >
-                  {!readOnly && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        onOpenComments(post.id);
-                      }}
-                      className="w-full px-3.5 py-2 text-left text-xs text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-2 cursor-pointer"
-                    >
-                      <Sparkles className="w-3.5 h-3.5" />
-                      <span>Instruct AI editor</span>
-                    </button>
-                  )}
-                  {!readOnly && onSendPostToDraft && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        onSendPostToDraft(post);
-                      }}
-                      className="w-full px-3.5 py-2 text-left text-xs text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-2 cursor-pointer"
-                    >
-                      <FilePenLine className="w-3.5 h-3.5" />
-                      <span>Save to Drafts</span>
-                    </button>
-                  )}
-                  {!readOnly && onSendPostToChannel && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        onSendPostToChannel(post);
-                      }}
-                      className="w-full px-3.5 py-2 text-left text-xs text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-2 cursor-pointer"
-                    >
-                      <Send className="w-3.5 h-3.5" />
-                      <span>Send to Channel</span>
-                    </button>
-                  )}
-                  {hasOriginalSource && (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setMenuOpen(false);
-                        setShowOriginal((prev) => !prev);
-                      }}
-                      className="w-full px-3.5 py-2 text-left text-xs text-neutral-800 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-2 cursor-pointer"
-                    >
-                      <Languages className="w-3.5 h-3.5" />
-                      <span>{showOriginal ? 'Hide source' : 'View source'}</span>
-                    </button>
-                  )}
-                </div>
-              )}
             </div>
           </div>
 
@@ -278,7 +255,39 @@ export function PostCard({
           {/* Telegram-Grouped Media Attachment */}
           <MediaAlbumGrid items={post.mediaItems} />
 
-          {/* Action Row: Comment (Instagram AI Sheet), Thumbs Up, Thumbs Down, Views, Bookmark & Share */}
+          {/* Interactive Emoji Reactions Bar */}
+          {reactions.length > 0 && (
+            <div
+              data-testid={`post-reactions-${post.id}`}
+              className="mt-2.5 flex items-center gap-1.5 flex-wrap"
+            >
+              {reactions.map((r) => (
+                <button
+                  key={r.emoji}
+                  type="button"
+                  disabled={readOnly}
+                  data-testid={`post-reaction-${post.id}-${r.emoji}`}
+                  onClick={() => {
+                    if (!readOnly) onReactPost?.(post.id, r.emoji);
+                  }}
+                  aria-label={`${r.emoji} reaction (${r.count})`}
+                  aria-pressed={Boolean(r.reactedByOwner)}
+                  className={`h-7 px-2.5 rounded-full text-xs font-mono tabular-nums flex items-center gap-1 transition-colors ${
+                    readOnly ? 'cursor-default' : 'cursor-pointer'
+                  } ${
+                    r.reactedByOwner
+                      ? 'bg-neutral-950 text-white dark:bg-white dark:text-black'
+                      : 'bg-neutral-100 text-neutral-800 dark:bg-neutral-900 dark:text-neutral-200 hover:bg-neutral-200 dark:hover:bg-neutral-800'
+                  }`}
+                >
+                  <span>{r.emoji}</span>
+                  <span>{r.count}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Action Row: Comment (Instagram AI Sheet), Thumbs Up, Thumbs Down, Views, Bookmark */}
           <div className="mt-2.5 -ml-2 flex items-center justify-between text-neutral-500 dark:text-neutral-500">
             <div className="flex items-center gap-1 sm:gap-3">
               {/* Comment / Instruct AI */}
@@ -389,6 +398,33 @@ export function PostCard({
           </div>
         </div>
       </div>
+
+      <PostContextMenu
+        target={
+          contextCoords
+            ? {
+                postId: post.id,
+                reactions,
+                x: contextCoords.x,
+                y: contextCoords.y,
+              }
+            : null
+        }
+        readOnly={readOnly}
+        hasOriginalSource={hasOriginalSource}
+        showOriginal={showOriginal}
+        canInstructAi={!readOnly}
+        canSendToDraft={!readOnly && Boolean(onSendPostToDraft)}
+        canSendToChannel={!readOnly && Boolean(onSendPostToChannel)}
+        onClose={() => setContextCoords(null)}
+        onSelectReaction={(emoji) => onReactPost?.(post.id, emoji)}
+        onCopy={() => onCopyPost?.(post)}
+        onDelete={onDeletePost ? () => onDeletePost(post.id) : undefined}
+        onInstructAi={() => onOpenComments(post.id)}
+        onSendToDraft={onSendPostToDraft ? () => onSendPostToDraft(post) : undefined}
+        onSendToChannel={onSendPostToChannel ? () => onSendPostToChannel(post) : undefined}
+        onToggleOriginal={() => setShowOriginal((prev) => !prev)}
+      />
     </article>
   );
 }

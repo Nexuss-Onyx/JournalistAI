@@ -41,6 +41,7 @@ export interface NewsPost {
   viewed: boolean;
   comments: AdjustmentComment[];
   adjusted: boolean;
+  reactions?: GroupMessageReaction[];
   telegramMessageId?: number;
   rawPulled?: boolean;
   postedAtMs?: number;

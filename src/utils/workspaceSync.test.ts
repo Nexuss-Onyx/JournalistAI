@@ -192,3 +192,72 @@ test('shouldShowTelegramSessionNotice hides MTProto session controls from admins
   );
 });
 
+test('mergeWorkspaceStates honors deletedPostIds tombstones so deleted posts do not resurrect', () => {
+  const initial = mergeWorkspaceStates(
+    createEmptyWorkspaceState(),
+    {
+      posts: [
+        {
+          id: 'p1',
+          channelId: 'ch-1',
+          sourceName: 'Source',
+          sourceHandle: '@src',
+          verified: false,
+          timestamp: 'now',
+          amharicText: 'Post 1',
+          originalText: 'Post 1',
+          upCount: 0,
+          downCount: 0,
+          vote: null,
+          bookmarked: false,
+          viewsCount: 0,
+          viewed: false,
+          comments: [],
+          adjusted: false,
+        },
+        {
+          id: 'p2',
+          channelId: 'ch-1',
+          sourceName: 'Source',
+          sourceHandle: '@src',
+          verified: false,
+          timestamp: 'now',
+          amharicText: 'Post 2',
+          originalText: 'Post 2',
+          upCount: 0,
+          downCount: 0,
+          vote: null,
+          bookmarked: false,
+          viewsCount: 0,
+          viewed: false,
+          comments: [],
+          adjusted: false,
+        },
+      ],
+    },
+    { preferIncomingCollections: true }
+  );
+
+  const afterDelete = mergeWorkspaceStates(
+    initial,
+    {
+      posts: [initial.posts[1]],
+      deletedPostIds: ['p1'],
+    },
+    { preferIncomingCollections: true }
+  );
+
+  assert.deepEqual(afterDelete.posts.map((p) => p.id), ['p2']);
+  assert.deepEqual(afterDelete.deletedPostIds, ['p1']);
+
+  // Stale peer pushing p1 again cannot resurrect it
+  const afterStalePeer = mergeWorkspaceStates(
+    afterDelete,
+    {
+      posts: initial.posts,
+    },
+    { preferIncomingCollections: true }
+  );
+  assert.deepEqual(afterStalePeer.posts.map((p) => p.id), ['p2']);
+});
+

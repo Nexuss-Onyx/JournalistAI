@@ -9,10 +9,13 @@ import {
   computeFeedMetrics,
   createTranslatedPost,
   filterPosts,
+  getPostCopyText,
   markPostViewed,
   parseTelegramChannelInput,
   removeDraft,
+  removePostById,
   toggleBookmark,
+  togglePostReaction,
   toggleVote,
   unfollowChannel,
   upsertDraft,
@@ -263,5 +266,45 @@ test('addTelegramChannel records addedAt and baselineMessageId, and ensureChanne
   assert.equal(anchored[0].baselineMessageId, 88);
   assert.equal(anchored[1].addedAt, 1764590400123);
   assert.equal(anchored[1].baselineMessageId, 4512);
+});
+
+test('togglePostReaction toggles emoji reactions, increments counts, and removes when 0', () => {
+  const reacted = togglePostReaction(samplePosts[0], '🔥');
+  assert.deepEqual(reacted.reactions, [{ emoji: '🔥', count: 1, reactedByOwner: true }]);
+
+  const addedAnother = togglePostReaction(reacted, '❤️');
+  assert.equal(addedAnother.reactions?.length, 2);
+
+  const toggledOff = togglePostReaction(addedAnother, '🔥');
+  assert.deepEqual(toggledOff.reactions, [{ emoji: '❤️', count: 1, reactedByOwner: true }]);
+
+  const incrementedPreExisting = togglePostReaction(
+    {
+      ...samplePosts[0],
+      reactions: [{ emoji: '👏', count: 2, reactedByOwner: false }],
+    },
+    '👏'
+  );
+  assert.deepEqual(incrementedPreExisting.reactions, [
+    { emoji: '👏', count: 3, reactedByOwner: true },
+  ]);
+});
+
+test('getPostCopyText prefers translated Amharic and falls back for rawPulled posts', () => {
+  assert.equal(getPostCopyText(samplePosts[0]), 'በአውሮፓ ሻምፒዮንስ ሊግ ጨዋታ ቡድኑ አሸነፈ።');
+
+  const rawPost: NewsPost = {
+    ...samplePosts[0],
+    rawPulled: true,
+    amharicText: '',
+    originalText: '  Original breaking news item.  ',
+  };
+  assert.equal(getPostCopyText(rawPost), 'Original breaking news item.');
+});
+
+test('removePostById removes only the matching post', () => {
+  const remaining = removePostById(samplePosts, 'p1');
+  assert.equal(remaining.length, 1);
+  assert.equal(remaining[0].id, 'p2');
 });
 

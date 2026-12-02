@@ -362,12 +362,14 @@ export function applyPolledMessages(params: {
   isScrolledDown: boolean;
   now?: number;
   cursor?: IncomingPostCursor;
+  deletedPostIds?: string[];
 }): {
   posts: NewsPost[];
   pendingPosts: NewsPost[];
   addedCount: number;
 } {
   const now = params.now ?? Date.now();
+  const deletedSet = new Set(params.deletedPostIds ?? []);
   const existingById = new Map<string, NewsPost>();
   for (const post of params.existingPosts) {
     existingById.set(post.id, post);
@@ -383,6 +385,9 @@ export function applyPolledMessages(params: {
   const updatedIds = new Set<string>();
 
   for (const item of incomingOrdered) {
+    if (deletedSet.has(item.id)) {
+      continue;
+    }
     const existing = existingById.get(item.id);
     const pending = pendingById.get(item.id);
 
