@@ -36,7 +36,7 @@ const SAMPLE_CHANNEL_HTML = `
 </div>
 `;
 
-test('parseTelegramChannelHtml extracts only original posts and excludes forwarded & service messages', () => {
+test('parseTelegramChannelHtml extracts original and forwarded posts while excluding service messages', () => {
   const now = Date.parse('2026-11-29T18:02:00+00:00');
   const parsed = parseTelegramChannelHtml(SAMPLE_CHANNEL_HTML, 'trustedpay1', now);
 
@@ -44,7 +44,7 @@ test('parseTelegramChannelHtml extracts only original posts and excludes forward
   assert.equal(parsed.channelHandle, '@trustedpay1');
   assert.equal(parsed.verified, true);
   assert.equal(parsed.latestMessageId, 12);
-  assert.equal(parsed.posts.length, 2);
+  assert.equal(parsed.posts.length, 3);
 
   // Ordered newest-first
   assert.equal(parsed.posts[0].messageId, 12);
@@ -55,6 +55,10 @@ test('parseTelegramChannelHtml extracts only original posts and excludes forward
   assert.equal(parsed.posts[1].text, 'Original release note & update.\n\nLine two 🔥');
   assert.equal(parsed.posts[1].mediaItems.length, 1);
   assert.match(parsed.posts[1].mediaItems[0].url, /^\/api\/telegram\/avatar\?url=/);
+
+  assert.equal(parsed.posts[2].messageId, 10);
+  assert.equal(parsed.posts[2].forwardedFrom, 'Other Channel');
+  assert.equal(parsed.posts[2].text, 'This forwarded post should be excluded.');
 });
 
 test('applyPolledMessages puts new/updated posts at top when at top, and queues pending banner count when scrolled down', () => {
@@ -90,11 +94,11 @@ test('applyPolledMessages puts new/updated posts at top when at top, and queues 
     isScrolledDown: false,
     now,
   });
-  assert.equal(res1.addedCount, 2);
+  assert.equal(res1.addedCount, 3);
   assert.equal(res1.pendingPosts.length, 0);
   assert.equal(res1.posts[0].id, 'tg-trustedpay1-12');
   assert.equal(res1.posts[0].rawPulled, true);
-  assert.equal(res1.posts[2].id, 'post-seed');
+  assert.equal(res1.posts[3].id, 'post-seed');
 
   // Repeat same poll -> 0 duplicates added
   const resDup = applyPolledMessages({

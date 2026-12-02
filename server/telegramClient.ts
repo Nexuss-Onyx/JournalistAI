@@ -1628,8 +1628,12 @@ export async function fetchMtprotoOriginalMessages(
       maxSeenMessageId =
         maxSeenMessageId === null ? msg.id : Math.max(maxSeenMessageId, msg.id);
     }
-    // Only original posts from the target source: exclude forwarded messages
-    if (msg.fwdFrom) continue;
+    let forwardedFrom: string | undefined = undefined;
+    if (msg.fwdFrom) {
+      forwardedFrom =
+        msg.fwdFrom.fromName ||
+        (msg.fwdFrom.savedFromPeer ? String(msg.fwdFrom.savedFromPeer) : 'Telegram Channel');
+    }
 
     const text = (msg.message || '').trim();
     const mediaItems: MediaItem[] = [];
@@ -1679,6 +1683,7 @@ export async function fetchMtprotoOriginalMessages(
       verified: details.verified,
       text,
       mediaItems,
+      forwardedFrom,
       postedAtMs,
       timestamp: formatRelativeTimeLabel(postedAtMs, now),
     });

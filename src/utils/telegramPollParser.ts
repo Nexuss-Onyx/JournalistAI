@@ -170,10 +170,10 @@ export function parseTelegramChannelHtml(
       continue;
     }
 
-    // Keep ONLY original posts from the channel: exclude forwarded messages
-    if (/tgme_widget_message_forwarded_from/i.test(chunk)) {
-      continue;
-    }
+    const fwdHtml = extractDivInnerHtml(chunk, 'tgme_widget_message_forwarded_from');
+    const forwardedFrom = fwdHtml
+      ? htmlMessageTextToPlain(fwdHtml).replace(/^forwarded from\s*/i, '').trim() || undefined
+      : undefined;
 
     if (!postMatch) continue;
 
@@ -239,6 +239,7 @@ export function parseTelegramChannelHtml(
       verified,
       text,
       mediaItems,
+      forwardedFrom,
       postedAtMs,
       timestamp: formatRelativeTimeLabel(postedAtMs, now),
     });
@@ -331,6 +332,7 @@ export function pulledPostToNewsPost(
     sourceName: pulled.channelName,
     sourceHandle: pulled.channelHandle,
     verified: pulled.verified,
+    forwardedFrom: pulled.forwardedFrom,
     timestamp: pulled.postedAtMs ? formatRelativeTimeLabel(pulled.postedAtMs, now) : pulled.timestamp,
     amharicText: processedBody,
     originalText: isProcessed ? '' : pulled.text,
@@ -416,6 +418,7 @@ export function applyPolledMessages(params: {
         ...base,
         sourceName: item.channelName,
         verified: item.verified,
+        forwardedFrom: item.forwardedFrom ?? base.forwardedFrom,
         amharicText: isProcessedIncoming
           ? base.adjusted && !needsUpgradeFromRaw
             ? base.amharicText

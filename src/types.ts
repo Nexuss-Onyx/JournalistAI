@@ -58,6 +58,7 @@ export interface PulledTelegramPost {
   processedText?: string;
   processed?: boolean;
   mediaItems: MediaItem[];
+  forwardedFrom?: string;
   postedAtMs: number;
   timestamp: string;
 }
