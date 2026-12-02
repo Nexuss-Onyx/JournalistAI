@@ -1534,11 +1534,9 @@ export async function fetchMtprotoOriginalMessages(
     if (!isTransientConnectionError(err)) {
       throw err;
     }
-    if (!isClientHealthy(client) || activeMtprotoFetches <= 1) {
-      await resetCachedMtprotoClient(client);
-      client = await getMtprotoClient();
-      if (!client) return null;
-    }
+    await resetCachedMtprotoClient(client);
+    client = await getMtprotoClient();
+    if (!client) return null;
     entity = await resolveChannelEntityCached(client, cleanChannel);
   }
 
@@ -1567,14 +1565,14 @@ export async function fetchMtprotoOriginalMessages(
     }
 
     // If every batch size failed due to an unknown TL constructor in a single recent message,
-    // probe messages one-by-one with addOffset so unparseable entries are skipped cleanly.
+    // probe recent messages one-by-one with addOffset so unparseable entries are skipped cleanly.
     const recovered: Api.Message[] = [];
-    const maxScan = Math.min(limit, 15);
+    const maxScan = Math.min(limit, 8);
     for (let offset = 0; offset < maxScan; offset += 1) {
       try {
         const single = await withTimeout(
           activeClient.getMessages(entity, { limit: 1, addOffset: offset }),
-          6_000,
+          4_000,
           'getMessagesSingle'
         );
         if (single.length === 0) {
@@ -1605,11 +1603,9 @@ export async function fetchMtprotoOriginalMessages(
     if (!isTransientConnectionError(err)) {
       throw err;
     }
-    if (!isClientHealthy(client) || activeMtprotoFetches <= 1) {
-      await resetCachedMtprotoClient(client);
-      client = await getMtprotoClient();
-      if (!client) return null;
-    }
+    await resetCachedMtprotoClient(client);
+    client = await getMtprotoClient();
+    if (!client) return null;
     entity = await resolveChannelEntityCached(client, cleanChannel);
     await tryFetchMessages(client);
   }
@@ -1621,6 +1617,7 @@ export async function fetchMtprotoOriginalMessages(
   const now = Date.now();
   const posts: PulledTelegramPost[] = [];
   let maxSeenMessageId: number | null = null;
+  const fwdPeerCache = new Map<string, string>();
 
   for (const msg of messages) {
     if (!(msg instanceof Api.Message)) continue;
@@ -1630,9 +1627,47 @@ export async function fetchMtprotoOriginalMessages(
     }
     let forwardedFrom: string | undefined = undefined;
     if (msg.fwdFrom) {
-      forwardedFrom =
-        msg.fwdFrom.fromName ||
-        (msg.fwdFrom.savedFromPeer ? String(msg.fwdFrom.savedFromPeer) : 'Telegram Channel');
+      if (msg.fwdFrom.fromName?.trim()) {
+        forwardedFrom = msg.fwdFrom.fromName.trim();
+      } else {
+        const fwdPeer = msg.fwdFrom.fromId ?? msg.fwdFrom.savedFromPeer;
+        if (fwdPeer) {
+          const peerKey =
+            fwdPeer instanceof Api.PeerChannel
+              ? `ch:${fwdPeer.channelId}`
+              : fwdPeer instanceof Api.PeerChat
+                ? `chat:${fwdPeer.chatId}`
+                : fwdPeer instanceof Api.PeerUser
+                  ? `user:${fwdPeer.userId}`
+                  : '';
+          if (peerKey && fwdPeerCache.has(peerKey)) {
+            forwardedFrom = fwdPeerCache.get(peerKey);
+          } else {
+            const resolvedFwd = await withTimeout(
+              client.getEntity(fwdPeer),
+              2_000,
+              'getFwdEntity'
+            ).catch(() => null);
+            if (resolvedFwd instanceof Api.Channel || resolvedFwd instanceof Api.Chat) {
+              forwardedFrom =
+                resolvedFwd.title ||
+                (resolvedFwd instanceof Api.Channel && resolvedFwd.username
+                  ? `@${resolvedFwd.username}`
+                  : undefined);
+            } else if (resolvedFwd instanceof Api.User) {
+              forwardedFrom =
+                [resolvedFwd.firstName, resolvedFwd.lastName].filter(Boolean).join(' ').trim() ||
+                (resolvedFwd.username ? `@${resolvedFwd.username}` : undefined);
+            }
+            if (peerKey && forwardedFrom) {
+              fwdPeerCache.set(peerKey, forwardedFrom);
+            }
+          }
+        }
+        if (!forwardedFrom) {
+          forwardedFrom = 'Telegram Channel';
+        }
+      }
     }
 
     const text = (msg.message || '').trim();
@@ -1650,6 +1685,9 @@ export async function fetchMtprotoOriginalMessages(
       msg.media.document instanceof Api.Document
     ) {
       const mime = msg.media.document.mimeType || '';
+      const hasVideoAttr = Array.isArray(msg.media.document.attributes)
+        ? msg.media.document.attributes.some((attr) => attr instanceof Api.DocumentAttributeVideo)
+        : false;
       if (mime.startsWith('image/')) {
         mediaItems.push({
           id: `tg-mt-d-${msg.id}`,
@@ -1658,7 +1696,7 @@ export async function fetchMtprotoOriginalMessages(
           alt: `${details.channelName} media`,
         });
       } else if (
-        mime.startsWith('video/') &&
+        (mime.startsWith('video/') || hasVideoAttr) &&
         Array.isArray(msg.media.document.thumbs) &&
         msg.media.document.thumbs.length > 0
       ) {

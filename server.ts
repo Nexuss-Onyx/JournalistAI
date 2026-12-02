@@ -284,7 +284,12 @@ async function runWatcherTick() {
           const upstream = await fetch(`https://t.me/s/${ch}`, {
             redirect: 'manual',
             signal: AbortSignal.timeout(4500),
-            headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'text/html' },
+            headers: {
+              'User-Agent': 'Mozilla/5.0',
+              Accept: 'text/html',
+              'Cache-Control': 'no-cache',
+              Pragma: 'no-cache',
+            },
           }).catch(() => null);
           if (upstream && upstream.ok) {
             const html = await upstream.text();
@@ -322,6 +327,9 @@ function ensureWatcherRunning() {
     watcherTimer = setInterval(() => {
       void runWatcherTick();
     }, 12_000);
+    setTimeout(() => {
+      void runWatcherTick();
+    }, 1_500);
   } else if (watchedChannels.size === 0 && watcherTimer) {
     clearInterval(watcherTimer);
     watcherTimer = null;
@@ -1293,8 +1301,13 @@ app.get('/api/telegram/stream', async (req, res) => {
   }
   ensureWatcherRunning();
 
-  const client = await getMtprotoClient().catch(() => null);
-  res.write(`event: connected\ndata: ${JSON.stringify({ ok: Boolean(client), ts: Date.now() })}\n\n`);
+  const snapshot = getMtprotoStatusSnapshot();
+  res.write(
+    `event: connected\ndata: ${JSON.stringify({ ok: true, mtprotoConnected: snapshot.connected, ts: Date.now() })}\n\n`
+  );
+  if (!snapshot.connected && snapshot.sessionConfigured) {
+    void getMtprotoClient().catch(() => null);
+  }
 
   const unsubscribe = subscribeTelegramUpdates((notice) => {
     if (!res.writableEnded) {
@@ -1458,6 +1471,8 @@ async function fetchRawChannelPollUncached(cleanChannel: string): Promise<Channe
         'User-Agent':
           'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
         Accept: 'text/html,application/xhtml+xml',
+        'Cache-Control': 'no-cache',
+        Pragma: 'no-cache',
       },
     });
 
@@ -1786,11 +1801,19 @@ app.post('/api/telegram/check', async (req, res) => {
         fetch(`https://t.me/s/${username.toLowerCase()}`, {
           redirect: 'manual',
           signal: AbortSignal.timeout(5000),
-          headers: { 'User-Agent': 'Mozilla/5.0' },
+          headers: {
+            'User-Agent': 'Mozilla/5.0',
+            'Cache-Control': 'no-cache',
+            Pragma: 'no-cache',
+          },
         }).catch(() => null),
         fetch(`https://t.me/${username}`, {
           signal: AbortSignal.timeout(4000),
-          headers: { 'User-Agent': 'Mozilla/5.0' },
+          headers: {
+            'User-Agent': 'Mozilla/5.0',
+            'Cache-Control': 'no-cache',
+            Pragma: 'no-cache',
+          },
         }).catch(() => null),
       ]);
 
@@ -1824,6 +1847,13 @@ app.post('/api/telegram/check', async (req, res) => {
     }
   }
 
+  const mtprotoConnected = getMtprotoStatusSnapshot().connected;
+  const warning = !isPublicChannel
+    ? mtprotoConnected
+      ? 'Could not read this channel via MTProto or public preview. Check the handle and your channel membership.'
+      : 'Public preview unavailable for this handle (may be private, empty, or a user chat). Connect Telegram MTProto in Profile to fetch private/restricted channels.'
+    : null;
+
   res.json({
     valid: true,
     id: `ch-${username.toLowerCase()}`,
@@ -1831,6 +1861,8 @@ app.post('/api/telegram/check', async (req, res) => {
     name: resolvedName || username,
     verified,
     isPublicChannel,
+    mtprotoConnected,
+    warning,
     latestMessageId,
     checkedAt,
   });

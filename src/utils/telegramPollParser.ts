@@ -149,7 +149,9 @@ export function parseTelegramChannelHtml(
       .replace(/\s+/g, ' ')
       .trim() || formatChannelTitle(cleanChannel);
 
-  const messageChunks = html.split('<div class="tgme_widget_message_wrap');
+  const messageChunks = html.split(
+    /<div\b[^>]*\bclass=["'][^"']*\btgme_widget_message_wrap\b[^"']*["'][^>]*>/i
+  );
   const posts: PulledTelegramPost[] = [];
   const seenIds = new Set<number>();
   let maxSeenPostId: number | null = null;
@@ -166,7 +168,10 @@ export function parseTelegramChannelHtml(
     }
 
     // Skip Telegram service messages (pinned notifications, channel created, etc.)
-    if (/\bservice_message\b/i.test(chunk)) {
+    const msgTagMatch = chunk.match(
+      /<div\b[^>]*\bclass=["'][^"']*\btgme_widget_message\b[^"']*["'][^>]*>/i
+    );
+    if (msgTagMatch && /\bservice_message\b/i.test(msgTagMatch[0])) {
       continue;
     }
 
@@ -182,7 +187,9 @@ export function parseTelegramChannelHtml(
       continue;
     }
 
-    const textHtml = extractDivInnerHtml(chunk, 'tgme_widget_message_text');
+    const textHtml =
+      extractDivInnerHtml(chunk, 'js-message_text') ??
+      extractDivInnerHtml(chunk, 'tgme_widget_message_text');
     const text = textHtml ? htmlMessageTextToPlain(textHtml) : '';
 
     const mediaItems: MediaItem[] = [];
@@ -207,7 +214,7 @@ export function parseTelegramChannelHtml(
       }
     }
 
-    if (!text && mediaItems.length === 0) {
+    if (mediaItems.length === 0) {
       const videoPosterMatch = chunk.match(/<video\b[^>]*poster=["']([^"']+)["'][^>]*>/i);
       const posterUrl = videoPosterMatch?.[1];
       if (posterUrl && !seenUrls.has(posterUrl)) {
@@ -218,6 +225,22 @@ export function parseTelegramChannelHtml(
           type: 'image',
           alt: `${channelName} video preview`,
         });
+      }
+    }
+
+    if (!text && mediaItems.length === 0) {
+      const videoSrcMatch = chunk.match(/<video\b[^>]*src=["']([^"']+)["'][^>]*>/i);
+      const rawSrc = videoSrcMatch?.[1];
+      if (rawSrc) {
+        const cleanedSrc = decodeHtmlEntities(rawSrc).replace(/^\/\//, 'https://');
+        if (/^https?:\/\//i.test(cleanedSrc)) {
+          mediaItems.push({
+            id: `tg-vs-${messageId}-1`,
+            url: cleanedSrc,
+            type: 'video',
+            alt: `${channelName} video`,
+          });
+        }
       }
     }
 
@@ -569,4 +592,77 @@ export function computeNextChannelBaseline(params: {
   }
 
   return params.currentBaseline;
+}
+
+/**
+ * Computes the initial baselineMessageId when a channel is first added so up to
+ * `backfillCount` recent posts are fetched right away (while subsequent polls only
+ * pick up newer messages above the advanced baseline).
+ */
+export function computeInitialChannelBaseline(
+  latestMessageId: number | null | undefined,
+  backfillCount = 5
+): number | null {
+  if (
+    typeof latestMessageId !== 'number' ||
+    !Number.isFinite(latestMessageId) ||
+    latestMessageId < 0
+  ) {
+    return null;
+  }
+  const cleanLatest = Math.floor(latestMessageId);
+  if (cleanLatest === 0) return 0;
+  const cleanBackfill = Math.max(0, Math.floor(backfillCount));
+  return Math.max(0, cleanLatest - cleanBackfill);
+}
+
+/**
+ * Computes the cursor to use during an explicit Refresh action. If a tracked channel
+ * currently has zero posts in the feed and no deleted-post tombstones, widens the
+ * cursor window to backfill up to `backfillCount` recent posts instead of staying empty.
+ */
+export function computeManualRefreshCursor(params: {
+  channel: Pick<TelegramChannel, 'id' | 'handle' | 'baselineMessageId' | 'addedAt'>;
+  channelPostsCount: number;
+  deletedPostIds: string[];
+  backfillCount?: number;
+}): IncomingPostCursor {
+  const cleanHandle = params.channel.handle.replace(/^@+/, '').trim().toLowerCase();
+  const baseline =
+    typeof params.channel.baselineMessageId === 'number' &&
+    Number.isFinite(params.channel.baselineMessageId) &&
+    params.channel.baselineMessageId >= 0
+      ? Math.floor(params.channel.baselineMessageId)
+      : null;
+  const sinceMs =
+    typeof params.channel.addedAt === 'number' &&
+    Number.isFinite(params.channel.addedAt) &&
+    params.channel.addedAt > 0
+      ? Math.floor(params.channel.addedAt)
+      : null;
+
+  const hasDeletedForChannel =
+    cleanHandle.length > 0 &&
+    params.deletedPostIds.some((id) => id.startsWith(`tg-${cleanHandle}-`));
+
+  if (params.channelPostsCount === 0 && !hasDeletedForChannel) {
+    if (baseline !== null && baseline > 0) {
+      const backfill = Math.max(1, Math.floor(params.backfillCount ?? 5));
+      return {
+        afterMessageId: Math.max(0, baseline - backfill),
+        sinceMs,
+      };
+    }
+    if (baseline === null) {
+      return {
+        afterMessageId: 0,
+        sinceMs,
+      };
+    }
+  }
+
+  return {
+    afterMessageId: baseline,
+    sinceMs,
+  };
 }

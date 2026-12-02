@@ -15,6 +15,7 @@ import {
   X,
 } from 'lucide-react';
 import type { PublisherConfig, TelegramChannel } from '../types';
+import { computeInitialChannelBaseline } from '../utils/telegramPollParser';
 import { ChannelAvatar } from './BrandMark';
 
 interface BotStatusInfo {
@@ -67,6 +68,7 @@ export function ChannelsView({
   const [channelInput, setChannelInput] = useState('');
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [reachabilityWarning, setReachabilityWarning] = useState<string | null>(null);
 
   const [destInput, setDestInput] = useState(publisherConfig.targetChannel);
   const [verifyingDest, setVerifyingDest] = useState(false);
@@ -98,6 +100,8 @@ export function ChannelsView({
         name?: string;
         handle?: string;
         verified?: boolean;
+        isPublicChannel?: boolean;
+        warning?: string | null;
         latestMessageId?: number | null;
         checkedAt?: number;
         error?: string;
@@ -114,10 +118,7 @@ export function ChannelsView({
         handle: data.handle,
         verified: data.verified,
         addedAt: typeof data.checkedAt === 'number' ? data.checkedAt : Date.now(),
-        baselineMessageId:
-          typeof data.latestMessageId === 'number' && Number.isFinite(data.latestMessageId)
-            ? data.latestMessageId
-            : null,
+        baselineMessageId: computeInitialChannelBaseline(data.latestMessageId, 5),
       });
 
       if (!result.added) {
@@ -125,6 +126,7 @@ export function ChannelsView({
         return;
       }
 
+      setReachabilityWarning(data.warning ?? null);
       setChannelInput('');
       setAddingOpen(false);
       setError(null);
@@ -314,12 +316,33 @@ export function ChannelsView({
               {readOnly
                 ? 'Read-only permission active. You can view channels and filter posts, while adding or modifying channels is disabled.'
                 : telegramStatus.connected
-                  ? 'Monitoring every 60s for new original messages published after each channel is added.'
-                  : 'Add public Telegram channels below to monitor for new original messages published after adding.'}
+                  ? 'Monitoring every 20s and streaming live updates from added Telegram channels.'
+                  : 'Add public Telegram channels below (or connect MTProto in Profile for private channels) to fetch recent posts and monitor new updates every 20s.'}
             </p>
           </div>
         </div>
       </div>
+
+      {reachabilityWarning && (
+        <div
+          role="alert"
+          data-testid="channel-reachability-warning"
+          className="px-4 py-3 bg-neutral-100/80 dark:bg-neutral-900/60 flex items-start justify-between gap-2.5 text-xs text-neutral-700 dark:text-neutral-300"
+        >
+          <div className="flex items-start gap-2 min-w-0">
+            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-neutral-600 dark:text-neutral-400" />
+            <span className="leading-relaxed">{reachabilityWarning}</span>
+          </div>
+          <button
+            type="button"
+            aria-label="Dismiss channel reachability warning"
+            onClick={() => setReachabilityWarning(null)}
+            className="w-6 h-6 rounded-full flex items-center justify-center text-neutral-500 hover:text-neutral-900 dark:hover:text-white shrink-0 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Empty State Notice when 0 channels added */}
       {channels.length === 0 && (

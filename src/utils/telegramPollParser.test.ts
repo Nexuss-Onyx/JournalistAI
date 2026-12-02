@@ -281,6 +281,8 @@ test('applyPolledMessages uses processed Amharic posts without originalText and 
 });
 
 import {
+  computeInitialChannelBaseline,
+  computeManualRefreshCursor,
   computeNextChannelBaseline,
   filterIncomingPostsSinceAdded,
   normalizeIncomingPollCursor,
@@ -448,4 +450,91 @@ test('parseTelegramChannelHtml handles style-before-class photo wraps and video 
   assert.equal(parsed.posts[0].mediaItems.length, 1);
   assert.equal(parsed.posts[1].messageId, 21);
   assert.equal(parsed.posts[1].mediaItems.length, 1);
+});
+
+test('parseTelegramChannelHtml skips reply quote text in favor of js-message_text, scopes service_message, and handles forwarded videos', () => {
+  const html = `
+<div class="tgme_channel_info_header_title">Nice Reads</div>
+<div data-post="nicereads/31" class="tgme_widget_message_wrap js-widget_message_wrap">
+  <div class="tgme_widget_message" data-post="nicereads/31">
+    <a class="tgme_widget_message_reply">
+      <div class="tgme_widget_message_text js-message_reply_text">Old quoted message</div>
+    </a>
+    <div class="tgme_widget_message_text js-message_text">Reply discussing service_message behavior</div>
+    <time datetime="2026-12-01T22:36:00+00:00">22:36</time>
+  </div>
+</div>
+<div class="tgme_widget_message_wrap js-widget_message_wrap">
+  <div class="tgme_widget_message" data-post="nicereads/32">
+    <div class="tgme_widget_message_forwarded_from">Forwarded from <a href="https://t.me/manutd">Manchester United</a></div>
+    <div class="tgme_widget_message_text js-message_text">Mitchell's candidacy confirmed by BBC</div>
+    <video src="https://cdn4.telesco.pe/file/clip32.mp4" poster="https://cdn4.telesco.pe/file/clip32.jpg"></video>
+    <time datetime="2026-12-01T23:08:00+00:00">23:08</time>
+  </div>
+</div>
+<div class="tgme_widget_message_wrap js-widget_message_wrap">
+  <div class="tgme_widget_message" data-post="nicereads/33">
+    <video src="https://cdn4.telesco.pe/file/clip33.mp4"></video>
+    <time datetime="2026-12-01T23:09:00+00:00">23:09</time>
+  </div>
+</div>`;
+
+  const parsed = parseTelegramChannelHtml(html, 'nicereads');
+  assert.equal(parsed.posts.length, 3);
+  assert.equal(parsed.posts[0].messageId, 33);
+  assert.equal(parsed.posts[0].mediaItems[0]?.type, 'video');
+  assert.equal(parsed.posts[1].messageId, 32);
+  assert.equal(parsed.posts[1].forwardedFrom, 'Manchester United');
+  assert.equal(parsed.posts[1].text, "Mitchell's candidacy confirmed by BBC");
+  assert.equal(parsed.posts[1].mediaItems.length, 1);
+  assert.equal(parsed.posts[2].messageId, 31);
+  assert.equal(parsed.posts[2].text, 'Reply discussing service_message behavior');
+});
+
+test('computeInitialChannelBaseline and computeManualRefreshCursor backfill empty channels safely', () => {
+  assert.equal(computeInitialChannelBaseline(100, 5), 95);
+  assert.equal(computeInitialChannelBaseline(3, 5), 0);
+  assert.equal(computeInitialChannelBaseline(0, 5), 0);
+  assert.equal(computeInitialChannelBaseline(null, 5), null);
+
+  assert.deepEqual(
+    computeManualRefreshCursor({
+      channel: { id: 'ch-durov', handle: '@durov', baselineMessageId: 580, addedAt: 1000 },
+      channelPostsCount: 0,
+      deletedPostIds: [],
+      backfillCount: 5,
+    }),
+    { afterMessageId: 575, sinceMs: 1000 }
+  );
+
+  // If user already has posts or deleted a post from this channel, keep normal cursor
+  assert.deepEqual(
+    computeManualRefreshCursor({
+      channel: { id: 'ch-durov', handle: '@durov', baselineMessageId: 580, addedAt: 1000 },
+      channelPostsCount: 2,
+      deletedPostIds: [],
+      backfillCount: 5,
+    }),
+    { afterMessageId: 580, sinceMs: 1000 }
+  );
+
+  assert.deepEqual(
+    computeManualRefreshCursor({
+      channel: { id: 'ch-durov', handle: '@durov', baselineMessageId: 580, addedAt: 1000 },
+      channelPostsCount: 0,
+      deletedPostIds: ['tg-durov-580'],
+      backfillCount: 5,
+    }),
+    { afterMessageId: 580, sinceMs: 1000 }
+  );
+
+  assert.deepEqual(
+    computeManualRefreshCursor({
+      channel: { id: 'ch-durov', handle: '@durov', baselineMessageId: null, addedAt: 1000 },
+      channelPostsCount: 0,
+      deletedPostIds: [],
+      backfillCount: 5,
+    }),
+    { afterMessageId: 0, sinceMs: 1000 }
+  );
 });

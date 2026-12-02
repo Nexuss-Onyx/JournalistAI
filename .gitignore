@@ -6,9 +6,9 @@ coverage/
 *.log
 .env*
 !.env.example
-env.txt
 .aistudio/
-.playwright-cli/
 .data/
+.playwright-cli/
 public/
 Public/
+
