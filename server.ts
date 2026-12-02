@@ -51,6 +51,7 @@ import {
   type TelegramBotProfile,
 } from './server/telegramPublisher.js';
 import { runPublisherAgent } from './server/agentTools.js';
+import { processPulledPostsWithBudget } from './server/feedProcessor.js';
 import {
   cancelTelegramAuthFlow,
   disconnectIdleMtprotoClient,
@@ -61,6 +62,7 @@ import {
   getActiveSessionString,
   getMtprotoClient,
   getMtprotoStatus,
+  getMtprotoStatusSnapshot,
   getMtprotoStatusWithOwner,
   getTelegramCredentialsPresence,
   isSessionStringInvalidated,
@@ -218,48 +220,20 @@ async function translatePostWithEditorialSkill(
 }
 
 async function processPulledPostsForFeed(
-  rawPosts: PulledTelegramPost[]
+  rawPosts: PulledTelegramPost[],
+  options?: { batchBudgetMs?: number }
 ): Promise<PulledTelegramPost[]> {
-  const candidates = rawPosts.slice(0, 12);
-  const processedResults: Array<PulledTelegramPost | null> = new Array(candidates.length).fill(null);
-
-  const concurrency = 2;
-  let nextIdx = 0;
-
-  async function worker() {
-    while (nextIdx < candidates.length) {
-      const idx = nextIdx;
-      nextIdx += 1;
-      const post = candidates[idx];
-      if (!post) continue;
-
-      if (!post.text.trim()) {
-        processedResults[idx] = {
-          ...post,
-          text: '',
-          processedText: '',
-          processed: true,
-        };
-        continue;
-      }
-
-      const { amharicText } = await translatePostWithEditorialSkill(post.text);
-      if (amharicText && amharicText.trim()) {
-        processedResults[idx] = {
-          ...post,
-          text: amharicText,
-          processedText: amharicText,
-          processed: true,
-        };
-      }
+  return processPulledPostsWithBudget(
+    rawPosts,
+    (text) => translatePostWithEditorialSkill(text),
+    {
+      maxPosts: 25,
+      maxTranslateCount: 12,
+      concurrency: 3,
+      perPostTimeoutMs: 8_000,
+      batchBudgetMs: options?.batchBudgetMs ?? (process.env.VERCEL ? 12_000 : 18_000),
     }
-  }
-
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, Math.max(1, candidates.length)) }, () => worker())
   );
-
-  return processedResults.filter((item): item is PulledTelegramPost => item !== null);
 }
 
 // Runtime Telegram link state (tracks lastSyncedAt alongside live MTProto status)
@@ -333,6 +307,9 @@ async function runWatcherTick() {
     }
 
     if (changed.length > 0) {
+      for (const ch of changed) {
+        channelPollCache.delete(ch);
+      }
       notifyTelegramChannelUpdate(changed);
     }
   } finally {
@@ -1218,7 +1195,8 @@ app.get('/api/telegram/mtproto-media', async (req, res) => {
   }
   try {
     await syncSharedStateFromRemote(req, res);
-    const media = await downloadMtprotoMessageMedia(channel, msgId).catch(() => null);
+    const thumbOnly = req.query.thumb === '1';
+    const media = await downloadMtprotoMessageMedia(channel, msgId, { thumbOnly }).catch(() => null);
     if (!media) {
       res.status(404).end();
       return;
@@ -1286,12 +1264,9 @@ app.get('/api/telegram/stream', async (req, res) => {
   // In serverless environments (e.g. Vercel), never hold a long-lived MTProto socket open
   // inside SSE lambdas, as competing lambdas sharing one StringSession cause AUTH_KEY_DUPLICATED.
   if (process.env.VERCEL) {
-    await syncSharedStateFromRemote(req, res);
-    const { status } = await getMtprotoStatusWithOwner().catch(() => ({
-      status: { connected: false },
-    }));
+    res.write('retry: 60000\n');
     res.write(
-      `event: connected\ndata: ${JSON.stringify({ ok: Boolean(status.connected), ts: Date.now() })}\n\n`
+      `event: connected\ndata: ${JSON.stringify({ ok: true, serverless: true, ts: Date.now() })}\n\n`
     );
     res.end();
     return;
@@ -1359,6 +1334,8 @@ type ChannelPollResult = {
   verified: boolean;
   posts: PulledTelegramPost[];
   latestMessageId: number | null;
+  checkedCount?: number;
+  filteredCount?: number;
   fetchedAt: number;
   aiWarning?: GeminiPoolStatus | null;
 };
@@ -1367,15 +1344,23 @@ const CHANNEL_POLL_CACHE_TTL_MS = 12_000;
 const channelPollCache = new Map<string, { payload: ChannelPollResult; cachedAt: number }>();
 const inFlightChannelPolls = new Map<string, Promise<ChannelPollResult>>();
 
-async function fetchRawChannelPoll(cleanChannel: string): Promise<ChannelPollResult> {
-  const cached = channelPollCache.get(cleanChannel);
-  if (cached && Date.now() - cached.cachedAt < CHANNEL_POLL_CACHE_TTL_MS) {
-    return cached.payload;
-  }
+async function fetchRawChannelPoll(
+  cleanChannel: string,
+  options?: { bypassCache?: boolean }
+): Promise<ChannelPollResult> {
+  const bypassCache = Boolean(options?.bypassCache);
+  if (bypassCache) {
+    channelPollCache.delete(cleanChannel);
+  } else {
+    const cached = channelPollCache.get(cleanChannel);
+    if (cached && Date.now() - cached.cachedAt < CHANNEL_POLL_CACHE_TTL_MS) {
+      return cached.payload;
+    }
 
-  const existingInFlight = inFlightChannelPolls.get(cleanChannel);
-  if (existingInFlight) {
-    return existingInFlight;
+    const existingInFlight = inFlightChannelPolls.get(cleanChannel);
+    if (existingInFlight) {
+      return existingInFlight;
+    }
   }
 
   const task = fetchRawChannelPollUncached(cleanChannel).then((payload) => {
@@ -1384,7 +1369,9 @@ async function fetchRawChannelPoll(cleanChannel: string): Promise<ChannelPollRes
     }
     return payload;
   }).finally(() => {
-    inFlightChannelPolls.delete(cleanChannel);
+    if (inFlightChannelPolls.get(cleanChannel) === task) {
+      inFlightChannelPolls.delete(cleanChannel);
+    }
   });
 
   inFlightChannelPolls.set(cleanChannel, task);
@@ -1393,13 +1380,19 @@ async function fetchRawChannelPoll(cleanChannel: string): Promise<ChannelPollRes
 
 async function fetchSingleChannelPoll(
   cleanChannel: string,
-  cursor?: IncomingPostCursor
+  cursor?: IncomingPostCursor,
+  options?: { bypassCache?: boolean; batchBudgetMs?: number }
 ): Promise<ChannelPollResult> {
   const pool = getSyncedGeminiPool();
-  const rawResult = await fetchRawChannelPoll(cleanChannel);
+  const rawResult = await fetchRawChannelPoll(cleanChannel, {
+    bypassCache: options?.bypassCache,
+  });
+  const checkedCount = rawResult.posts.length;
   if (!rawResult.available || rawResult.posts.length === 0) {
     return {
       ...rawResult,
+      checkedCount,
+      filteredCount: 0,
       aiWarning: pool.getStatus(),
     };
   }
@@ -1410,14 +1403,20 @@ async function fetchSingleChannelPoll(
     return {
       ...rawResult,
       posts: [],
+      checkedCount,
+      filteredCount: 0,
       aiWarning: pool.getStatus(),
     };
   }
 
-  const processedPosts = await processPulledPostsForFeed(filteredPosts);
+  const processedPosts = await processPulledPostsForFeed(filteredPosts, {
+    batchBudgetMs: options?.batchBudgetMs,
+  });
   return {
     ...rawResult,
     posts: processedPosts,
+    checkedCount,
+    filteredCount: filteredPosts.length,
     aiWarning: pool.getStatus(),
   };
 }
@@ -1586,13 +1585,21 @@ const handleCronRefresh: express.RequestHandler = async (req, res) => {
       20
     );
 
-    const status = await getMtprotoStatus();
+    const sharedBatchBudgetMs = process.env.VERCEL ? 10_000 : 16_000;
     const results =
       targets.length > 0
         ? await Promise.all(
-            targets.map((channel) => fetchSingleChannelPoll(channel, cursorMap.get(channel)))
+            targets.map((channel) =>
+              fetchSingleChannelPoll(channel, cursorMap.get(channel), {
+                bypassCache: true,
+                batchBudgetMs: sharedBatchBudgetMs,
+              })
+            )
           )
         : undefined;
+
+    const status =
+      targets.length > 0 ? getMtprotoStatusSnapshot() : await getMtprotoStatus();
 
     if (!lastSyncedAt && status.connected) {
       lastSyncedAt = new Date().toISOString();
@@ -1632,15 +1639,23 @@ app.post('/api/telegram/refresh', async (req, res) => {
       20
     );
 
-    const status = await getMtprotoStatus();
+    const sharedBatchBudgetMs = process.env.VERCEL ? 11_000 : 18_000;
     const results =
       targets.length > 0
         ? await Promise.all(
-            targets.map((channel) => fetchSingleChannelPoll(channel, cursorMap.get(channel)))
+            targets.map((channel) =>
+              fetchSingleChannelPoll(channel, cursorMap.get(channel), {
+                bypassCache: true,
+                batchBudgetMs: sharedBatchBudgetMs,
+              })
+            )
           )
         : [];
 
-    if (!lastSyncedAt && status.connected) {
+    const status =
+      targets.length > 0 ? getMtprotoStatusSnapshot() : await getMtprotoStatus();
+
+    if (!lastSyncedAt && (status.connected || results.some((r) => r.available))) {
       lastSyncedAt = new Date().toISOString();
     }
 
@@ -1695,7 +1710,10 @@ app.get('/api/telegram/poll', async (req, res) => {
       req.query.afterMessageId,
       req.query.sinceMs
     );
-    const payload = await fetchSingleChannelPoll(cleanChannel, cursor);
+    const bypassCache = req.query.refresh === '1' || req.query.force === '1';
+    const payload = await fetchSingleChannelPoll(cleanChannel, cursor, {
+      bypassCache,
+    });
     res.json(payload);
   } finally {
     if (process.env.VERCEL) {
@@ -1767,11 +1785,11 @@ app.post('/api/telegram/check', async (req, res) => {
       const [previewRes, infoRes] = await Promise.all([
         fetch(`https://t.me/s/${username.toLowerCase()}`, {
           redirect: 'manual',
-          signal: AbortSignal.timeout(2000),
+          signal: AbortSignal.timeout(5000),
           headers: { 'User-Agent': 'Mozilla/5.0' },
         }).catch(() => null),
         fetch(`https://t.me/${username}`, {
-          signal: AbortSignal.timeout(1500),
+          signal: AbortSignal.timeout(4000),
           headers: { 'User-Agent': 'Mozilla/5.0' },
         }).catch(() => null),
       ]);

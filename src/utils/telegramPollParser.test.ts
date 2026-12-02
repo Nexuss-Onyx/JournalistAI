@@ -277,6 +277,7 @@ test('applyPolledMessages uses processed Amharic posts without originalText and 
 });
 
 import {
+  computeNextChannelBaseline,
   filterIncomingPostsSinceAdded,
   normalizeIncomingPollCursor,
 } from './telegramPollParser';
@@ -364,4 +365,83 @@ test('applyPolledMessages skips posts present in deletedPostIds', () => {
 
   assert.equal(res.posts.some((p) => p.id === firstId), false);
   assert.equal(res.posts.length, parsed.posts.length - 1);
+});
+
+test('computeNextChannelBaseline advances past translated posts while keeping rawPulled posts retryable', () => {
+  const basePost = (messageId: number, rawPulled: boolean): NewsPost => ({
+    id: `tg-durov-${messageId}`,
+    channelId: 'ch-durov',
+    sourceName: 'Pavel Durov',
+    sourceHandle: '@durov',
+    verified: true,
+    timestamp: 'now',
+    amharicText: rawPulled ? '' : `Amharic ${messageId}`,
+    originalText: rawPulled ? `English ${messageId}` : '',
+    upCount: 0,
+    downCount: 0,
+    vote: null,
+    bookmarked: false,
+    viewsCount: 0,
+    viewed: false,
+    comments: [],
+    adjusted: false,
+    telegramMessageId: messageId,
+    rawPulled,
+  });
+
+  // 581 translated, 582 still rawPulled -> advance only to 581 so 582 retries next poll
+  assert.equal(
+    computeNextChannelBaseline({
+      currentBaseline: 580,
+      latestMessageId: 582,
+      channelPosts: [basePost(582, true), basePost(581, false)],
+      fetchedPostsCount: 2,
+    }),
+    581
+  );
+
+  // 581 and 582 both translated -> advance to 582
+  assert.equal(
+    computeNextChannelBaseline({
+      currentBaseline: 580,
+      latestMessageId: 582,
+      channelPosts: [basePost(582, false), basePost(581, false)],
+      fetchedPostsCount: 2,
+    }),
+    582
+  );
+
+  // Empty initial baseline + 0 new posts -> snaps to latestMessageId
+  assert.equal(
+    computeNextChannelBaseline({
+      currentBaseline: null,
+      latestMessageId: 580,
+      channelPosts: [],
+      fetchedPostsCount: 0,
+    }),
+    580
+  );
+});
+
+test('parseTelegramChannelHtml handles style-before-class photo wraps and video poster tags', () => {
+  const html = `
+<div class="tgme_channel_info_header_title">Test Channel</div>
+<div class="tgme_widget_message_wrap">
+  <div class="tgme_widget_message" data-post="testchan/21">
+    <a style="background-image:url('https://cdn4.telesco.pe/file/styledfirst.jpg')" class="tgme_widget_message_photo_wrap"></a>
+    <time datetime="2026-12-01T12:00:00+00:00">12:00</time>
+  </div>
+</div>
+<div class="tgme_widget_message_wrap">
+  <div class="tgme_widget_message" data-post="testchan/22">
+    <video src="https://cdn4.telesco.pe/file/vid.mp4" poster="https://cdn4.telesco.pe/file/poster22.jpg"></video>
+    <time datetime="2026-12-01T12:01:00+00:00">12:01</time>
+  </div>
+</div>`;
+  const parsed = parseTelegramChannelHtml(html, 'testchan');
+  assert.equal(parsed.posts.length, 2);
+  assert.equal(parsed.posts[0].messageId, 22);
+  assert.equal(parsed.posts[0].mediaItems.length, 1);
+  assert.equal(parsed.posts[1].messageId, 21);
+  assert.equal(parsed.posts[1].mediaItems.length, 1);
 });

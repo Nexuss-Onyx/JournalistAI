@@ -85,6 +85,8 @@ export interface TelegramPollResponse {
   verified: boolean;
   posts: PulledTelegramPost[];
   latestMessageId: number | null;
+  checkedCount?: number;
+  filteredCount?: number;
   fetchedAt: number;
   aiWarning?: GeminiWarningStatus | null;
 }

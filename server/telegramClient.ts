@@ -673,6 +673,21 @@ export async function disconnectIdleMtprotoClient(): Promise<void> {
   });
 }
 
+export function getMtprotoStatusSnapshot(): TelegramCredentialsStatus {
+  const creds = getTelegramCredentialsPresence();
+  return {
+    connected: Boolean(cachedClient && isClientHealthy(cachedClient)),
+    apiIdConfigured: creds.apiIdConfigured,
+    apiHashConfigured: creds.apiHashConfigured,
+    sessionConfigured: creds.sessionConfigured,
+    storageMode: creds.storageMode,
+    hasEnvSession: creds.hasEnvSession,
+    activeUsername: cachedMeUsername,
+    lastMonitoredEventAt,
+    error: lastAuthError,
+  };
+}
+
 export async function getMtprotoStatus(): Promise<TelegramCredentialsStatus> {
   await syncSessionStateFromRemoteIfNeeded();
   const creds = getTelegramCredentialsPresence();
@@ -1411,10 +1426,11 @@ export async function logoutTelegramSession(): Promise<void> {
 
 function extractEntityDetails(entity: unknown, fallbackUsername: string) {
   const cleanFallback = fallbackUsername.replace(/^@+/, '').toLowerCase();
+  const channelId = `ch-${cleanFallback}`;
   if (entity instanceof Api.Channel) {
     const handle = entity.username ? `@${entity.username.toLowerCase()}` : `@${cleanFallback}`;
     return {
-      channelId: `ch-${(entity.username || cleanFallback).toLowerCase()}`,
+      channelId,
       channelName: entity.title || cleanFallback,
       channelHandle: handle,
       verified: Boolean(entity.verified),
@@ -1422,7 +1438,7 @@ function extractEntityDetails(entity: unknown, fallbackUsername: string) {
   }
   if (entity instanceof Api.Chat) {
     return {
-      channelId: `ch-${cleanFallback}`,
+      channelId,
       channelName: entity.title || cleanFallback,
       channelHandle: `@${cleanFallback}`,
       verified: false,
@@ -1432,7 +1448,7 @@ function extractEntityDetails(entity: unknown, fallbackUsername: string) {
     const fullName = [entity.firstName, entity.lastName].filter(Boolean).join(' ').trim();
     const handle = entity.username ? `@${entity.username.toLowerCase()}` : `@${cleanFallback}`;
     return {
-      channelId: `ch-${(entity.username || cleanFallback).toLowerCase()}`,
+      channelId,
       channelName: fullName || cleanFallback,
       channelHandle: handle,
       verified: Boolean(entity.verified),
@@ -1440,7 +1456,7 @@ function extractEntityDetails(entity: unknown, fallbackUsername: string) {
   }
 
   return {
-    channelId: `ch-${cleanFallback}`,
+    channelId,
     channelName: cleanFallback,
     channelHandle: `@${cleanFallback}`,
     verified: false,
@@ -1469,6 +1485,27 @@ function isTransientConnectionError(err: unknown): boolean {
   );
 }
 
+let activeMtprotoFetches = 0;
+const mtprotoFetchQueue: Array<() => void> = [];
+const MAX_CONCURRENT_MTPROTO_FETCHES = 3;
+
+async function acquireMtprotoFetchSlot(): Promise<() => void> {
+  if (activeMtprotoFetches >= MAX_CONCURRENT_MTPROTO_FETCHES) {
+    await new Promise<void>((resolve) => {
+      mtprotoFetchQueue.push(resolve);
+    });
+  }
+  activeMtprotoFetches += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    activeMtprotoFetches = Math.max(0, activeMtprotoFetches - 1);
+    const next = mtprotoFetchQueue.shift();
+    if (next) next();
+  };
+}
+
 export async function fetchMtprotoOriginalMessages(
   channelUsername: string,
   limit = 25
@@ -1483,7 +1520,9 @@ export async function fetchMtprotoOriginalMessages(
 } | null> {
   const cleanChannel = channelUsername.replace(/^@+/, '').trim();
   const cleanLower = cleanChannel.toLowerCase();
+  const releaseSlot = await acquireMtprotoFetchSlot();
 
+  try {
   let client = await getMtprotoClient();
   if (!client) return null;
 
@@ -1495,9 +1534,11 @@ export async function fetchMtprotoOriginalMessages(
     if (!isTransientConnectionError(err)) {
       throw err;
     }
-    await resetCachedMtprotoClient(client);
-    client = await getMtprotoClient();
-    if (!client) return null;
+    if (!isClientHealthy(client) || activeMtprotoFetches <= 1) {
+      await resetCachedMtprotoClient(client);
+      client = await getMtprotoClient();
+      if (!client) return null;
+    }
     entity = await resolveChannelEntityCached(client, cleanChannel);
   }
 
@@ -1564,9 +1605,11 @@ export async function fetchMtprotoOriginalMessages(
     if (!isTransientConnectionError(err)) {
       throw err;
     }
-    await resetCachedMtprotoClient(client);
-    client = await getMtprotoClient();
-    if (!client) return null;
+    if (!isClientHealthy(client) || activeMtprotoFetches <= 1) {
+      await resetCachedMtprotoClient(client);
+      client = await getMtprotoClient();
+      if (!client) return null;
+    }
     entity = await resolveChannelEntityCached(client, cleanChannel);
     await tryFetchMessages(client);
   }
@@ -1600,15 +1643,28 @@ export async function fetchMtprotoOriginalMessages(
       });
     } else if (
       msg.media instanceof Api.MessageMediaDocument &&
-      msg.media.document instanceof Api.Document &&
-      msg.media.document.mimeType?.startsWith('image/')
+      msg.media.document instanceof Api.Document
     ) {
-      mediaItems.push({
-        id: `tg-mt-d-${msg.id}`,
-        url: `/api/telegram/mtproto-media?channel=${encodeURIComponent(cleanChannel)}&msgId=${msg.id}`,
-        type: 'image',
-        alt: `${details.channelName} media`,
-      });
+      const mime = msg.media.document.mimeType || '';
+      if (mime.startsWith('image/')) {
+        mediaItems.push({
+          id: `tg-mt-d-${msg.id}`,
+          url: `/api/telegram/mtproto-media?channel=${encodeURIComponent(cleanChannel)}&msgId=${msg.id}`,
+          type: 'image',
+          alt: `${details.channelName} media`,
+        });
+      } else if (
+        mime.startsWith('video/') &&
+        Array.isArray(msg.media.document.thumbs) &&
+        msg.media.document.thumbs.length > 0
+      ) {
+        mediaItems.push({
+          id: `tg-mt-v-${msg.id}`,
+          url: `/api/telegram/mtproto-media?channel=${encodeURIComponent(cleanChannel)}&msgId=${msg.id}&thumb=1`,
+          type: 'image',
+          alt: `${details.channelName} video preview`,
+        });
+      }
     }
 
     if (!text && mediaItems.length === 0) continue;
@@ -1639,13 +1695,18 @@ export async function fetchMtprotoOriginalMessages(
     posts,
     latestMessageId: maxSeenMessageId ?? (posts.length > 0 ? posts[0].messageId : null),
   };
+  } finally {
+    releaseSlot();
+  }
 }
 
 export async function downloadMtprotoMessageMedia(
   channelUsername: string,
-  msgId: number
+  msgId: number,
+  options?: { thumbOnly?: boolean }
 ): Promise<{ buffer: Buffer; contentType: string } | null> {
-  const cacheKey = `msg:${channelUsername.toLowerCase()}:${msgId}`;
+  const thumbOnly = Boolean(options?.thumbOnly);
+  const cacheKey = `msg:${channelUsername.toLowerCase()}:${msgId}:${thumbOnly ? 't' : 'f'}`;
   const cached = mediaCache.get(cacheKey);
   if (cached) {
     return { buffer: cached.buffer, contentType: cached.contentType };
@@ -1660,7 +1721,9 @@ export async function downloadMtprotoMessageMedia(
   const msg = messages[0];
   if (!(msg instanceof Api.Message) || !msg.media) return null;
 
-  const downloaded = await client.downloadMedia(msg, {});
+  const downloaded = thumbOnly
+    ? await client.downloadMedia(msg, { thumb: 0 })
+    : await client.downloadMedia(msg, {});
   if (!downloaded) return null;
   const buffer = Buffer.isBuffer(downloaded) ? downloaded : Buffer.from(downloaded);
   if (buffer.length === 0) return null;

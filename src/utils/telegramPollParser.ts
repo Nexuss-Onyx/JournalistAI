@@ -188,32 +188,33 @@ export function parseTelegramChannelHtml(
     const mediaItems: MediaItem[] = [];
     const seenUrls = new Set<string>();
 
-    const photoRegex =
-      /class="[^"]*tgme_widget_message_photo_wrap[^"]*"[^>]*style="[^"]*background-image:\s*url\(['"]?([^'")]+)['"]?\)/gi;
-    let photoMatch: RegExpExecArray | null;
-    while ((photoMatch = photoRegex.exec(chunk)) !== null) {
-      const url = photoMatch[1];
+    const mediaTagRegex =
+      /<(?:a|i|div|span)\b[^>]*class=["'][^"']*tgme_widget_message_(?:photo_wrap|video_thumb|roundvideo_thumb)[^"']*["'][^>]*>/gi;
+    let mediaTagMatch: RegExpExecArray | null;
+    while ((mediaTagMatch = mediaTagRegex.exec(chunk)) !== null) {
+      const tag = mediaTagMatch[0];
+      const bgMatch = tag.match(/background-image:\s*url\(['"]?([^'")]+)['"]?\)/i);
+      const url = bgMatch?.[1];
       if (url && !seenUrls.has(url)) {
         seenUrls.add(url);
+        const isVideoThumb = /video_thumb|roundvideo_thumb/i.test(tag);
         mediaItems.push({
-          id: `tg-m-${messageId}-${mediaItems.length + 1}`,
+          id: `${isVideoThumb ? 'tg-v' : 'tg-m'}-${messageId}-${mediaItems.length + 1}`,
           url: toProxiedTelegramMediaUrl(url),
           type: 'image',
-          alt: `${channelName} post media`,
+          alt: isVideoThumb ? `${channelName} video preview` : `${channelName} post media`,
         });
       }
     }
 
-    const videoThumbRegex =
-      /class="[^"]*tgme_widget_message_video_thumb[^"]*"[^>]*style="[^"]*background-image:\s*url\(['"]?([^'")]+)['"]?\)/gi;
-    let videoMatch: RegExpExecArray | null;
-    while ((videoMatch = videoThumbRegex.exec(chunk)) !== null) {
-      const url = videoMatch[1];
-      if (url && !seenUrls.has(url)) {
-        seenUrls.add(url);
+    if (!text && mediaItems.length === 0) {
+      const videoPosterMatch = chunk.match(/<video\b[^>]*poster=["']([^"']+)["'][^>]*>/i);
+      const posterUrl = videoPosterMatch?.[1];
+      if (posterUrl && !seenUrls.has(posterUrl)) {
+        seenUrls.add(posterUrl);
         mediaItems.push({
-          id: `tg-v-${messageId}-${mediaItems.length + 1}`,
-          url: toProxiedTelegramMediaUrl(url),
+          id: `tg-vp-${messageId}-1`,
+          url: toProxiedTelegramMediaUrl(posterUrl),
           type: 'image',
           alt: `${channelName} video preview`,
         });
@@ -506,4 +507,63 @@ export function flushPendingPosts(
     posts: [...pendingPosts, ...filteredExisting],
     pendingPosts: [],
   };
+}
+
+/**
+ * Computes the safe next baselineMessageId for a channel so already-translated
+ * posts are never redundantly re-translated on future polls or cold starts, while
+ * never skipping past any rawPulled post that still needs Amharic translation.
+ */
+export function computeNextChannelBaseline(params: {
+  currentBaseline: number | null | undefined;
+  latestMessageId?: number | null;
+  channelPosts: NewsPost[];
+  fetchedPostsCount: number;
+}): number | null | undefined {
+  const current =
+    typeof params.currentBaseline === 'number' &&
+    Number.isFinite(params.currentBaseline) &&
+    params.currentBaseline >= 0
+      ? Math.floor(params.currentBaseline)
+      : null;
+
+  if (
+    current === null &&
+    params.fetchedPostsCount === 0 &&
+    typeof params.latestMessageId === 'number' &&
+    Number.isFinite(params.latestMessageId) &&
+    params.latestMessageId >= 0
+  ) {
+    return Math.floor(params.latestMessageId);
+  }
+
+  let minRawId: number | null = null;
+  let maxTranslatedId: number | null = null;
+
+  for (const post of params.channelPosts) {
+    const msgId = post.telegramMessageId;
+    if (typeof msgId !== 'number' || !Number.isFinite(msgId) || msgId < 0) continue;
+    const isRaw = Boolean(post.rawPulled && !post.amharicText.trim());
+    if (isRaw) {
+      if (current === null || msgId > current) {
+        minRawId = minRawId === null ? msgId : Math.min(minRawId, msgId);
+      }
+    } else {
+      maxTranslatedId = maxTranslatedId === null ? msgId : Math.max(maxTranslatedId, msgId);
+    }
+  }
+
+  if (minRawId !== null) {
+    const safeCeiling = Math.max(0, minRawId - 1);
+    if (current !== null) {
+      return Math.max(current, safeCeiling);
+    }
+    return safeCeiling > 0 ? safeCeiling : current;
+  }
+
+  if (maxTranslatedId !== null) {
+    return current === null ? maxTranslatedId : Math.max(current, maxTranslatedId);
+  }
+
+  return params.currentBaseline;
 }
