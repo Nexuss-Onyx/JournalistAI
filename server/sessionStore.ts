@@ -5,8 +5,11 @@ import path from 'node:path';
 import type { MtprotoUserIdentity } from './telegramClient.js';
 import {
   createEmptyWorkspaceState,
+  mergeWorkspaceStates,
   type SharedWorkspaceState,
 } from '../src/utils/workspaceSync.js';
+
+export const TELEGRAM_BACKUP_COOKIE_NAME = 'ja_tg_session';
 
 export interface PersistedTelegramSessionState {
   runtimeSessionString: string | null;
@@ -127,6 +130,88 @@ export function normalizePersistedAppState(raw: unknown): PersistedAppState {
   return base;
 }
 
+function resolveRemoteKvConfig(): { url: string; token: string; key: string } | null {
+  const url = (
+    process.env.KV_REST_API_URL ||
+    process.env.UPSTASH_REDIS_REST_URL ||
+    ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
+  const token = (
+    process.env.KV_REST_API_TOKEN ||
+    process.env.UPSTASH_REDIS_REST_TOKEN ||
+    ''
+  ).trim();
+  if (!url || !token) return null;
+  const key = (process.env.JOURNALIST_KV_KEY || 'journalist_ai:state:v1').trim();
+  return { url, token, key };
+}
+
+export function isRemoteKvConfigured(): boolean {
+  return Boolean(resolveRemoteKvConfig());
+}
+
+function resolveCookieEncryptionKey(customSecret?: string): Buffer {
+  const seed =
+    customSecret ||
+    process.env.SESSION_COOKIE_SECRET ||
+    process.env.TELEGRAM_API_HASH ||
+    process.env.API_HASH ||
+    process.env.GEMINI_API_KEY ||
+    'journalist-ai-server-session-key-v1';
+  return crypto.createHash('sha256').update(`ja-cookie:${seed}`).digest();
+}
+
+export function encryptSessionBackupToken(sessionString: string, secretOverride?: string): string {
+  const clean = sessionString.trim();
+  if (!clean) return '';
+  const key = resolveCookieEncryptionKey(secretOverride);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const encrypted = Buffer.concat([cipher.update(clean, 'utf8'), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `v1.${iv.toString('base64url')}.${tag.toString('base64url')}.${encrypted.toString('base64url')}`;
+}
+
+export function decryptSessionBackupToken(token: string | null | undefined, secretOverride?: string): string | null {
+  if (!token || typeof token !== 'string') return null;
+  const parts = token.trim().split('.');
+  if (parts.length !== 4 || parts[0] !== 'v1') return null;
+  try {
+    const iv = Buffer.from(parts[1], 'base64url');
+    const tag = Buffer.from(parts[2], 'base64url');
+    const data = Buffer.from(parts[3], 'base64url');
+    if (iv.length !== 12 || tag.length !== 16 || data.length === 0) return null;
+    const key = resolveCookieEncryptionKey(secretOverride);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(data), decipher.final()]).toString('utf8').trim();
+    return decrypted || null;
+  } catch {
+    return null;
+  }
+}
+
+export function extractCookieValue(cookieHeader: string | undefined, name: string): string | null {
+  if (!cookieHeader || typeof cookieHeader !== 'string') return null;
+  const pairs = cookieHeader.split(';');
+  for (const pair of pairs) {
+    const idx = pair.indexOf('=');
+    if (idx === -1) continue;
+    const k = pair.slice(0, idx).trim();
+    if (k === name) {
+      const val = pair.slice(idx + 1).trim();
+      try {
+        return decodeURIComponent(val);
+      } catch {
+        return val;
+      }
+    }
+  }
+  return null;
+}
+
 function resolveDefaultStorePath(): string {
   if (process.env.JOURNALIST_STATE_FILE?.trim()) {
     return path.resolve(process.env.JOURNALIST_STATE_FILE.trim());
@@ -142,6 +227,8 @@ export class PersistentSessionStore {
   private state: PersistedAppState;
   private writeQueue: Promise<void> = Promise.resolve();
   private loaded = false;
+  private remoteHydrationPromise: Promise<boolean> | null = null;
+  private lastRemoteHydratedAt = 0;
 
   constructor(customFilePath?: string) {
     this.filePath = customFilePath ? path.resolve(customFilePath) : resolveDefaultStorePath();
@@ -177,6 +264,74 @@ export class PersistentSessionStore {
     return this.state;
   }
 
+  async hydrateFromRemoteOnce(): Promise<boolean> {
+    const kv = resolveRemoteKvConfig();
+    if (!kv) return false;
+    if (Date.now() - this.lastRemoteHydratedAt < 20_000) {
+      return false;
+    }
+    if (this.remoteHydrationPromise) {
+      return this.remoteHydrationPromise;
+    }
+    this.remoteHydrationPromise = (async () => {
+      try {
+        const res = await fetch(`${kv.url}/get/${encodeURIComponent(kv.key)}`, {
+          headers: { Authorization: `Bearer ${kv.token}` },
+          signal: AbortSignal.timeout(2500),
+        });
+        this.lastRemoteHydratedAt = Date.now();
+        if (!res.ok) return false;
+        const json = (await res.json()) as { result?: string | null };
+        if (!json?.result || typeof json.result !== 'string') return false;
+        const remote = normalizePersistedAppState(JSON.parse(json.result));
+        const local = this.getState();
+
+        const useRemoteTg = remote.telegramSession.updatedAt > local.telegramSession.updatedAt;
+        const mergedHashes = Array.from(
+          new Set([
+            ...local.telegramSession.invalidatedSessionHashes,
+            ...remote.telegramSession.invalidatedSessionHashes,
+          ])
+        ).slice(-25);
+
+        const nextTg = useRemoteTg
+          ? {
+              ...remote.telegramSession,
+              invalidatedSessionHashes: mergedHashes,
+            }
+          : {
+              ...local.telegramSession,
+              runtimeSessionString:
+                local.telegramSession.runtimeSessionString ||
+                (!local.telegramSession.sessionWiped && !local.telegramSession.loggedOutManually
+                  ? remote.telegramSession.runtimeSessionString
+                  : null),
+              invalidatedSessionHashes: mergedHashes,
+            };
+
+        const mergedWs =
+          remote.workspace.updatedAt > local.workspace.updatedAt
+            ? mergeWorkspaceStates(local.workspace, remote.workspace, {
+                allowAdminsReplace: remote.workspace.admins.length > 0,
+                preferIncomingCollections: true,
+              })
+            : local.workspace;
+
+        this.state = {
+          version: 1,
+          telegramSession: nextTg,
+          workspace: mergedWs,
+        };
+        return true;
+      } catch {
+        return false;
+      } finally {
+        this.remoteHydrationPromise = null;
+      }
+    })();
+    return this.remoteHydrationPromise;
+  }
+
   private scheduleDiskWrite(): Promise<void> {
     const snapshot = JSON.stringify(this.state);
     this.writeQueue = this.writeQueue
@@ -197,6 +352,19 @@ export class PersistentSessionStore {
             this.filePath = fallbackPath;
             await tryWriteTo(fallbackPath).catch(() => {});
           }
+        }
+
+        const kv = resolveRemoteKvConfig();
+        if (kv) {
+          await fetch(`${kv.url}/set/${encodeURIComponent(kv.key)}`, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${kv.token}`,
+              'Content-Type': 'text/plain; charset=utf-8',
+            },
+            body: snapshot,
+            signal: AbortSignal.timeout(2500),
+          }).catch(() => {});
         }
       })
       .catch(() => {});

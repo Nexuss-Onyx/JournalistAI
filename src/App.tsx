@@ -349,10 +349,18 @@ export default function App() {
   const [geminiWarning, setGeminiWarning] = useState<GeminiWarningStatus | null>(null);
   const [dismissedGeminiWarningAt, setDismissedGeminiWarningAt] = useState<number | null>(null);
   const [channelToast, setChannelToast] = useState<string | null>(null);
-  const [telegramStatus, setTelegramStatus] = useState({
+  const [telegramStatus, setTelegramStatus] = useState<{
+    connected: boolean;
+    apiIdConfigured: boolean;
+    sessionConfigured: boolean;
+    storageMode?: 'env' | 'kv' | 'disk' | 'none';
+    hasEnvSession?: boolean;
+  }>({
     connected: false,
     apiIdConfigured: false,
     sessionConfigured: false,
+    storageMode: 'none',
+    hasEnvSession: false,
   });
   const [telegramModalOpen, setTelegramModalOpen] = useState(false);
   const [dismissedTelegramBanner, setDismissedTelegramBanner] = useState(false);
@@ -780,9 +788,16 @@ export default function App() {
     pinnedByAdmin,
   ]);
 
+  const inviteCodeRef = useRef<string | undefined>(inviteSession?.code);
+  inviteCodeRef.current = inviteSession?.code;
+
   const fetchSessionStatus = useCallback(async (isRetry = false): Promise<boolean> => {
     try {
-      const res = await fetch('/api/telegram/auth/status', { cache: 'no-store' });
+      const code = inviteCodeRef.current;
+      const res = await fetch('/api/telegram/auth/status', {
+        cache: 'no-store',
+        headers: code ? { 'x-invite-code': code } : undefined,
+      });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
@@ -793,9 +808,13 @@ export default function App() {
         connected: Boolean(data.authenticated),
         apiIdConfigured: Boolean(data.apiConfigured),
         sessionConfigured: Boolean(data.sessionConfigured),
+        storageMode: data.storageMode ?? 'none',
+        hasEnvSession: Boolean(data.hasEnvSession),
       });
-      if (data.authenticated && data.user) {
-        setOwnerProfile({ ...data.user, lastSeen: 'online' });
+      if (data.authenticated) {
+        if (data.user) {
+          setOwnerProfile({ ...data.user, lastSeen: 'online' });
+        }
         setAuthError(null);
         setDismissedTelegramBanner(false);
       } else {
@@ -857,6 +876,29 @@ export default function App() {
       cancelled = true;
     };
   }, [fetchSessionStatus]);
+
+  // Keep MTProto connection status synced in background and on window focus/visibility
+  useEffect(() => {
+    if (!inviteSession?.code || sessionChecking) return;
+
+    const timer = window.setInterval(() => {
+      void fetchSessionStatus(true);
+    }, 60_000);
+
+    const onWake = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void fetchSessionStatus(true);
+    };
+
+    window.addEventListener('focus', onWake);
+    document.addEventListener('visibilitychange', onWake);
+
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener('focus', onWake);
+      document.removeEventListener('visibilitychange', onWake);
+    };
+  }, [inviteSession?.code, sessionChecking, fetchSessionStatus]);
 
   // Track feed scroll position; auto-flush pending new posts when user returns to top
   useEffect(() => {
@@ -1967,6 +2009,36 @@ export default function App() {
     }
   }
 
+  async function handleCopySessionString(): Promise<{
+    ok: boolean;
+    sessionString?: string | null;
+    error?: string;
+  }> {
+    if (!isOwnerSession || !inviteSession?.code) {
+      return { ok: false, error: 'Only the workspace owner can export the session string.' };
+    }
+    try {
+      const res = await fetch('/api/telegram/auth/session-export', {
+        cache: 'no-store',
+        headers: { 'x-invite-code': inviteSession.code },
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        sessionString?: string | null;
+        error?: string;
+      };
+      if (!res.ok || !data.ok || !data.sessionString) {
+        return {
+          ok: false,
+          error: data.error || 'No active shared Telegram session is saved right now.',
+        };
+      }
+      return { ok: true, sessionString: data.sessionString };
+    } catch {
+      return { ok: false, error: 'Network error while exporting Telegram session string.' };
+    }
+  }
+
   async function handleAddAdminByUsername(
     usernameInput: string
   ): Promise<{ added: boolean; error?: string }> {
@@ -2214,7 +2286,21 @@ export default function App() {
         setTelegramStatus((prev) => ({
           ...prev,
           connected: Boolean(data.connected),
+          apiIdConfigured:
+            typeof data.apiConfigured === 'boolean' ? data.apiConfigured : prev.apiIdConfigured,
+          sessionConfigured:
+            typeof data.sessionConfigured === 'boolean'
+              ? data.sessionConfigured
+              : prev.sessionConfigured,
         }));
+        if (data.connected) {
+          setAuthError(null);
+          setDismissedTelegramBanner(false);
+        } else if (data.error) {
+          setAuthError(data.error);
+        } else {
+          void fetchSessionStatus(false);
+        }
       }
     } catch {
       // Fall back to regular single-channel polls below
@@ -2236,7 +2322,13 @@ export default function App() {
         }, delayMs)
       );
     }
-  }, [isRefreshing, applyPollPayload, pollTelegramChannel, handleGeminiStatusUpdate]);
+  }, [
+    isRefreshing,
+    applyPollPayload,
+    pollTelegramChannel,
+    handleGeminiStatusUpdate,
+    fetchSessionStatus,
+  ]);
 
   function handleScrollTop() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -2498,6 +2590,7 @@ export default function App() {
               onRefreshOwner={handleRefreshOwner}
               onSignOut={handleSignOut}
               onWipeTelegramSession={isOwnerSession ? handleWipeTelegramSession : undefined}
+              onCopySessionString={isOwnerSession ? handleCopySessionString : undefined}
               onOpenTelegramConnect={
                 isOwnerSession ? () => setTelegramModalOpen(true) : undefined
               }

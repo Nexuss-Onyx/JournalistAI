@@ -61,19 +61,30 @@ import {
   getActiveSessionString,
   getMtprotoClient,
   getMtprotoStatus,
-  getPersistedOwnerProfile,
+  getMtprotoStatusWithOwner,
+  getTelegramCredentialsPresence,
+  isSessionStringInvalidated,
   logoutTelegramSession,
   notifyTelegramChannelUpdate,
   pollTelegramQrAuth,
+  rehydrateRuntimeSessionFromBackup,
+  releaseServerlessMtprotoClient,
   resendTelegramCode,
   startTelegramPhoneAuth,
   startTelegramQrAuth,
   subscribeTelegramUpdates,
+  syncSessionStateFromRemoteIfNeeded,
   verifyTelegram2FA,
   verifyTelegramCode,
   wipeTelegramSession,
 } from './server/telegramClient.js';
-import { sharedSessionStore } from './server/sessionStore.js';
+import {
+  TELEGRAM_BACKUP_COOKIE_NAME,
+  decryptSessionBackupToken,
+  encryptSessionBackupToken,
+  extractCookieValue,
+  sharedSessionStore,
+} from './server/sessionStore.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -353,23 +364,31 @@ app.get('/api/status', (_req, res) => {
   res.json({ ok: true, service: 'JournalistAI', uptime: process.uptime(), timestamp: Date.now() });
 });
 
-app.get('/api/telegram/status', async (_req, res) => {
-  const status = await getMtprotoStatus();
-  res.json({
-    ...status,
-    lastSyncedAt,
-  });
+app.get('/api/telegram/status', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    await syncSharedStateFromRemote(req, res);
+    const status = await getMtprotoStatus();
+    res.json({
+      ...status,
+      lastSyncedAt,
+    });
+  } finally {
+    if (process.env.VERCEL) {
+      await releaseServerlessMtprotoClient();
+    }
+  }
 });
 
-app.get('/api/telegram/owner', async (_req, res) => {
+app.get('/api/telegram/owner', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  const status = await getMtprotoStatus();
-  const mtOwner = status.connected ? await fetchMtprotoUserProfile('me').catch(() => null) : null;
+  await syncSharedStateFromRemote(req, res);
+  const { status, owner } = await getMtprotoStatusWithOwner();
   res.json({
-    connected: Boolean(status.connected && mtOwner),
-    owner: mtOwner
+    connected: Boolean(status.connected && owner),
+    owner: owner
       ? {
-          ...mtOwner,
+          ...owner,
           role: 'owner',
           addedAt: Date.now(),
         }
@@ -386,6 +405,7 @@ app.post('/api/telegram/user', async (req, res) => {
   }
 
   try {
+    await syncSharedStateFromRemote(req, res);
     const mtUser = await fetchMtprotoUserProfile(parsed.cleanUsername).catch(() => null);
     if (mtUser) {
       res.json({
@@ -436,6 +456,10 @@ app.post('/api/telegram/user', async (req, res) => {
     }
   } catch {
     // Fall back cleanly when Telegram lookup is unavailable
+  } finally {
+    if (process.env.VERCEL) {
+      await releaseServerlessMtprotoClient();
+    }
   }
 
   res.json({
@@ -468,6 +492,76 @@ if (sharedWorkspaceState.admins.length > 0) {
 
 function persistWorkspaceState() {
   void sharedSessionStore.updateWorkspace(sharedWorkspaceState);
+}
+
+function isSecureRequest(req: express.Request): boolean {
+  if (req.secure) return true;
+  const proto = req.headers['x-forwarded-proto'];
+  return typeof proto === 'string' && proto.split(',')[0].trim().toLowerCase() === 'https';
+}
+
+function setOwnerSessionBackupCookie(
+  req: express.Request,
+  res: express.Response,
+  sessionStr: string | null | undefined
+) {
+  const token = sessionStr ? encryptSessionBackupToken(sessionStr) : '';
+  if (!token) return;
+  const attrs = [
+    `${TELEGRAM_BACKUP_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=2592000',
+  ];
+  if (isSecureRequest(req)) {
+    attrs.push('Secure');
+  }
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function clearOwnerSessionBackupCookie(req: express.Request, res: express.Response) {
+  const attrs = [
+    `${TELEGRAM_BACKUP_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=0',
+  ];
+  if (isSecureRequest(req)) {
+    attrs.push('Secure');
+  }
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+async function syncSharedStateFromRemote(
+  req?: express.Request,
+  res?: express.Response
+): Promise<void> {
+  await syncSessionStateFromRemoteIfNeeded();
+  const storeWs = sharedSessionStore.getState().workspace;
+  if (storeWs.updatedAt > sharedWorkspaceState.updatedAt) {
+    sharedWorkspaceState = mergeWorkspaceStates(sharedWorkspaceState, storeWs, {
+      allowAdminsReplace: storeWs.admins.length > 0,
+      preferIncomingCollections: true,
+    });
+    if (sharedWorkspaceState.admins.length > 0) {
+      syncRegisteredInvitesFromAdmins(sharedWorkspaceState.admins);
+    }
+  }
+  if (req && res) {
+    const rawToken = extractCookieValue(req.headers.cookie, TELEGRAM_BACKUP_COOKIE_NAME);
+    if (rawToken) {
+      const decrypted = decryptSessionBackupToken(rawToken);
+      if (decrypted) {
+        if (isSessionStringInvalidated(decrypted)) {
+          clearOwnerSessionBackupCookie(req, res);
+        } else {
+          rehydrateRuntimeSessionFromBackup(decrypted);
+        }
+      }
+    }
+  }
 }
 
 let runtimeBotTokenOverride: string | null = null;
@@ -732,8 +826,9 @@ app.post('/api/invites/register', (req, res) => {
   res.json({ ok: true, registered: count });
 });
 
-app.get('/api/invites/status', (req, res) => {
+app.get('/api/invites/status', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
+  await syncSharedStateFromRemote(req, res);
   const rawCode = typeof req.query.code === 'string' ? req.query.code.trim() : '';
   if (!rawCode) {
     res.status(400).json({ ok: false, valid: false, error: 'Missing invitation code.' });
@@ -771,8 +866,9 @@ app.get('/api/invites/status', (req, res) => {
   res.json({ ok: true, valid: true, unverifiedColdStart: true });
 });
 
-app.post('/api/invites/verify', (req, res) => {
+app.post('/api/invites/verify', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
+  await syncSharedStateFromRemote(req, res);
   const rawCode = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
   if (!rawCode) {
     res.status(400).json({ ok: false, error: 'Enter your invitation code.' });
@@ -801,6 +897,7 @@ app.post('/api/invites/verify', (req, res) => {
 
 app.get('/api/workspace/state', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
+  await syncSharedStateFromRemote(req, res);
   const caller = verifyWorkspaceCaller(req);
   if (!caller.ok) {
     res.status(caller.statusCode).json({ ok: false, error: caller.error });
@@ -818,8 +915,9 @@ app.get('/api/workspace/state', async (req, res) => {
   });
 });
 
-app.post('/api/workspace/state', (req, res) => {
+app.post('/api/workspace/state', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
+  await syncSharedStateFromRemote(req, res);
   const caller = verifyWorkspaceCaller(req);
   if (!caller.ok) {
     res.status(caller.statusCode).json({ ok: false, error: caller.error });
@@ -852,22 +950,31 @@ app.post('/api/workspace/state', (req, res) => {
   });
 });
 
-app.get('/api/telegram/auth/status', async (_req, res) => {
+app.get('/api/telegram/auth/status', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  const status = await getMtprotoStatus();
-  const liveOwner = status.connected ? await fetchMtprotoUserProfile('me').catch(() => null) : null;
-  const effectiveOwner = liveOwner ?? getPersistedOwnerProfile();
+  await syncSharedStateFromRemote(req, res);
+  const { status, owner } = await getMtprotoStatusWithOwner();
+  const activeSession = getActiveSessionString();
+  if (
+    getCallerInviteCode(req) === OWNER_INVITATION_CODE &&
+    status.connected &&
+    activeSession
+  ) {
+    setOwnerSessionBackupCookie(req, res, activeSession);
+  }
 
   res.json({
-    authenticated: Boolean(status.connected && liveOwner),
+    authenticated: Boolean(status.connected),
     apiConfigured: status.apiIdConfigured && status.apiHashConfigured,
     sessionConfigured: status.sessionConfigured,
+    storageMode: status.storageMode,
+    hasEnvSession: status.hasEnvSession,
     lastSyncedAt,
     lastMonitoredEventAt: status.lastMonitoredEventAt,
     error: status.error,
-    user: effectiveOwner
+    user: owner
       ? {
-          ...effectiveOwner,
+          ...owner,
           role: 'owner',
           addedAt: Date.now(),
         }
@@ -875,9 +982,27 @@ app.get('/api/telegram/auth/status', async (_req, res) => {
   });
 });
 
+app.get('/api/telegram/auth/session-export', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!requireOwnerInvite(req, res)) return;
+  await syncSharedStateFromRemote(req, res);
+  const creds = getTelegramCredentialsPresence();
+  const sessionString = getActiveSessionString();
+  if (sessionString) {
+    setOwnerSessionBackupCookie(req, res, sessionString);
+  }
+  res.json({
+    ok: true,
+    sessionString,
+    storageMode: creds.storageMode,
+    hasEnvSession: creds.hasEnvSession,
+  });
+});
+
 app.post('/api/telegram/auth/wipe', async (req, res) => {
   if (!requireOwnerInvite(req, res)) return;
   await wipeTelegramSession();
+  clearOwnerSessionBackupCookie(req, res);
   res.json({ ok: true, wiped: true });
 });
 
@@ -890,12 +1015,14 @@ app.post('/api/telegram/auth/send-code', async (req, res) => {
     return;
   }
   if (result.stage === 'authenticated') {
+    const activeSession = getActiveSessionString();
+    setOwnerSessionBackupCookie(req, res, activeSession);
     res.json({
       ok: true,
       flowId: result.flowId,
       phoneNumber: result.phoneNumber,
       stage: 'authenticated',
-      sessionString: getActiveSessionString(),
+      sessionString: activeSession,
       user: {
         ...result.user,
         role: 'owner',
@@ -945,10 +1072,12 @@ app.post('/api/telegram/auth/qr/poll', async (req, res) => {
     return;
   }
   if (result.status === 'authenticated') {
+    const activeSession = getActiveSessionString();
+    setOwnerSessionBackupCookie(req, res, activeSession);
     res.json({
       ok: true,
       status: 'authenticated',
-      sessionString: getActiveSessionString(),
+      sessionString: activeSession,
       user: {
         ...result.user,
         role: 'owner',
@@ -987,10 +1116,12 @@ app.post('/api/telegram/auth/verify-code', async (req, res) => {
     return;
   }
   if (result.status === 'authenticated') {
+    const activeSession = getActiveSessionString();
+    setOwnerSessionBackupCookie(req, res, activeSession);
     res.json({
       ok: true,
       status: 'authenticated',
-      sessionString: getActiveSessionString(),
+      sessionString: activeSession,
       user: {
         ...result.user,
         role: 'owner',
@@ -1020,10 +1151,12 @@ app.post('/api/telegram/auth/verify-2fa', async (req, res) => {
     return;
   }
   if (result.status === 'authenticated') {
+    const activeSession = getActiveSessionString();
+    setOwnerSessionBackupCookie(req, res, activeSession);
     res.json({
       ok: true,
       status: 'authenticated',
-      sessionString: getActiveSessionString(),
+      sessionString: activeSession,
       user: {
         ...result.user,
         role: 'owner',
@@ -1038,6 +1171,7 @@ app.post('/api/telegram/auth/verify-2fa', async (req, res) => {
 app.post('/api/telegram/auth/logout', async (req, res) => {
   if (!requireOwnerInvite(req, res)) return;
   await logoutTelegramSession();
+  clearOwnerSessionBackupCookie(req, res);
   res.json({ ok: true });
 });
 
@@ -1047,14 +1181,21 @@ const handleAvatarProxy: express.RequestHandler = async (req, res) => {
     res.status(400).end();
     return;
   }
-  const photo = await downloadMtprotoProfilePhoto(rawTarget).catch(() => null);
-  if (!photo) {
-    res.status(404).end();
-    return;
+  try {
+    await syncSharedStateFromRemote(req, res);
+    const photo = await downloadMtprotoProfilePhoto(rawTarget).catch(() => null);
+    if (!photo) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Content-Type', photo.contentType);
+    res.setHeader('Cache-Control', 'public, max-age=300');
+    res.send(photo.buffer);
+  } finally {
+    if (process.env.VERCEL) {
+      await releaseServerlessMtprotoClient();
+    }
   }
-  res.setHeader('Content-Type', photo.contentType);
-  res.setHeader('Cache-Control', 'public, max-age=300');
-  res.send(photo.buffer);
 };
 
 app.get('/api/telegram/avatar-proxy', handleAvatarProxy);
@@ -1075,14 +1216,21 @@ app.get('/api/telegram/mtproto-media', async (req, res) => {
     res.status(400).end();
     return;
   }
-  const media = await downloadMtprotoMessageMedia(channel, msgId).catch(() => null);
-  if (!media) {
-    res.status(404).end();
-    return;
+  try {
+    await syncSharedStateFromRemote(req, res);
+    const media = await downloadMtprotoMessageMedia(channel, msgId).catch(() => null);
+    if (!media) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader('Content-Type', media.contentType);
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(media.buffer);
+  } finally {
+    if (process.env.VERCEL) {
+      await releaseServerlessMtprotoClient();
+    }
   }
-  res.setHeader('Content-Type', media.contentType);
-  res.setHeader('Cache-Control', 'public, max-age=3600');
-  res.send(media.buffer);
 });
 
 app.get('/api/telegram/avatar', async (req, res) => {
@@ -1138,7 +1286,10 @@ app.get('/api/telegram/stream', async (req, res) => {
   // In serverless environments (e.g. Vercel), never hold a long-lived MTProto socket open
   // inside SSE lambdas, as competing lambdas sharing one StringSession cause AUTH_KEY_DUPLICATED.
   if (process.env.VERCEL) {
-    const status = await getMtprotoStatus().catch(() => ({ connected: false }));
+    await syncSharedStateFromRemote(req, res);
+    const { status } = await getMtprotoStatusWithOwner().catch(() => ({
+      status: { connected: false },
+    }));
     res.write(
       `event: connected\ndata: ${JSON.stringify({ ok: Boolean(status.connected), ts: Date.now() })}\n\n`
     );
@@ -1416,79 +1567,99 @@ function parseChannelCursorList(rawCursors: unknown): Map<string, IncomingPostCu
 
 const handleCronRefresh: express.RequestHandler = async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  const rawBodyChannels: string[] = Array.isArray(req.body?.channels)
-    ? req.body.channels.filter((item: unknown): item is string => typeof item === 'string')
-    : [];
-  const rawQueryChannels: string[] =
-    typeof req.query.channels === 'string'
-      ? req.query.channels.split(',').map((s) => s.trim()).filter(Boolean)
+  try {
+    await syncSharedStateFromRemote(req, res);
+    const rawBodyChannels: string[] = Array.isArray(req.body?.channels)
+      ? req.body.channels.filter((item: unknown): item is string => typeof item === 'string')
       : [];
-  const cursorMap = parseChannelCursorList(req.body?.channelCursors);
-  const targets = normalizeChannelHandles(
-    rawBodyChannels.length > 0
-      ? rawBodyChannels
-      : rawQueryChannels.length > 0
-        ? rawQueryChannels
-        : Array.from(cursorMap.keys()),
-    20
-  );
+    const rawQueryChannels: string[] =
+      typeof req.query.channels === 'string'
+        ? req.query.channels.split(',').map((s) => s.trim()).filter(Boolean)
+        : [];
+    const cursorMap = parseChannelCursorList(req.body?.channelCursors);
+    const targets = normalizeChannelHandles(
+      rawBodyChannels.length > 0
+        ? rawBodyChannels
+        : rawQueryChannels.length > 0
+          ? rawQueryChannels
+          : Array.from(cursorMap.keys()),
+      20
+    );
 
-  const client = await getMtprotoClient().catch(() => null);
-  const results =
-    targets.length > 0
-      ? await Promise.all(
-          targets.map((channel) => fetchSingleChannelPoll(channel, cursorMap.get(channel)))
-        )
-      : undefined;
+    const status = await getMtprotoStatus();
+    const results =
+      targets.length > 0
+        ? await Promise.all(
+            targets.map((channel) => fetchSingleChannelPoll(channel, cursorMap.get(channel)))
+          )
+        : undefined;
 
-  if (!lastSyncedAt && client) {
-    lastSyncedAt = new Date().toISOString();
+    if (!lastSyncedAt && status.connected) {
+      lastSyncedAt = new Date().toISOString();
+    }
+
+    await processDueScheduledDraftsOnServer().catch(() => 0);
+
+    res.json({
+      ok: true,
+      cronAt: Date.now(),
+      connected: status.connected,
+      apiConfigured: status.apiIdConfigured && status.apiHashConfigured,
+      sessionConfigured: status.sessionConfigured,
+      error: status.error,
+      lastSyncedAt,
+      ...(results ? { results } : {}),
+    });
+  } finally {
+    if (process.env.VERCEL) {
+      await releaseServerlessMtprotoClient();
+    }
   }
-
-  await processDueScheduledDraftsOnServer().catch(() => 0);
-
-  res.json({
-    ok: true,
-    cronAt: Date.now(),
-    connected: Boolean(client && client.connected),
-    lastSyncedAt,
-    ...(results ? { results } : {}),
-  });
 };
 
 app.route('/api/telegram/cron-refresh').get(handleCronRefresh).post(handleCronRefresh);
 
 app.post('/api/telegram/refresh', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  const rawChannels: string[] = Array.isArray(req.body?.channels)
-    ? req.body.channels.filter((item: unknown): item is string => typeof item === 'string')
-    : [];
-  const cursorMap = parseChannelCursorList(req.body?.channelCursors);
-  const targets = normalizeChannelHandles(
-    rawChannels.length > 0 ? rawChannels : Array.from(cursorMap.keys()),
-    20
-  );
-
-  const client = await getMtprotoClient().catch(() => null);
-  const results =
-    targets.length > 0
-      ? await Promise.all(
-          targets.map((channel) => fetchSingleChannelPoll(channel, cursorMap.get(channel)))
-        )
+  try {
+    await syncSharedStateFromRemote(req, res);
+    const rawChannels: string[] = Array.isArray(req.body?.channels)
+      ? req.body.channels.filter((item: unknown): item is string => typeof item === 'string')
       : [];
+    const cursorMap = parseChannelCursorList(req.body?.channelCursors);
+    const targets = normalizeChannelHandles(
+      rawChannels.length > 0 ? rawChannels : Array.from(cursorMap.keys()),
+      20
+    );
 
-  if (!lastSyncedAt && client) {
-    lastSyncedAt = new Date().toISOString();
+    const status = await getMtprotoStatus();
+    const results =
+      targets.length > 0
+        ? await Promise.all(
+            targets.map((channel) => fetchSingleChannelPoll(channel, cursorMap.get(channel)))
+          )
+        : [];
+
+    if (!lastSyncedAt && status.connected) {
+      lastSyncedAt = new Date().toISOString();
+    }
+
+    res.json({
+      ok: true,
+      refreshedAt: Date.now(),
+      lastSyncedAt,
+      connected: status.connected,
+      apiConfigured: status.apiIdConfigured && status.apiHashConfigured,
+      sessionConfigured: status.sessionConfigured,
+      error: status.error,
+      aiWarning: getSyncedGeminiPool().getStatus(),
+      results,
+    });
+  } finally {
+    if (process.env.VERCEL) {
+      await releaseServerlessMtprotoClient();
+    }
   }
-
-  res.json({
-    ok: true,
-    refreshedAt: Date.now(),
-    lastSyncedAt,
-    connected: Boolean(client && client.connected),
-    aiWarning: getSyncedGeminiPool().getStatus(),
-    results,
-  });
 });
 
 app.get('/api/telegram/poll', async (req, res) => {
@@ -1518,12 +1689,19 @@ app.get('/api/telegram/poll', async (req, res) => {
     return;
   }
 
-  const cursor = normalizeIncomingPollCursor(
-    req.query.afterMessageId,
-    req.query.sinceMs
-  );
-  const payload = await fetchSingleChannelPoll(cleanChannel, cursor);
-  res.json(payload);
+  try {
+    await syncSharedStateFromRemote(req, res);
+    const cursor = normalizeIncomingPollCursor(
+      req.query.afterMessageId,
+      req.query.sinceMs
+    );
+    const payload = await fetchSingleChannelPoll(cleanChannel, cursor);
+    res.json(payload);
+  } finally {
+    if (process.env.VERCEL) {
+      await releaseServerlessMtprotoClient();
+    }
+  }
 });
 
 app.post('/api/telegram/check', async (req, res) => {
@@ -1578,6 +1756,7 @@ app.post('/api/telegram/check', async (req, res) => {
   const checkedAt = Date.now();
 
   try {
+    await syncSharedStateFromRemote(req, res);
     const mtRes = await fetchMtprotoOriginalMessages(username, 3).catch(() => null);
     if (mtRes) {
       resolvedName = mtRes.channelName;
@@ -1621,6 +1800,10 @@ app.post('/api/telegram/check', async (req, res) => {
     }
   } catch {
     // Fallback to clean formatted name when offline
+  } finally {
+    if (process.env.VERCEL) {
+      await releaseServerlessMtprotoClient();
+    }
   }
 
   res.json({

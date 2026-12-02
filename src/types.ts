@@ -94,6 +94,9 @@ export interface TelegramRefreshResponse {
   refreshedAt: number;
   lastSyncedAt: string | null;
   connected: boolean;
+  apiConfigured?: boolean;
+  sessionConfigured?: boolean;
+  error?: string | null;
   aiWarning?: GeminiWarningStatus | null;
   results: TelegramPollResponse[];
 }
@@ -192,6 +195,8 @@ export interface TelegramAuthStatusResponse {
   authenticated: boolean;
   apiConfigured: boolean;
   sessionConfigured: boolean;
+  storageMode?: 'env' | 'kv' | 'disk' | 'none';
+  hasEnvSession?: boolean;
   lastSyncedAt?: string | null;
   lastMonitoredEventAt?: number | null;
   error?: string | null;

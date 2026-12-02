@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   createEmptyWorkspaceState,
+  isPermanentTelegramAuthError,
   mergeWorkspaceStates,
   resolveEffectiveTelegramSession,
   sanitizeAdminsForRole,
@@ -260,4 +261,18 @@ test('mergeWorkspaceStates honors deletedPostIds tombstones so deleted posts do 
   );
   assert.deepEqual(afterStalePeer.posts.map((p) => p.id), ['p2']);
 });
+
+test('isPermanentTelegramAuthError strictly distinguishes permanent revocation from transient timeouts', () => {
+  assert.equal(isPermanentTelegramAuthError('AUTH_KEY_DUPLICATED'), true);
+  assert.equal(isPermanentTelegramAuthError('AUTH_KEY_UNREGISTERED'), true);
+  assert.equal(isPermanentTelegramAuthError('SESSION_REVOKED'), true);
+  assert.equal(isPermanentTelegramAuthError('USER_DEACTIVATED_BAN'), true);
+
+  assert.equal(isPermanentTelegramAuthError('authCheck timed out'), false);
+  assert.equal(isPermanentTelegramAuthError('ECONNRESET'), false);
+  assert.equal(isPermanentTelegramAuthError('FLOOD_WAIT_30'), false);
+  assert.equal(isPermanentTelegramAuthError('Not connected'), false);
+  assert.equal(isPermanentTelegramAuthError(''), false);
+});
+
 

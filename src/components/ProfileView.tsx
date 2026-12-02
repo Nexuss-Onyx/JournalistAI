@@ -61,6 +61,8 @@ interface ProfileViewProps {
     connected: boolean;
     apiIdConfigured: boolean;
     sessionConfigured: boolean;
+    storageMode?: 'env' | 'kv' | 'disk' | 'none';
+    hasEnvSession?: boolean;
   };
   lastSyncedAt?: string | null;
   lastMonitoredEventAt?: number | null;
@@ -71,6 +73,7 @@ interface ProfileViewProps {
   onRefreshOwner: () => Promise<{ ok: boolean; error?: string }>;
   onSignOut: () => Promise<void>;
   onWipeTelegramSession?: () => Promise<void>;
+  onCopySessionString?: () => Promise<{ ok: boolean; sessionString?: string | null; error?: string }>;
   onOpenTelegramConnect?: () => void;
   onAddAdminByUsername: (usernameInput: string) => Promise<{ added: boolean; error?: string }>;
   onRefreshAdmin: (admin: TelegramUserProfile) => Promise<void>;
@@ -113,6 +116,7 @@ export function ProfileView({
   onRefreshOwner,
   onSignOut,
   onWipeTelegramSession,
+  onCopySessionString,
   onOpenTelegramConnect,
   onAddAdminByUsername,
   onRefreshAdmin,
@@ -131,6 +135,8 @@ export function ProfileView({
   const [ownerError, setOwnerError] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
   const [wipingSession, setWipingSession] = useState(false);
+  const [copyingSessionKey, setCopyingSessionKey] = useState(false);
+  const [sessionKeyCopied, setSessionKeyCopied] = useState(false);
   const [ownerCopied, setOwnerCopied] = useState(false);
   const [copiedInviteAdminId, setCopiedInviteAdminId] = useState<string | null>(null);
   const copyTimerRef = React.useRef<number | null>(null);
@@ -205,6 +211,24 @@ export function ProfileView({
       await onWipeTelegramSession();
     } finally {
       setWipingSession(false);
+    }
+  }
+
+  async function handleCopySessionKeyClick() {
+    if (!onCopySessionString || copyingSessionKey) return;
+    setCopyingSessionKey(true);
+    setOwnerError(null);
+    try {
+      const res = await onCopySessionString();
+      if (!res.ok || !res.sessionString) {
+        setOwnerError(res.error || 'No active Telegram session string is available to copy.');
+        return;
+      }
+      await navigator.clipboard?.writeText(res.sessionString).catch(() => {});
+      setSessionKeyCopied(true);
+      window.setTimeout(() => setSessionKeyCopied(false), 2000);
+    } finally {
+      setCopyingSessionKey(false);
     }
   }
 
@@ -549,7 +573,7 @@ export function ProfileView({
             </p>
           </div>
 
-          <div className="px-4 py-3.5 flex items-center justify-between gap-3">
+          <div className="px-4 py-3.5 flex flex-wrap items-center justify-between gap-3">
             <div className="min-w-0">
               <span className="block text-xs text-neutral-500">Live Session Monitoring</span>
               <p className="mt-0.5 text-sm font-medium text-neutral-950 dark:text-white">
@@ -557,9 +581,16 @@ export function ProfileView({
                   ? 'Shared MTProto Session Active · 60s channel polling'
                   : 'Telegram session standing by'}
                 {monitoringTimestampLabel ? ` · Updated ${monitoringTimestampLabel}` : ''}
+                {telegramStatus.storageMode === 'env'
+                  ? ' · Env secret'
+                  : telegramStatus.storageMode === 'kv'
+                    ? ' · Remote KV'
+                    : telegramStatus.storageMode === 'disk'
+                      ? ' · Server disk'
+                      : ''}
               </p>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
               {isOwner && !telegramStatus.connected && onOpenTelegramConnect && (
                 <button
                   type="button"
@@ -568,6 +599,25 @@ export function ProfileView({
                   className="min-h-[36px] px-3.5 rounded-full bg-neutral-950 text-white dark:bg-white dark:text-black text-xs font-semibold hover:opacity-90 transition-opacity cursor-pointer"
                 >
                   Connect session
+                </button>
+              )}
+              {isOwner && onCopySessionString && telegramStatus.sessionConfigured && (
+                <button
+                  type="button"
+                  onClick={() => void handleCopySessionKeyClick()}
+                  disabled={copyingSessionKey}
+                  data-testid="profile-copy-session-key-btn"
+                  title="Copy SESSION_STRING to save in environment Secrets"
+                  className="min-h-[36px] px-3 rounded-full border border-neutral-200 dark:border-neutral-800 text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-45"
+                >
+                  {copyingSessionKey ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : sessionKeyCopied ? (
+                    <Check className="w-3.5 h-3.5" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  <span>{sessionKeyCopied ? 'Copied key' : 'Copy key'}</span>
                 </button>
               )}
               {isOwner && onWipeTelegramSession && telegramStatus.sessionConfigured && (

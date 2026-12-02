@@ -6,6 +6,9 @@ import path from 'node:path';
 import {
   PersistentSessionStore,
   createEmptyTelegramSessionState,
+  decryptSessionBackupToken,
+  encryptSessionBackupToken,
+  extractCookieValue,
   hashSessionString,
   normalizePersistedAppState,
 } from './sessionStore';
@@ -81,3 +84,20 @@ test('normalizePersistedAppState safely handles corrupt or partial JSON payloads
   assert.deepEqual(partial.telegramSession.invalidatedSessionHashes, ['h1']);
   assert.equal(partial.telegramSession.sessionWiped, true);
 });
+
+test('session backup token encrypts, decrypts, rejects tampered/wrong secrets, and extracts from Cookie header', () => {
+  const session = '1BVtsOH8Bu8FakeTestStringSessionToken==';
+  const token = encryptSessionBackupToken(session, 'secret-A');
+  assert.ok(token.startsWith('v1.'));
+  assert.equal(decryptSessionBackupToken(token, 'secret-A'), session);
+  assert.equal(decryptSessionBackupToken(token, 'secret-B'), null);
+  assert.equal(decryptSessionBackupToken('v1.invalid.token', 'secret-A'), null);
+  assert.equal(encryptSessionBackupToken('   ', 'secret-A'), '');
+
+  const header = `foo=bar; ja_tg_session=${encodeURIComponent(token)}; theme=dark`;
+  const extracted = extractCookieValue(header, 'ja_tg_session');
+  assert.equal(extracted, token);
+  assert.equal(decryptSessionBackupToken(extracted, 'secret-A'), session);
+  assert.equal(extractCookieValue(header, 'missing'), null);
+});
+

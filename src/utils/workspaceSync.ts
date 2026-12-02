@@ -218,3 +218,11 @@ export function shouldShowTelegramSessionNotice(params: {
 }): boolean {
   return params.role === 'owner' && !params.telegramConnected;
 }
+
+export function isPermanentTelegramAuthError(message: string | null | undefined): boolean {
+  if (!message || typeof message !== 'string') return false;
+  return /AUTH_KEY_UNREGISTERED|SESSION_REVOKED|AUTH_KEY_DUPLICATED|AUTH_KEY_PERM_EMPTY|AUTH_KEY_INVALID|SESSION_EXPIRED|USER_DEACTIVATED(?:_BAN)?/i.test(
+    message
+  );
+}
+
