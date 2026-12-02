@@ -11,6 +11,7 @@ import {
   QrCode,
   RefreshCw,
   Trash2,
+  X,
 } from 'lucide-react';
 import { BrandMark } from './BrandMark';
 
@@ -21,6 +22,8 @@ interface TelegramSessionGateProps {
   apiConfigured: boolean;
   sessionConfigured: boolean;
   retrying: boolean;
+  isModal?: boolean;
+  onClose?: () => void;
   onRetry: () => Promise<void>;
   onSignOut: () => Promise<void>;
   onSessionConnected: () => Promise<void>;
@@ -36,6 +39,8 @@ export function TelegramSessionGate({
   apiConfigured,
   sessionConfigured,
   retrying,
+  isModal = false,
+  onClose,
   onRetry,
   onSignOut,
   onSessionConnected,
@@ -130,13 +135,6 @@ export function TelegramSessionGate({
     setLocalError(null);
     setWipedNotice(null);
     try {
-      // Wipe any stale/duplicated session first before issuing a new auth key
-      await fetch('/api/telegram/auth/wipe', {
-        method: 'POST',
-        headers: authHeaders(),
-        body: JSON.stringify({ ownerCode: inviteCode }),
-      }).catch(() => {});
-
       const res = await fetch('/api/telegram/auth/send-code', {
         method: 'POST',
         headers: authHeaders(),
@@ -276,12 +274,6 @@ export function TelegramSessionGate({
     setWipedNotice(null);
     await cancelActiveFlow();
     try {
-      await fetch('/api/telegram/auth/wipe', {
-        method: 'POST',
-        headers: authHeaders(),
-        body: JSON.stringify({ ownerCode: inviteCode }),
-      }).catch(() => {});
-
       const res = await fetch('/api/telegram/auth/qr/start', {
         method: 'POST',
         headers: authHeaders(),
@@ -367,33 +359,52 @@ export function TelegramSessionGate({
 
   const displayError = localError || authError;
 
+  const containerClass = isModal
+    ? 'fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto'
+    : 'min-h-screen bg-white text-neutral-950 dark:bg-black dark:text-neutral-50 flex items-center justify-center px-4 py-10 transition-colors';
+
+  const cardClass = isModal
+    ? 'relative w-full max-w-[420px] rounded-3xl border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-950 text-neutral-950 dark:text-neutral-50 p-6 shadow-2xl flex flex-col items-center text-center'
+    : 'w-full max-w-[400px] flex flex-col items-center text-center';
+
   return (
-    <div
-      data-testid="telegram-env-gate"
-      className="min-h-screen bg-white text-neutral-950 dark:bg-black dark:text-neutral-50 flex items-center justify-center px-4 py-10 transition-colors"
-    >
-      <div className="w-full max-w-[400px] flex flex-col items-center text-center">
-        <BrandMark className="w-14 h-14 text-neutral-950 dark:text-white mb-5" />
+    <div data-testid="telegram-env-gate" className={containerClass}>
+      <div className={cardClass}>
+        {isModal && onClose && (
+          <button
+            type="button"
+            aria-label="Close Telegram session settings"
+            data-testid="close-telegram-modal-btn"
+            onClick={() => {
+              void cancelActiveFlow();
+              onClose();
+            }}
+            className="absolute right-4 top-4 w-8 h-8 rounded-full flex items-center justify-center text-neutral-500 hover:text-neutral-950 dark:hover:text-white hover:bg-neutral-100 dark:hover:bg-neutral-900 transition-colors cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        )}
+        <BrandMark className="w-12 h-12 text-neutral-950 dark:text-white mb-4" />
 
         <h1 className="text-xl font-bold tracking-tight text-neutral-950 dark:text-white">
           {step === 'done'
             ? 'Telegram session active'
             : isOwner
-              ? 'Telegram session unavailable'
+              ? 'Connect Telegram session'
               : 'Waiting for Telegram session'}
         </h1>
 
         <p className="mt-2 text-xs text-neutral-500 leading-relaxed">
           {step === 'done'
-            ? 'All devices authenticating via invitation code now share this single Telegram session.'
+            ? 'Saved persistently on this server. Invited admins use the workspace directly without seeing Telegram login prompts.'
             : isOwner
               ? displayError ||
-                'Sign in once to establish the single shared Telegram session used by all devices.'
-              : 'Everyone shares one workspace Telegram session managed by the owner. Ask the owner to wipe and sign in, then retry.'}
+                'Sign in once to link your Telegram account. The session stays saved on this server across restarts.'
+              : 'Everyone shares one workspace Telegram session managed by the owner.'}
         </p>
 
         {wipedNotice && (
-          <div className="mt-3 w-full p-3 rounded-xl border border-neutral-300 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-950 text-xs text-neutral-700 dark:text-neutral-300 text-left">
+          <div className="mt-3 w-full p-3 rounded-xl border border-neutral-300 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900 text-xs text-neutral-700 dark:text-neutral-300 text-left">
             {wipedNotice}
           </div>
         )}
@@ -401,7 +412,7 @@ export function TelegramSessionGate({
         {localError && step !== 'done' && (
           <div
             role="alert"
-            className="mt-3 w-full p-3 rounded-xl border border-neutral-300 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-950 flex items-center gap-2 text-xs text-neutral-800 dark:text-neutral-200 text-left"
+            className="mt-3 w-full p-3 rounded-xl border border-neutral-300 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900 flex items-center gap-2 text-xs text-neutral-800 dark:text-neutral-200 text-left"
           >
             <AlertCircle className="w-4 h-4 shrink-0" />
             <span>{localError}</span>
@@ -411,10 +422,11 @@ export function TelegramSessionGate({
         {isOwner && step === 'done' && (
           <div className="mt-5 w-full space-y-3 text-left">
             {newSessionString && (
-              <div className="p-3.5 rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-950 space-y-2">
+              <div className="p-3.5 rounded-2xl border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900 space-y-2">
                 <p className="text-[11px] font-medium text-neutral-600 dark:text-neutral-400">
-                  Optional: update <code className="font-mono">SESSION_STRING</code> in deployment
-                  Secrets so cold restarts keep this single session.
+                  Saved on this server automatically. Only copy into{' '}
+                  <code className="font-mono">SESSION_STRING</code> for stateless serverless
+                  deploys, and never run the same session on two active servers at once (causes 406).
                 </p>
                 <div className="flex items-center gap-2">
                   <code className="flex-1 truncate text-[11px] font-mono text-neutral-800 dark:text-neutral-200 bg-white dark:bg-black border border-neutral-200 dark:border-neutral-800 rounded-lg px-2.5 py-1.5">
@@ -512,7 +524,7 @@ export function TelegramSessionGate({
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
                     <>
-                      <span>Wipe & send login code</span>
+                      <span>Send login code</span>
                       <ArrowRight className="w-3.5 h-3.5" />
                     </>
                   )}
@@ -666,11 +678,15 @@ export function TelegramSessionGate({
               data-testid="env-gate-signout-btn"
               onClick={() => {
                 void cancelActiveFlow();
-                void onSignOut();
+                if (isModal && onClose) {
+                  onClose();
+                } else {
+                  void onSignOut();
+                }
               }}
               className="w-full h-11 px-5 rounded-full border border-neutral-200 dark:border-neutral-800 text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-900 transition-colors cursor-pointer"
             >
-              Sign out
+              {isModal ? 'Cancel' : 'Sign out'}
             </button>
           </div>
         )}

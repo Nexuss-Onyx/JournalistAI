@@ -53,6 +53,7 @@ import {
 import { runPublisherAgent } from './server/agentTools.js';
 import {
   cancelTelegramAuthFlow,
+  disconnectIdleMtprotoClient,
   downloadMtprotoMessageMedia,
   downloadMtprotoProfilePhoto,
   fetchMtprotoOriginalMessages,
@@ -60,6 +61,7 @@ import {
   getActiveSessionString,
   getMtprotoClient,
   getMtprotoStatus,
+  getPersistedOwnerProfile,
   logoutTelegramSession,
   notifyTelegramChannelUpdate,
   pollTelegramQrAuth,
@@ -71,6 +73,7 @@ import {
   verifyTelegramCode,
   wipeTelegramSession,
 } from './server/telegramClient.js';
+import { sharedSessionStore } from './server/sessionStore.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -450,11 +453,21 @@ app.post('/api/telegram/user', async (req, res) => {
 
 const registeredInvites = new Map<string, TelegramUserProfile>();
 let invitesInitialized = false;
-let sharedWorkspaceState: SharedWorkspaceState = createEmptyWorkspaceState();
-if (process.env.TELEGRAM_TARGET_CHANNEL) {
+let sharedWorkspaceState: SharedWorkspaceState = sharedSessionStore.loadSync().workspace;
+if (
+  process.env.TELEGRAM_TARGET_CHANNEL &&
+  !sharedWorkspaceState.publisherConfig.targetChannel
+) {
   sharedWorkspaceState.publisherConfig = createDefaultPublisherConfig(
     process.env.TELEGRAM_TARGET_CHANNEL
   );
+}
+if (sharedWorkspaceState.admins.length > 0) {
+  syncRegisteredInvitesFromAdmins(sharedWorkspaceState.admins);
+}
+
+function persistWorkspaceState() {
+  void sharedSessionStore.updateWorkspace(sharedWorkspaceState);
 }
 
 let runtimeBotTokenOverride: string | null = null;
@@ -555,6 +568,7 @@ async function processDueScheduledDraftsOnServer(): Promise<number> {
         },
         updatedAt: sentAt,
       };
+      persistWorkspaceState();
       publishedCount = 1;
     }
   } finally {
@@ -705,12 +719,14 @@ app.post('/api/invites/register', (req, res) => {
       admins: sanitizedList,
       updatedAt: Date.now(),
     };
+    persistWorkspaceState();
   } else if (sanitizedList.length > 0) {
     sharedWorkspaceState = mergeWorkspaceStates(
       sharedWorkspaceState,
       { admins: Array.from(registeredInvites.values()), updatedAt: Date.now() },
       { allowAdminsReplace: true }
     );
+    persistWorkspaceState();
   }
 
   res.json({ ok: true, registered: count });
@@ -825,6 +841,7 @@ app.post('/api/workspace/state', (req, res) => {
   if (allowAdminsReplace) {
     syncRegisteredInvitesFromAdmins(sharedWorkspaceState.admins);
   }
+  persistWorkspaceState();
 
   res.json({
     ok: true,
@@ -838,18 +855,19 @@ app.post('/api/workspace/state', (req, res) => {
 app.get('/api/telegram/auth/status', async (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const status = await getMtprotoStatus();
-  const mtOwner = status.connected ? await fetchMtprotoUserProfile('me').catch(() => null) : null;
+  const liveOwner = status.connected ? await fetchMtprotoUserProfile('me').catch(() => null) : null;
+  const effectiveOwner = liveOwner ?? getPersistedOwnerProfile();
 
   res.json({
-    authenticated: Boolean(status.connected && mtOwner),
+    authenticated: Boolean(status.connected && liveOwner),
     apiConfigured: status.apiIdConfigured && status.apiHashConfigured,
     sessionConfigured: status.sessionConfigured,
     lastSyncedAt,
     lastMonitoredEventAt: status.lastMonitoredEventAt,
     error: status.error,
-    user: mtOwner
+    user: effectiveOwner
       ? {
-          ...mtOwner,
+          ...effectiveOwner,
           role: 'owner',
           addedAt: Date.now(),
         }
@@ -1871,6 +1889,7 @@ app.post('/api/telegram/bot/verify-channel', async (req, res) => {
     publisherConfig: nextConfig,
     updatedAt: Date.now(),
   };
+  persistWorkspaceState();
 
   res.json({
     ok: verified.ok,
@@ -1951,6 +1970,7 @@ app.post('/api/telegram/publish', async (req, res) => {
     },
     updatedAt: publishedAt,
   };
+  persistWorkspaceState();
 
   res.json({
     ok: true,
@@ -2042,6 +2062,7 @@ app.post('/api/ai/agent', async (req, res) => {
         },
         updatedAt: publishedAt,
       };
+      persistWorkspaceState();
       res.json({
         ok: true,
         tool: 'publish_post',
@@ -2145,8 +2166,11 @@ if (process.env.NODE_ENV !== 'production' || !process.env.VERCEL) {
     void processDueScheduledDraftsOnServer().catch(() => 0);
   }, 15_000);
 
+  setInterval(() => {
+    void disconnectIdleMtprotoClient().catch(() => {});
+  }, 60_000);
+
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running at http://0.0.0.0:${PORT}`);
-    void getMtprotoClient().catch(() => {});
   });
 }

@@ -71,6 +71,7 @@ interface ProfileViewProps {
   onRefreshOwner: () => Promise<{ ok: boolean; error?: string }>;
   onSignOut: () => Promise<void>;
   onWipeTelegramSession?: () => Promise<void>;
+  onOpenTelegramConnect?: () => void;
   onAddAdminByUsername: (usernameInput: string) => Promise<{ added: boolean; error?: string }>;
   onRefreshAdmin: (admin: TelegramUserProfile) => Promise<void>;
   onToggleAdminMute: (adminId: string) => void;
@@ -112,6 +113,7 @@ export function ProfileView({
   onRefreshOwner,
   onSignOut,
   onWipeTelegramSession,
+  onOpenTelegramConnect,
   onAddAdminByUsername,
   onRefreshAdmin,
   onToggleAdminMute,
@@ -558,7 +560,17 @@ export function ProfileView({
               </p>
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              {isOwner && onWipeTelegramSession && (
+              {isOwner && !telegramStatus.connected && onOpenTelegramConnect && (
+                <button
+                  type="button"
+                  onClick={onOpenTelegramConnect}
+                  data-testid="profile-connect-telegram-btn"
+                  className="min-h-[36px] px-3.5 rounded-full bg-neutral-950 text-white dark:bg-white dark:text-black text-xs font-semibold hover:opacity-90 transition-opacity cursor-pointer"
+                >
+                  Connect session
+                </button>
+              )}
+              {isOwner && onWipeTelegramSession && telegramStatus.sessionConfigured && (
                 <button
                   type="button"
                   onClick={() => void handleWipeTelegramClick()}

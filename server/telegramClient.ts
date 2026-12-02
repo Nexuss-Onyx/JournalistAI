@@ -5,6 +5,7 @@ import { computeCheck } from 'telegram/Password.js';
 import type { MediaItem, PulledTelegramPost } from '../src/types.js';
 import { formatRelativeTimeLabel } from '../src/utils/telegramPollParser.js';
 import { resolveEffectiveTelegramSession } from '../src/utils/workspaceSync.js';
+import { hashSessionString, sharedSessionStore } from './sessionStore.js';
 
 const { StringSession } = sessions;
 const IS_SERVERLESS = Boolean(process.env.VERCEL);
@@ -19,6 +20,37 @@ function isIgnorableTypeNotFoundError(err: unknown): boolean {
   );
 }
 
+async function destroyClientSafe(client: TelegramClient | null | undefined): Promise<void> {
+  if (!client) return;
+  try {
+    client.onError = async () => {};
+    await client.destroy();
+  } catch {
+    await client.disconnect().catch(() => {});
+  }
+}
+
+function recordInvalidatedSession(sessionValue: string | null | undefined) {
+  const trimmed = (sessionValue || '').trim();
+  if (!trimmed) return;
+  const hashed = hashSessionString(trimmed);
+  if (hashed && !invalidatedSessionHashes.includes(hashed)) {
+    invalidatedSessionHashes = [...invalidatedSessionHashes.slice(-24), hashed];
+  }
+}
+
+function persistTelegramSessionToStore() {
+  void sharedSessionStore.updateTelegramSession((prev) => ({
+    ...prev,
+    runtimeSessionString,
+    invalidatedSessionHashes,
+    sessionWiped,
+    loggedOutManually,
+    cachedOwnerProfile,
+    updatedAt: Date.now(),
+  }));
+}
+
 function configureGramClient(client: TelegramClient): TelegramClient {
   client.setLogLevel(LogLevel.NONE);
   client.onError = async (error: Error) => {
@@ -28,11 +60,13 @@ function configureGramClient(client: TelegramClient): TelegramClient {
     const msg = error?.message || '';
     if (/AUTH_KEY_UNREGISTERED|SESSION_REVOKED|AUTH_KEY_DUPLICATED/i.test(msg)) {
       const envSession = getEnvSessionString();
+      const failingSession = (runtimeSessionString || envSession || '').trim();
       if (/AUTH_KEY_DUPLICATED/i.test(msg) && envSession && !runtimeSessionString) {
         invalidatedEnvSession = envSession;
       }
+      recordInvalidatedSession(failingSession);
       lastAuthError = /AUTH_KEY_DUPLICATED/i.test(msg)
-        ? 'Telegram session key duplicated across connections. Wipe session and re-authenticate once.'
+        ? 'Telegram revoked this session key (406 AUTH_KEY_DUPLICATED) because another connection used it simultaneously. Sign in once here to issue a dedicated session.'
         : msg;
       runtimeSessionString = null;
       cachedOwnerProfile = null;
@@ -44,7 +78,8 @@ function configureGramClient(client: TelegramClient): TelegramClient {
       if (monitorAttachedClient === client) {
         monitorAttachedClient = null;
       }
-      await client.disconnect().catch(() => {});
+      persistTelegramSessionToStore();
+      await destroyClientSafe(client);
     }
   };
   return client;
@@ -125,23 +160,34 @@ const resolvedEntityCache = new Map<
 >();
 const updateSubscribers = new Set<(notice: TelegramUpdateNotice) => void>();
 
-let runtimeSessionString: string | null = null;
+const initialPersistedTg = sharedSessionStore.loadSync().telegramSession;
+let runtimeSessionString: string | null = initialPersistedTg.runtimeSessionString;
 let invalidatedEnvSession: string | null = null;
-let sessionWiped = false;
-let loggedOutManually = false;
+let invalidatedSessionHashes: string[] = [...initialPersistedTg.invalidatedSessionHashes];
+let sessionWiped = initialPersistedTg.sessionWiped;
+let loggedOutManually = initialPersistedTg.loggedOutManually;
 let cachedClient: TelegramClient | null = null;
 let connectingPromise: Promise<TelegramClient | null> | null = null;
 let mtprotoLifecycleQueue: Promise<unknown> = Promise.resolve();
 let lastAuthError: string | null = null;
-let cachedMeUsername: string | null = null;
-let cachedOwnerProfile: MtprotoUserIdentity | null = null;
-let cachedOwnerProfileFetchedAt = 0;
+let cachedMeUsername: string | null =
+  initialPersistedTg.cachedOwnerProfile?.username?.startsWith('@')
+    ? initialPersistedTg.cachedOwnerProfile.username
+    : null;
+let cachedOwnerProfile: MtprotoUserIdentity | null = initialPersistedTg.cachedOwnerProfile;
+let cachedOwnerProfileFetchedAt = initialPersistedTg.cachedOwnerProfile ? Date.now() : 0;
 let inFlightMeProfile: Promise<MtprotoUserIdentity | null> | null = null;
 let lastMonitoredEventAt: number | null = null;
 let monitorAttachedClient: TelegramClient | null = null;
+let lastMtprotoActivityAt = Date.now();
+const MTPROTO_IDLE_DESTROY_MS = 10 * 60_000;
 
 const mediaCache = new Map<string, { buffer: Buffer; contentType: string; cachedAt: number }>();
 const MAX_MEDIA_CACHE = 60;
+
+function touchMtprotoActivity() {
+  lastMtprotoActivityAt = Date.now();
+}
 
 function withMtprotoLock<T>(task: () => Promise<T>): Promise<T> {
   const run = mtprotoLifecycleQueue.then(task, task);
@@ -156,6 +202,10 @@ function getEnvSessionString(): string {
     process.env.TELEGRAM_STRING_SESSION ||
     ''
   ).trim();
+}
+
+export function getPersistedOwnerProfile(): MtprotoUserIdentity | null {
+  return cachedOwnerProfile;
 }
 
 export function subscribeTelegramUpdates(
@@ -193,7 +243,7 @@ function cleanupExpiredAuthFlows() {
   for (const [flowId, flow] of pendingAuthFlows.entries()) {
     if (now - flow.createdAt > AUTH_FLOW_TTL_MS) {
       pendingAuthFlows.delete(flowId);
-      flow.client.disconnect().catch(() => {});
+      void destroyClientSafe(flow.client);
     }
   }
 }
@@ -312,6 +362,8 @@ export function getTelegramCredentialsPresence() {
     runtimeSessionString,
     envSessionString: envSession,
     invalidatedEnvSession,
+    invalidatedSessionHashes,
+    hashFn: hashSessionString,
     sessionWiped,
     loggedOutManually,
   });
@@ -332,7 +384,7 @@ export function getActiveSessionString(): string | null {
   return creds.session || null;
 }
 
-async function resetCachedMtprotoClient(staleClient?: TelegramClient | null) {
+async function resetCachedMtprotoClientLocked(staleClient?: TelegramClient | null) {
   const target = staleClient ?? cachedClient;
   if (cachedClient === target) {
     cachedClient = null;
@@ -342,8 +394,14 @@ async function resetCachedMtprotoClient(staleClient?: TelegramClient | null) {
   }
   resolvedEntityCache.clear();
   if (target) {
-    await target.disconnect().catch(() => {});
+    await destroyClientSafe(target);
   }
+}
+
+async function resetCachedMtprotoClient(staleClient?: TelegramClient | null) {
+  return withMtprotoLock(async () => {
+    await resetCachedMtprotoClientLocked(staleClient);
+  });
 }
 
 async function resolveChannelEntityCached(
@@ -370,6 +428,7 @@ async function resolveChannelEntityCached(
 }
 
 export async function getMtprotoClient(): Promise<TelegramClient | null> {
+  touchMtprotoActivity();
   const creds = getTelegramCredentialsPresence();
   if (!creds.apiIdConfigured || !creds.apiHashConfigured || !creds.sessionConfigured) {
     return null;
@@ -387,6 +446,7 @@ export async function getMtprotoClient(): Promise<TelegramClient | null> {
   }
 
   connectingPromise = withMtprotoLock(async () => {
+    let candidateClient: TelegramClient | null = null;
     try {
       const latestCreds = getTelegramCredentialsPresence();
       if (
@@ -405,7 +465,7 @@ export async function getMtprotoClient(): Promise<TelegramClient | null> {
       }
 
       if (cachedClient) {
-        await resetCachedMtprotoClient(cachedClient);
+        await resetCachedMtprotoClientLocked(cachedClient);
       }
 
       const client = new TelegramClient(
@@ -413,19 +473,28 @@ export async function getMtprotoClient(): Promise<TelegramClient | null> {
         latestCreds.apiId,
         latestCreds.apiHash,
         {
-          connectionRetries: IS_SERVERLESS ? 2 : 5,
+          connectionRetries: IS_SERVERLESS ? 2 : 3,
           timeout: 15,
-          autoReconnect: !IS_SERVERLESS,
+          autoReconnect: false,
           baseLogger: new Logger(LogLevel.NONE),
         }
       );
+      candidateClient = client;
       configureGramClient(client);
       await client.connect();
 
       const authorized = await client.isUserAuthorized();
       if (!authorized) {
-        lastAuthError = 'Telegram session is expired or unauthorized. Wipe and re-authenticate.';
-        await client.disconnect().catch(() => {});
+        recordInvalidatedSession(latestCreds.session);
+        if (runtimeSessionString === latestCreds.session) {
+          runtimeSessionString = null;
+        }
+        cachedOwnerProfile = null;
+        cachedOwnerProfileFetchedAt = 0;
+        cachedMeUsername = null;
+        lastAuthError = 'Telegram session is expired or unauthorized. Sign in again to restore.';
+        persistTelegramSessionToStore();
+        await destroyClientSafe(client);
         return null;
       }
 
@@ -435,25 +504,32 @@ export async function getMtprotoClient(): Promise<TelegramClient | null> {
       }
       lastAuthError = null;
       cachedClient = client;
+      candidateClient = null;
       if (!IS_SERVERLESS) {
         attachMonitoringListener(client);
-        // Initialize updates state so Telegram pushes live channel/group updates on this session
         void client.invoke(new Api.updates.GetState()).catch(() => {});
       }
       return client;
     } catch (err) {
+      if (candidateClient) {
+        await destroyClientSafe(candidateClient);
+      }
       const msg = err instanceof Error ? err.message : String(err);
-      if (/AUTH_KEY_DUPLICATED/i.test(msg)) {
+      if (/AUTH_KEY_DUPLICATED|AUTH_KEY_UNREGISTERED|SESSION_REVOKED/i.test(msg)) {
         const envSession = getEnvSessionString();
-        if (envSession && !runtimeSessionString) {
+        const failingSession = (runtimeSessionString || envSession || '').trim();
+        if (/AUTH_KEY_DUPLICATED/i.test(msg) && envSession && !runtimeSessionString) {
           invalidatedEnvSession = envSession;
         }
+        recordInvalidatedSession(failingSession);
         runtimeSessionString = null;
         cachedOwnerProfile = null;
         cachedOwnerProfileFetchedAt = 0;
         cachedMeUsername = null;
-        lastAuthError =
-          'Telegram session key duplicated across connections. Wipe session and re-authenticate once.';
+        lastAuthError = /AUTH_KEY_DUPLICATED/i.test(msg)
+          ? 'Telegram revoked this session key (406 AUTH_KEY_DUPLICATED) because another connection used it simultaneously. Sign in once here to issue a dedicated session.'
+          : msg;
+        persistTelegramSessionToStore();
       } else {
         lastAuthError = msg || 'Failed to connect Telegram MTProto client.';
       }
@@ -465,6 +541,16 @@ export async function getMtprotoClient(): Promise<TelegramClient | null> {
   });
 
   return connectingPromise;
+}
+
+export async function disconnectIdleMtprotoClient(): Promise<void> {
+  if (IS_SERVERLESS || !cachedClient || updateSubscribers.size > 0) return;
+  if (Date.now() - lastMtprotoActivityAt < MTPROTO_IDLE_DESTROY_MS) return;
+  await withMtprotoLock(async () => {
+    if (cachedClient && updateSubscribers.size === 0 && Date.now() - lastMtprotoActivityAt >= MTPROTO_IDLE_DESTROY_MS) {
+      await resetCachedMtprotoClientLocked(cachedClient);
+    }
+  });
 }
 
 export async function getMtprotoStatus(): Promise<TelegramCredentialsStatus> {
@@ -484,6 +570,7 @@ export async function getMtprotoStatus(): Promise<TelegramCredentialsStatus> {
 
 async function finalizeAuthenticatedClient(client: TelegramClient): Promise<MtprotoUserIdentity> {
   return withMtprotoLock(async () => {
+    touchMtprotoActivity();
     loggedOutManually = false;
     sessionWiped = false;
     invalidatedEnvSession = null;
@@ -492,9 +579,11 @@ async function finalizeAuthenticatedClient(client: TelegramClient): Promise<Mtpr
     const savedSession = typeof rawSaved === 'string' ? rawSaved.trim() : '';
     if (savedSession) {
       runtimeSessionString = savedSession;
+      const savedHash = hashSessionString(savedSession);
+      invalidatedSessionHashes = invalidatedSessionHashes.filter((h) => h !== savedHash);
     }
     if (cachedClient && cachedClient !== client) {
-      await cachedClient.disconnect().catch(() => {});
+      await resetCachedMtprotoClientLocked(cachedClient);
     }
     cachedClient = client;
     cachedOwnerProfile = null;
@@ -505,11 +594,14 @@ async function finalizeAuthenticatedClient(client: TelegramClient): Promise<Mtpr
       attachMonitoringListener(client);
     }
 
-    const me = await fetchMtprotoUserProfile('me');
+    const me = await fetchMtprotoUserProfile('me', { forceRefresh: true, allowClientReset: false });
     if (!me) {
       throw new Error('Signed in to Telegram, but could not load account profile.');
     }
+    cachedOwnerProfile = me;
+    cachedOwnerProfileFetchedAt = Date.now();
     cachedMeUsername = me.username.startsWith('@') ? me.username : null;
+    persistTelegramSessionToStore();
     return me;
   });
 }
@@ -608,6 +700,7 @@ function createAuthTelegramClient(apiId: number, apiHash: string): TelegramClien
   const client = new TelegramClient(new StringSession(''), apiId, apiHash, {
     connectionRetries: 3,
     timeout: 15,
+    autoReconnect: false,
     deviceModel: 'Journalist Web',
     systemVersion: 'Linux',
     appVersion: '1.0.0',
@@ -679,14 +772,14 @@ export async function startTelegramPhoneAuth(rawPhone: string): Promise<
   for (const [existingId, existingFlow] of pendingAuthFlows.entries()) {
     if (existingFlow.phoneNumber === phoneWithPlus) {
       pendingAuthFlows.delete(existingId);
-      await existingFlow.client.disconnect().catch(() => {});
+      await destroyClientSafe(existingFlow.client);
     }
   }
 
-  // Disconnect any old shared client cleanly before establishing a new auth key
+  // Destroy any old shared client cleanly before establishing a new auth key
   await withMtprotoLock(async () => {
     if (cachedClient) {
-      await resetCachedMtprotoClient(cachedClient);
+      await resetCachedMtprotoClientLocked(cachedClient);
     }
   });
 
@@ -714,7 +807,7 @@ export async function startTelegramPhoneAuth(rawPhone: string): Promise<
     }
 
     if (!(sent instanceof Api.auth.SentCode)) {
-      await client.disconnect().catch(() => {});
+      await destroyClientSafe(client);
       return {
         ok: false,
         statusCode: 400,
@@ -747,7 +840,7 @@ export async function startTelegramPhoneAuth(rawPhone: string): Promise<
       ...delivery,
     };
   } catch (err) {
-    await client.disconnect().catch(() => {});
+    await destroyClientSafe(client);
     return {
       ok: false,
       statusCode: 400,
@@ -830,7 +923,7 @@ export async function startTelegramQrAuth(): Promise<
 
   await withMtprotoLock(async () => {
     if (cachedClient) {
-      await resetCachedMtprotoClient(cachedClient);
+      await resetCachedMtprotoClientLocked(cachedClient);
     }
   });
 
@@ -847,7 +940,7 @@ export async function startTelegramQrAuth(): Promise<
     );
 
     if (!(res instanceof Api.auth.LoginToken)) {
-      await client.disconnect().catch(() => {});
+      await destroyClientSafe(client);
       return {
         ok: false,
         statusCode: 400,
@@ -874,7 +967,7 @@ export async function startTelegramQrAuth(): Promise<
       expiresAt: res.expires * 1000,
     };
   } catch (err) {
-    await client.disconnect().catch(() => {});
+    await destroyClientSafe(client);
     return {
       ok: false,
       statusCode: 400,
@@ -999,7 +1092,7 @@ export async function cancelTelegramAuthFlow(flowId: string): Promise<void> {
   const flow = pendingAuthFlows.get(flowId);
   if (!flow) return;
   pendingAuthFlows.delete(flowId);
-  await flow.client.disconnect().catch(() => {});
+  await destroyClientSafe(flow.client);
 }
 
 export async function verifyTelegramCode(
@@ -1132,19 +1225,23 @@ export async function wipeTelegramSession(): Promise<void> {
   await withMtprotoLock(async () => {
     for (const [flowId, flow] of pendingAuthFlows.entries()) {
       pendingAuthFlows.delete(flowId);
-      await flow.client.disconnect().catch(() => {});
+      await destroyClientSafe(flow.client);
     }
 
     const envSession = getEnvSessionString();
     if (envSession) {
       invalidatedEnvSession = envSession;
+      recordInvalidatedSession(envSession);
+    }
+    if (runtimeSessionString) {
+      recordInvalidatedSession(runtimeSessionString);
     }
 
     if (cachedClient) {
       if (runtimeSessionString && (!envSession || runtimeSessionString !== envSession)) {
         await cachedClient.invoke(new Api.auth.LogOut()).catch(() => {});
       }
-      await cachedClient.disconnect().catch(() => {});
+      await destroyClientSafe(cachedClient);
     }
 
     sessionWiped = true;
@@ -1161,6 +1258,7 @@ export async function wipeTelegramSession(): Promise<void> {
     resolvedEntityCache.clear();
     resolvedEntityIdToUsername.clear();
     mediaCache.clear();
+    persistTelegramSessionToStore();
   });
 }
 
@@ -1431,9 +1529,11 @@ export async function downloadMtprotoMessageMedia(
 
 export async function fetchMtprotoUserProfile(
   targetUsername: string,
-  options?: { forceRefresh?: boolean }
+  options?: { forceRefresh?: boolean; allowClientReset?: boolean }
 ): Promise<MtprotoUserIdentity | null> {
+  touchMtprotoActivity();
   const isMe = targetUsername === 'me';
+  const allowClientReset = options?.allowClientReset !== false;
 
   if (
     isMe &&
@@ -1444,7 +1544,7 @@ export async function fetchMtprotoUserProfile(
     return cachedOwnerProfile;
   }
 
-  if (isMe && inFlightMeProfile) {
+  if (isMe && inFlightMeProfile && allowClientReset) {
     return inFlightMeProfile;
   }
 
@@ -1467,19 +1567,15 @@ export async function fetchMtprotoUserProfile(
       return entity instanceof Api.User ? entity : null;
     }
 
-    let client = await getMtprotoClient();
+    let client = allowClientReset ? await getMtprotoClient() : cachedClient;
     if (!client) {
       return isMe ? cachedOwnerProfile : null;
     }
 
     let entity = await resolveEntity(client);
 
-    if (!entity && isMe) {
-      await withMtprotoLock(async () => {
-        if (cachedClient === client) {
-          await resetCachedMtprotoClient(client);
-        }
-      });
+    if (!entity && isMe && allowClientReset) {
+      await resetCachedMtprotoClient(client);
       client = await getMtprotoClient();
       if (client) {
         entity = await resolveEntity(client);
@@ -1549,12 +1645,13 @@ export async function fetchMtprotoUserProfile(
     if (isMe) {
       cachedOwnerProfile = profile;
       cachedOwnerProfileFetchedAt = Date.now();
+      persistTelegramSessionToStore();
     }
 
     return profile;
   };
 
-  if (!isMe) {
+  if (!isMe || !allowClientReset) {
     return runFetch();
   }
 

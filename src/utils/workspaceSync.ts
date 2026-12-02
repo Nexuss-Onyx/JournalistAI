@@ -162,22 +162,47 @@ export function resolveEffectiveTelegramSession(params: {
   runtimeSessionString: string | null;
   envSessionString: string;
   invalidatedEnvSession: string | null;
+  invalidatedSessionHashes?: string[];
+  hashFn?: (session: string) => string;
   sessionWiped: boolean;
   loggedOutManually: boolean;
 }): string {
   if (params.sessionWiped || params.loggedOutManually) {
     return '';
   }
+  const hashSet =
+    params.invalidatedSessionHashes && params.invalidatedSessionHashes.length > 0
+      ? new Set(params.invalidatedSessionHashes)
+      : null;
+
+  const isRevoked = (candidate: string): boolean => {
+    if (!candidate) return true;
+    if (params.invalidatedEnvSession && candidate === params.invalidatedEnvSession) {
+      return true;
+    }
+    if (hashSet && params.hashFn) {
+      const hashed = params.hashFn(candidate);
+      if (hashed && hashSet.has(hashed)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const runtime = (params.runtimeSessionString || '').trim();
-  if (runtime) {
+  if (runtime && !isRevoked(runtime)) {
     return runtime;
   }
   const env = (params.envSessionString || '').trim();
-  if (!env) {
-    return '';
-  }
-  if (params.invalidatedEnvSession && env === params.invalidatedEnvSession) {
+  if (!env || isRevoked(env)) {
     return '';
   }
   return env;
+}
+
+export function shouldShowTelegramSessionNotice(params: {
+  role: 'owner' | 'admin' | null | undefined;
+  telegramConnected: boolean;
+}): boolean {
+  return params.role === 'owner' && !params.telegramConnected;
 }

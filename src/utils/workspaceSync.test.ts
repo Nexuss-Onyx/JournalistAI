@@ -5,6 +5,7 @@ import {
   mergeWorkspaceStates,
   resolveEffectiveTelegramSession,
   sanitizeAdminsForRole,
+  shouldShowTelegramSessionNotice,
 } from './workspaceSync';
 import type { TelegramUserProfile } from '../types';
 
@@ -140,3 +141,54 @@ test('mergeWorkspaceStates shares channels and posts across devices while guardi
   assert.equal(afterAdminSync.admins.length, 1);
   assert.equal(afterAdminSync.groupMessages.length, 1);
 });
+
+test('resolveEffectiveTelegramSession suppresses hashed invalidated sessions across restarts and allows new sessions', () => {
+  const fakeHash = (s: string) => `hash:${s}`;
+
+  assert.equal(
+    resolveEffectiveTelegramSession({
+      runtimeSessionString: null,
+      envSessionString: 'dead-env-session',
+      invalidatedEnvSession: null,
+      invalidatedSessionHashes: ['hash:dead-env-session'],
+      hashFn: fakeHash,
+      sessionWiped: false,
+      loggedOutManually: false,
+    }),
+    ''
+  );
+
+  // If the owner rotates SESSION_STRING in Secrets to a new string, it activates cleanly
+  assert.equal(
+    resolveEffectiveTelegramSession({
+      runtimeSessionString: null,
+      envSessionString: 'fresh-env-session',
+      invalidatedEnvSession: null,
+      invalidatedSessionHashes: ['hash:dead-env-session'],
+      hashFn: fakeHash,
+      sessionWiped: false,
+      loggedOutManually: false,
+    }),
+    'fresh-env-session'
+  );
+});
+
+test('shouldShowTelegramSessionNotice hides MTProto session controls from admins completely', () => {
+  assert.equal(
+    shouldShowTelegramSessionNotice({ role: 'admin', telegramConnected: false }),
+    false
+  );
+  assert.equal(
+    shouldShowTelegramSessionNotice({ role: 'admin', telegramConnected: true }),
+    false
+  );
+  assert.equal(
+    shouldShowTelegramSessionNotice({ role: 'owner', telegramConnected: false }),
+    true
+  );
+  assert.equal(
+    shouldShowTelegramSessionNotice({ role: 'owner', telegramConnected: true }),
+    false
+  );
+});
+

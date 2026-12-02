@@ -83,7 +83,11 @@ import { ProfileView } from './components/ProfileView';
 import { InvitationGate } from './components/InvitationGate';
 import { TelegramSessionGate } from './components/TelegramSessionGate';
 import { BrandMark } from './components/BrandMark';
-import { mergeWorkspaceStates, type SharedWorkspaceState } from './utils/workspaceSync';
+import {
+  mergeWorkspaceStates,
+  shouldShowTelegramSessionNotice,
+  type SharedWorkspaceState,
+} from './utils/workspaceSync';
 import {
   computeFeedAverageViews,
   computeLogicalDraftSchedule,
@@ -333,6 +337,8 @@ export default function App() {
     apiIdConfigured: false,
     sessionConfigured: false,
   });
+  const [telegramModalOpen, setTelegramModalOpen] = useState(false);
+  const [dismissedTelegramBanner, setDismissedTelegramBanner] = useState(false);
 
   const feedTopRef = useRef<HTMLDivElement>(null);
   const postsRef = useRef<NewsPost[]>(posts);
@@ -746,26 +752,29 @@ export default function App() {
       if (data.authenticated && data.user) {
         setOwnerProfile({ ...data.user, lastSeen: 'online' });
         setAuthError(null);
+        setDismissedTelegramBanner(false);
       } else {
-        setOwnerProfile(EMPTY_OWNER_PROFILE);
+        setOwnerProfile(
+          data.user
+            ? { ...data.user, lastSeen: 'last seen recently' }
+            : EMPTY_OWNER_PROFILE
+        );
         setAuthError(
           data.error ||
             (!data.apiConfigured
               ? 'Telegram API credentials (TELEGRAM_API_ID, TELEGRAM_API_HASH) are not configured in Secrets.'
               : !data.sessionConfigured
-                ? 'No active shared Telegram session. Sign in once to connect all invited devices.'
+                ? 'No active shared Telegram session. Connect once so MTProto channels stay synced.'
                 : 'Configured Telegram session could not connect.')
         );
       }
       return true;
     } catch {
       if (!isRetry) {
-        setOwnerProfile(EMPTY_OWNER_PROFILE);
-        setTelegramStatus({
+        setTelegramStatus((prev) => ({
+          ...prev,
           connected: false,
-          apiIdConfigured: false,
-          sessionConfigured: false,
-        });
+        }));
         setAuthError('Could not connect to Telegram session endpoint.');
       }
       return false;
@@ -1060,9 +1069,7 @@ export default function App() {
     [channels]
   );
 
-  const hasConnectedTelegramEnv =
-    telegramStatus.connected && Boolean(ownerProfile.fetchedFromTelegram);
-  const canAccessApp = Boolean(inviteSession) && !sessionChecking && hasConnectedTelegramEnv;
+  const canAccessApp = Boolean(inviteSession) && !sessionChecking;
 
   // 1-minute polling engine + live MTProto SSE trigger + visibility/focus catch-up
   useEffect(() => {
@@ -2253,32 +2260,6 @@ export default function App() {
     );
   }
 
-  if (!hasConnectedTelegramEnv) {
-    return (
-      <TelegramSessionGate
-        role={inviteSession.role}
-        inviteCode={inviteSession.code}
-        authError={authError}
-        apiConfigured={telegramStatus.apiIdConfigured}
-        sessionConfigured={telegramStatus.sessionConfigured}
-        retrying={retryingEnvSession}
-        onRetry={async () => {
-          if (retryingEnvSession) return;
-          setRetryingEnvSession(true);
-          try {
-            await fetchSessionStatus(false);
-          } finally {
-            setRetryingEnvSession(false);
-          }
-        }}
-        onSignOut={handleSignOut}
-        onSessionConnected={async () => {
-          await fetchSessionStatus(false);
-        }}
-      />
-    );
-  }
-
   return (
     <div className="min-h-screen bg-white text-neutral-950 dark:bg-black dark:text-neutral-50 transition-colors">
       <div className="min-h-screen w-full flex">
@@ -2360,6 +2341,61 @@ export default function App() {
               </div>
             )}
 
+          {/* Owner-only non-blocking Telegram MTProto connection notice (admins never see this) */}
+          {shouldShowTelegramSessionNotice({
+            role: inviteSession.role,
+            telegramConnected: telegramStatus.connected,
+          }) &&
+            !dismissedTelegramBanner && (
+              <div
+                role="status"
+                data-testid="owner-telegram-session-banner"
+                className="px-4 sm:px-6 py-2.5 bg-neutral-100/90 dark:bg-neutral-950 border-b border-neutral-200 dark:border-neutral-800 text-neutral-800 dark:text-neutral-200 flex flex-wrap items-center justify-between gap-2.5"
+              >
+                <div className="flex items-center gap-2 min-w-0 text-xs">
+                  <AlertTriangle className="w-3.5 h-3.5 text-neutral-600 dark:text-neutral-400 shrink-0" />
+                  <span className="truncate">
+                    {authError ||
+                      'Telegram MTProto is offline. Public channel previews and Bot publishing continue working.'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {telegramStatus.apiIdConfigured && (
+                    <button
+                      type="button"
+                      data-testid="open-telegram-connect-modal-btn"
+                      onClick={() => setTelegramModalOpen(true)}
+                      className="h-7 px-3 rounded-full bg-neutral-950 text-white dark:bg-white dark:text-black text-[11px] font-semibold hover:opacity-90 transition-opacity cursor-pointer"
+                    >
+                      {telegramStatus.sessionConfigured ? 'Reconnect Telegram' : 'Connect Telegram'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={retryingEnvSession}
+                    onClick={() => {
+                      if (retryingEnvSession) return;
+                      setRetryingEnvSession(true);
+                      void fetchSessionStatus(false).finally(() => {
+                        setRetryingEnvSession(false);
+                      });
+                    }}
+                    className="h-7 px-2.5 rounded-full border border-neutral-300 dark:border-neutral-700 text-[11px] font-medium hover:bg-neutral-200/70 dark:hover:bg-neutral-900 transition-colors cursor-pointer disabled:opacity-45"
+                  >
+                    {retryingEnvSession ? 'Checking...' : 'Recheck'}
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Dismiss Telegram session notice"
+                    onClick={() => setDismissedTelegramBanner(true)}
+                    className="w-7 h-7 rounded-full flex items-center justify-center text-neutral-500 hover:text-neutral-950 dark:hover:text-white hover:bg-neutral-200/70 dark:hover:bg-neutral-900 cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
           {/* Main Tab Content */}
           {activeTab === 'profile' ? (
             <ProfileView
@@ -2383,6 +2419,9 @@ export default function App() {
               onRefreshOwner={handleRefreshOwner}
               onSignOut={handleSignOut}
               onWipeTelegramSession={isOwnerSession ? handleWipeTelegramSession : undefined}
+              onOpenTelegramConnect={
+                isOwnerSession ? () => setTelegramModalOpen(true) : undefined
+              }
               onAddAdminByUsername={handleAddAdminByUsername}
               onRefreshAdmin={handleRefreshAdmin}
               onToggleAdminMute={handleToggleAdminMute}
@@ -2676,6 +2715,34 @@ export default function App() {
         onRunAgent={handleRunComposerAgent}
         onAiStatusUpdate={handleGeminiStatusUpdate}
       />
+
+      {/* Owner-only Telegram MTProto Session Setup / Reconnect Modal */}
+      {isOwnerSession && telegramModalOpen && (
+        <TelegramSessionGate
+          role={inviteSession.role}
+          inviteCode={inviteSession.code}
+          authError={authError}
+          apiConfigured={telegramStatus.apiIdConfigured}
+          sessionConfigured={telegramStatus.sessionConfigured}
+          retrying={retryingEnvSession}
+          isModal
+          onClose={() => setTelegramModalOpen(false)}
+          onRetry={async () => {
+            if (retryingEnvSession) return;
+            setRetryingEnvSession(true);
+            try {
+              await fetchSessionStatus(false);
+            } finally {
+              setRetryingEnvSession(false);
+            }
+          }}
+          onSignOut={handleSignOut}
+          onSessionConnected={async () => {
+            await fetchSessionStatus(false);
+            setTelegramModalOpen(false);
+          }}
+        />
+      )}
     </div>
   );
 }
