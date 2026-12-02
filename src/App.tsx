@@ -72,6 +72,7 @@ import {
   filterIncomingPostsSinceAdded,
   flushPendingPosts,
   getPollTargetUsernames,
+  hasDeletedPostsForChannel,
   type IncomingPostCursor,
   QUICK_POLL_DELAYS_MS,
   shouldTriggerImmediatePoll,
@@ -1049,11 +1050,34 @@ export default function App() {
       let addedCount = 0;
 
       if (data.posts.length > 0) {
-        const effectiveCursor: IncomingPostCursor = options?.cursorOverride ?? {
-          afterMessageId: stillTracked.baselineMessageId,
-          sinceMs: stillTracked.addedAt,
-        };
-        const scopedIncoming = filterIncomingPostsSinceAdded(data.posts, effectiveCursor);
+        const existingChannelPostsCount =
+          postsRef.current.filter((p) => p.channelId === stillTracked.id).length +
+          pendingPostsRef.current.filter((p) => p.channelId === stillTracked.id).length;
+        const hasDeletedForChannel = hasDeletedPostsForChannel(
+          stillTracked.handle,
+          deletedPostIdsRef.current
+        );
+        const effectiveCursor: IncomingPostCursor =
+          options?.cursorOverride ??
+          (existingChannelPostsCount === 0 && !hasDeletedForChannel
+            ? computeManualRefreshCursor({
+                channel: stillTracked,
+                channelPostsCount: 0,
+                deletedPostIds: deletedPostIdsRef.current,
+                backfillCount: 5,
+              })
+            : {
+                afterMessageId: stillTracked.baselineMessageId,
+                sinceMs: stillTracked.addedAt,
+              });
+        let scopedIncoming = filterIncomingPostsSinceAdded(data.posts, effectiveCursor);
+        if (
+          scopedIncoming.length === 0 &&
+          existingChannelPostsCount === 0 &&
+          !hasDeletedForChannel
+        ) {
+          scopedIncoming = [...data.posts].sort((a, b) => b.messageId - a.messageId).slice(0, 5);
+        }
 
         if (scopedIncoming.length > 0) {
           const merged = applyPolledMessages({
@@ -1156,14 +1180,24 @@ export default function App() {
           ch.id === `ch-${clean}` ||
           ch.handle.replace(/^@+/, '').trim().toLowerCase() === clean
       );
-      const afterMessageIdVal =
+      const channelPostsCount = targetChannel
+        ? postsRef.current.filter((p) => p.channelId === targetChannel.id).length +
+          pendingPostsRef.current.filter((p) => p.channelId === targetChannel.id).length
+        : 0;
+      const effectiveCursor: IncomingPostCursor | undefined =
         options?.cursorOverride !== undefined
-          ? options.cursorOverride.afterMessageId
-          : targetChannel?.baselineMessageId;
-      const sinceMsVal =
-        options?.cursorOverride !== undefined
-          ? options.cursorOverride.sinceMs
-          : targetChannel?.addedAt;
+          ? options.cursorOverride
+          : targetChannel
+            ? computeManualRefreshCursor({
+                channel: targetChannel,
+                channelPostsCount,
+                deletedPostIds: deletedPostIdsRef.current,
+                backfillCount: 5,
+              })
+            : undefined;
+      const afterMessageIdVal = effectiveCursor?.afterMessageId;
+      const sinceMsVal = effectiveCursor?.sinceMs;
+      const backfillLimitVal = effectiveCursor?.backfillLimit;
 
       const queryParams = new URLSearchParams({ channel: clean });
       if (
@@ -1179,6 +1213,13 @@ export default function App() {
         sinceMsVal > 0
       ) {
         queryParams.set('sinceMs', String(sinceMsVal));
+      }
+      if (
+        typeof backfillLimitVal === 'number' &&
+        Number.isFinite(backfillLimitVal) &&
+        backfillLimitVal > 0
+      ) {
+        queryParams.set('backfillLimit', String(backfillLimitVal));
       }
       if (forceRefresh) {
         queryParams.set('refresh', '1');
@@ -1202,7 +1243,7 @@ export default function App() {
           const data = (await response.json()) as TelegramPollResponse;
           const addedCount = applyPollPayload(
             data,
-            options?.cursorOverride ? { cursorOverride: options.cursorOverride } : undefined
+            effectiveCursor ? { cursorOverride: effectiveCursor } : undefined
           );
           return {
             ok: Boolean(data.ok),
@@ -2350,6 +2391,7 @@ export default function App() {
           channel: target,
           afterMessageId: null,
           sinceMs: null,
+          backfillLimit: null,
         };
       }
       const channelPostsCount =
@@ -2365,12 +2407,17 @@ export default function App() {
         channel: target,
         afterMessageId: cursor.afterMessageId ?? null,
         sinceMs: cursor.sinceMs ?? null,
+        backfillLimit: cursor.backfillLimit ?? null,
       };
     });
     const cursorByChannel = new Map<string, IncomingPostCursor>(
       channelCursors.map((entry) => [
         entry.channel,
-        { afterMessageId: entry.afterMessageId, sinceMs: entry.sinceMs },
+        {
+          afterMessageId: entry.afterMessageId,
+          sinceMs: entry.sinceMs,
+          backfillLimit: entry.backfillLimit,
+        },
       ])
     );
 

@@ -491,7 +491,7 @@ test('parseTelegramChannelHtml skips reply quote text in favor of js-message_tex
   assert.equal(parsed.posts[2].text, 'Reply discussing service_message behavior');
 });
 
-test('computeInitialChannelBaseline and computeManualRefreshCursor backfill empty channels safely', () => {
+test('computeInitialChannelBaseline and computeManualRefreshCursor backfill empty channels safely across ID gaps', () => {
   assert.equal(computeInitialChannelBaseline(100, 5), 95);
   assert.equal(computeInitialChannelBaseline(3, 5), 0);
   assert.equal(computeInitialChannelBaseline(0, 5), 0);
@@ -504,8 +504,48 @@ test('computeInitialChannelBaseline and computeManualRefreshCursor backfill empt
       deletedPostIds: [],
       backfillCount: 5,
     }),
-    { afterMessageId: 575, sinceMs: 1000 }
+    { afterMessageId: 0, sinceMs: 1000, backfillLimit: 5 }
   );
+
+  // Even when baseline is far above newest readable post (e.g. baseline 11, readable [6, 5, 4, 2]),
+  // filterIncomingPostsSinceAdded recovers the newest readable posts capped by backfillLimit.
+  const nicereadsCursor = computeManualRefreshCursor({
+    channel: { id: 'ch-nicereads', handle: '@nicereads', baselineMessageId: 11, addedAt: 1000 },
+    channelPostsCount: 0,
+    deletedPostIds: [],
+    backfillCount: 5,
+  });
+  const samplePosts = [6, 5, 4, 2, 1].map((id) => ({
+    id: `tg-nicereads-${id}`,
+    messageId: id,
+    channelId: 'ch-nicereads',
+    channelName: 'Nice Reads',
+    channelHandle: '@nicereads',
+    verified: false,
+    text: `Post ${id}`,
+    mediaItems: [],
+    postedAtMs: id * 1000,
+    timestamp: 'now',
+  }));
+  assert.deepEqual(
+    filterIncomingPostsSinceAdded(samplePosts, nicereadsCursor).map((p) => p.messageId),
+    [6, 5, 4, 2, 1]
+  );
+
+  const limitedPosts = filterIncomingPostsSinceAdded(samplePosts, {
+    ...nicereadsCursor,
+    backfillLimit: 3,
+  });
+  assert.deepEqual(
+    limitedPosts.map((p) => p.messageId),
+    [6, 5, 4]
+  );
+
+  assert.deepEqual(normalizeIncomingPollCursor('0', '1000', '5'), {
+    afterMessageId: 0,
+    sinceMs: 1000,
+    backfillLimit: 5,
+  });
 
   // If user already has posts or deleted a post from this channel, keep normal cursor
   assert.deepEqual(
@@ -535,6 +575,6 @@ test('computeInitialChannelBaseline and computeManualRefreshCursor backfill empt
       deletedPostIds: [],
       backfillCount: 5,
     }),
-    { afterMessageId: 0, sinceMs: 1000 }
+    { afterMessageId: 0, sinceMs: 1000, backfillLimit: 5 }
   );
 });

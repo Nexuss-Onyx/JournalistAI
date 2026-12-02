@@ -186,6 +186,7 @@ const resolvedEntityCache = new Map<
   string,
   { entity: ResolvedTelegramEntity; cachedAt: number }
 >();
+let cachedDialogEntities: { entities: ResolvedTelegramEntity[]; cachedAt: number } | null = null;
 const updateSubscribers = new Set<(notice: TelegramUpdateNotice) => void>();
 
 const initialPersistedTg = sharedSessionStore.loadSync().telegramSession;
@@ -489,6 +490,7 @@ async function resetCachedMtprotoClientLocked(staleClient?: TelegramClient | nul
     monitorAttachedClient = null;
   }
   resolvedEntityCache.clear();
+  cachedDialogEntities = null;
   if (target) {
     await destroyClientSafe(target);
   }
@@ -505,6 +507,54 @@ export async function releaseServerlessMtprotoClient(): Promise<void> {
   await resetCachedMtprotoClient();
 }
 
+function normalizeDialogLookupKey(value: string): string {
+  return value.replace(/^@+/, '').trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+
+async function findEntityInDialogs(
+  client: TelegramClient,
+  rawTarget: string
+): Promise<ResolvedTelegramEntity | null> {
+  const cleanKey = rawTarget.replace(/^@+/, '').trim().toLowerCase();
+  const compactKey = normalizeDialogLookupKey(rawTarget);
+  if (!cleanKey && !compactKey) return null;
+
+  if (!cachedDialogEntities || Date.now() - cachedDialogEntities.cachedAt > 5 * 60_000) {
+    const dialogs = await withTimeout(client.getDialogs({ limit: 100 }), 8_000, 'getDialogs').catch(
+      () => []
+    );
+    const entities: ResolvedTelegramEntity[] = [];
+    for (const dlg of dialogs) {
+      if (dlg && typeof dlg === 'object' && 'entity' in dlg && dlg.entity) {
+        entities.push(dlg.entity as ResolvedTelegramEntity);
+      }
+    }
+    cachedDialogEntities = { entities, cachedAt: Date.now() };
+  }
+
+  for (const entity of cachedDialogEntities.entities) {
+    if (entity instanceof Api.Channel || entity instanceof Api.Chat) {
+      const username =
+        entity instanceof Api.Channel && typeof entity.username === 'string'
+          ? entity.username.toLowerCase()
+          : '';
+      const title = typeof entity.title === 'string' ? entity.title.toLowerCase() : '';
+      if (
+        (username && username === cleanKey) ||
+        (title && (title === cleanKey || (compactKey && normalizeDialogLookupKey(title) === compactKey)))
+      ) {
+        return entity;
+      }
+    } else if (entity instanceof Api.User) {
+      const username = typeof entity.username === 'string' ? entity.username.toLowerCase() : '';
+      if (username && username === cleanKey) {
+        return entity;
+      }
+    }
+  }
+  return null;
+}
+
 async function resolveChannelEntityCached(
   client: TelegramClient,
   cleanChannel: string
@@ -514,16 +564,30 @@ async function resolveChannelEntityCached(
   if (cached && Date.now() - cached.cachedAt < ENTITY_CACHE_TTL_MS) {
     return cached.entity;
   }
-  const entity = (await withTimeout(
-    client.getEntity(cleanChannel),
-    10_000,
-    'getEntity'
-  )) as ResolvedTelegramEntity;
-  if (entity) {
-    resolvedEntityCache.set(key, { entity, cachedAt: Date.now() });
-    if (typeof entity === 'object' && 'id' in entity && entity.id !== undefined) {
-      resolvedEntityIdToUsername.set(String(entity.id), key);
+
+  let entity: ResolvedTelegramEntity | undefined;
+  let originalErr: unknown = null;
+  try {
+    entity = (await withTimeout(
+      client.getEntity(cleanChannel),
+      8_000,
+      'getEntity'
+    )) as ResolvedTelegramEntity;
+  } catch (err) {
+    if (isTransientConnectionError(err)) {
+      throw err;
     }
+    originalErr = err;
+    entity = (await findEntityInDialogs(client, cleanChannel)) ?? undefined;
+  }
+
+  if (!entity) {
+    throw originalErr ?? new Error(`Channel @${key} could not be resolved.`);
+  }
+
+  resolvedEntityCache.set(key, { entity, cachedAt: Date.now() });
+  if (typeof entity === 'object' && 'id' in entity && entity.id !== undefined) {
+    resolvedEntityIdToUsername.set(String(entity.id), key);
   }
   return entity;
 }
@@ -1414,6 +1478,7 @@ export async function wipeTelegramSession(): Promise<void> {
     lastAuthError = null;
     lastMonitoredEventAt = null;
     resolvedEntityCache.clear();
+    cachedDialogEntities = null;
     resolvedEntityIdToUsername.clear();
     mediaCache.clear();
     persistTelegramSessionToStore();
@@ -1567,7 +1632,7 @@ export async function fetchMtprotoOriginalMessages(
     // If every batch size failed due to an unknown TL constructor in a single recent message,
     // probe recent messages one-by-one with addOffset so unparseable entries are skipped cleanly.
     const recovered: Api.Message[] = [];
-    const maxScan = Math.min(limit, 8);
+    const maxScan = Math.min(limit, 25);
     for (let offset = 0; offset < maxScan; offset += 1) {
       try {
         const single = await withTimeout(
@@ -1670,8 +1735,55 @@ export async function fetchMtprotoOriginalMessages(
       }
     }
 
-    const text = (msg.message || '').trim();
+    let text = (msg.message || '').trim();
     const mediaItems: MediaItem[] = [];
+
+    const hasDownloadableDocThumb = (doc: Api.Document, videoCover?: unknown): boolean => {
+      if (videoCover instanceof Api.Photo) return true;
+      if (!Array.isArray(doc.thumbs) || doc.thumbs.length === 0) return false;
+      return doc.thumbs.some((t) => !(t instanceof Api.PhotoPathSize));
+    };
+
+    const appendDocumentMedia = (doc: Api.Document, msgId: number, videoCover?: unknown) => {
+      const mime = doc.mimeType || '';
+      const attrs = Array.isArray(doc.attributes) ? doc.attributes : [];
+      const hasVideoAttr = attrs.some((attr) => attr instanceof Api.DocumentAttributeVideo);
+      const hasAnimatedAttr = attrs.some((attr) => attr instanceof Api.DocumentAttributeAnimated);
+
+      if (mime.startsWith('image/')) {
+        mediaItems.push({
+          id: `tg-mt-d-${msgId}`,
+          url: `/api/telegram/mtproto-media?channel=${encodeURIComponent(cleanChannel)}&msgId=${msgId}`,
+          type: 'image',
+          alt: `${details.channelName} media`,
+        });
+      } else if (mime.startsWith('video/') || hasVideoAttr || hasAnimatedAttr) {
+        if (hasDownloadableDocThumb(doc, videoCover)) {
+          mediaItems.push({
+            id: `tg-mt-v-${msgId}`,
+            url: `/api/telegram/mtproto-media?channel=${encodeURIComponent(cleanChannel)}&msgId=${msgId}&thumb=1`,
+            type: 'image',
+            alt: `${details.channelName} video preview`,
+          });
+        } else if (mime.startsWith('video/') && Number(doc.size || 0) <= 15 * 1024 * 1024) {
+          mediaItems.push({
+            id: `tg-mt-vs-${msgId}`,
+            url: `/api/telegram/mtproto-media?channel=${encodeURIComponent(cleanChannel)}&msgId=${msgId}`,
+            type: 'video',
+            alt: `${details.channelName} video`,
+          });
+        }
+      }
+
+      if (!text) {
+        const audioAttr = attrs.find((attr): attr is Api.DocumentAttributeAudio => attr instanceof Api.DocumentAttributeAudio);
+        const fileAttr = attrs.find((attr): attr is Api.DocumentAttributeFilename => attr instanceof Api.DocumentAttributeFilename);
+        const docLabel = [audioAttr?.performer, audioAttr?.title].filter(Boolean).join(' - ').trim() || fileAttr?.fileName?.trim();
+        if (docLabel) {
+          text = docLabel;
+        }
+      }
+    };
 
     if (msg.media instanceof Api.MessageMediaPhoto) {
       mediaItems.push({
@@ -1684,28 +1796,61 @@ export async function fetchMtprotoOriginalMessages(
       msg.media instanceof Api.MessageMediaDocument &&
       msg.media.document instanceof Api.Document
     ) {
-      const mime = msg.media.document.mimeType || '';
-      const hasVideoAttr = Array.isArray(msg.media.document.attributes)
-        ? msg.media.document.attributes.some((attr) => attr instanceof Api.DocumentAttributeVideo)
-        : false;
-      if (mime.startsWith('image/')) {
+      const videoCover = 'videoCover' in msg.media ? msg.media.videoCover : undefined;
+      appendDocumentMedia(msg.media.document, msg.id, videoCover);
+    } else if (
+      msg.media instanceof Api.MessageMediaWebPage &&
+      msg.media.webpage instanceof Api.WebPage
+    ) {
+      const wp = msg.media.webpage;
+      if (wp.document instanceof Api.Document) {
+        appendDocumentMedia(wp.document, msg.id);
+      } else if (wp.photo instanceof Api.Photo) {
         mediaItems.push({
-          id: `tg-mt-d-${msg.id}`,
+          id: `tg-mt-wp-${msg.id}`,
           url: `/api/telegram/mtproto-media?channel=${encodeURIComponent(cleanChannel)}&msgId=${msg.id}`,
           type: 'image',
-          alt: `${details.channelName} media`,
+          alt: `${details.channelName} link preview`,
         });
-      } else if (
-        (mime.startsWith('video/') || hasVideoAttr) &&
-        Array.isArray(msg.media.document.thumbs) &&
-        msg.media.document.thumbs.length > 0
-      ) {
-        mediaItems.push({
-          id: `tg-mt-v-${msg.id}`,
-          url: `/api/telegram/mtproto-media?channel=${encodeURIComponent(cleanChannel)}&msgId=${msg.id}&thumb=1`,
-          type: 'image',
-          alt: `${details.channelName} video preview`,
-        });
+      }
+      if (!text) {
+        text = [wp.siteName, wp.title, wp.description, wp.url].filter(Boolean).join('\n').trim();
+      }
+    } else if (msg.media instanceof Api.MessageMediaPoll && !text) {
+      const question = msg.media.poll?.question;
+      const questionText =
+        typeof question === 'string'
+          ? question
+          : question && typeof question === 'object' && 'text' in question && typeof question.text === 'string'
+            ? question.text
+            : '';
+      if (questionText.trim()) {
+        text = questionText.trim();
+      }
+    } else if (msg.media instanceof Api.MessageMediaVenue && !text) {
+      text = [msg.media.title, msg.media.address].filter(Boolean).join(' — ').trim();
+    } else if (msg.media instanceof Api.MessageMediaContact && !text) {
+      text = [msg.media.firstName, msg.media.lastName, msg.media.phoneNumber].filter(Boolean).join(' ').trim();
+    } else if (msg.media instanceof Api.MessageMediaPaidMedia) {
+      const extended = Array.isArray(msg.media.extendedMedia) ? msg.media.extendedMedia : [];
+      for (const item of extended) {
+        if (item instanceof Api.MessageExtendedMedia && item.media instanceof Api.MessageMediaPhoto) {
+          mediaItems.push({
+            id: `tg-mt-pm-${msg.id}-${mediaItems.length + 1}`,
+            url: `/api/telegram/mtproto-media?channel=${encodeURIComponent(cleanChannel)}&msgId=${msg.id}`,
+            type: 'image',
+            alt: `${details.channelName} media`,
+          });
+          break;
+        }
+        if (
+          item instanceof Api.MessageExtendedMedia &&
+          item.media instanceof Api.MessageMediaDocument &&
+          item.media.document instanceof Api.Document
+        ) {
+          appendDocumentMedia(item.media.document, msg.id);
+          if (mediaItems.length > 0) break;
+        }
       }
     }
 
@@ -1743,6 +1888,31 @@ export async function fetchMtprotoOriginalMessages(
   }
 }
 
+function pickBestDocumentThumb(doc: Api.Document): Api.TypePhotoSize | null {
+  if (!Array.isArray(doc.thumbs) || doc.thumbs.length === 0) return null;
+  const usable = doc.thumbs.filter((t) => !(t instanceof Api.PhotoPathSize));
+  if (usable.length === 0) return null;
+
+  const weightOf = (t: Api.TypePhotoSize): number => {
+    if (t instanceof Api.PhotoSizeProgressive) {
+      return Math.max(0, ...(t.sizes || [0])) + 100_000;
+    }
+    if (t instanceof Api.PhotoSize) {
+      return (t.size || 0) + 100_000;
+    }
+    if (t instanceof Api.PhotoCachedSize) {
+      return (t.bytes?.length || 0) + 1_000;
+    }
+    if (t instanceof Api.PhotoStrippedSize) {
+      return t.bytes?.length || 1;
+    }
+    return 0;
+  };
+
+  usable.sort((a, b) => weightOf(a) - weightOf(b));
+  return usable[usable.length - 1] ?? null;
+}
+
 export async function downloadMtprotoMessageMedia(
   channelUsername: string,
   msgId: number,
@@ -1759,19 +1929,90 @@ export async function downloadMtprotoMessageMedia(
   if (!client) return null;
 
   const cleanChannel = channelUsername.replace(/^@+/, '').trim();
-  const entity = await client.getEntity(cleanChannel);
-  const messages = await client.getMessages(entity, { ids: [msgId] });
+  const entity = await resolveChannelEntityCached(client, cleanChannel);
+  const messages = await withTimeout(
+    client.getMessages(entity, { ids: [msgId] }),
+    6_000,
+    'getMediaMessage'
+  );
   const msg = messages[0];
   if (!(msg instanceof Api.Message) || !msg.media) return null;
 
-  const downloaded = thumbOnly
-    ? await client.downloadMedia(msg, { thumb: 0 })
-    : await client.downloadMedia(msg, {});
+  let downloaded: string | Buffer | undefined;
+  let contentType = 'image/jpeg';
+
+  const media = msg.media;
+  if (thumbOnly) {
+    if (media instanceof Api.MessageMediaPhoto) {
+      downloaded = await withTimeout(client.downloadMedia(msg, {}), 7_500, 'downloadPhoto');
+    } else if (media instanceof Api.MessageMediaDocument) {
+      const videoCover = 'videoCover' in media ? media.videoCover : undefined;
+      if (videoCover instanceof Api.Photo) {
+        downloaded = await withTimeout(
+          client.downloadMedia(new Api.MessageMediaPhoto({ photo: videoCover }), {}),
+          7_500,
+          'downloadVideoCover'
+        );
+      } else if (media.document instanceof Api.Document) {
+        if ((media.document.mimeType || '').startsWith('image/')) {
+          contentType = media.document.mimeType || 'image/jpeg';
+          downloaded = await withTimeout(
+            client.downloadMedia(msg, {}),
+            7_500,
+            'downloadImageDoc'
+          );
+        } else {
+          const pickedThumb = pickBestDocumentThumb(media.document);
+          if (!pickedThumb) {
+            return null;
+          }
+          downloaded = await withTimeout(
+            client.downloadMedia(msg, { thumb: pickedThumb }),
+            7_500,
+            'downloadDocThumb'
+          );
+        }
+      }
+    } else if (media instanceof Api.MessageMediaWebPage && media.webpage instanceof Api.WebPage) {
+      if (media.webpage.photo instanceof Api.Photo) {
+        downloaded = await withTimeout(
+          client.downloadMedia(new Api.MessageMediaPhoto({ photo: media.webpage.photo }), {}),
+          7_500,
+          'downloadWebPagePhoto'
+        );
+      } else if (media.webpage.document instanceof Api.Document) {
+        const pickedThumb = pickBestDocumentThumb(media.webpage.document);
+        if (!pickedThumb) {
+          return null;
+        }
+        downloaded = await withTimeout(
+          client.downloadMedia(
+            new Api.MessageMediaDocument({ document: media.webpage.document }),
+            { thumb: pickedThumb }
+          ),
+          7_500,
+          'downloadWebPageThumb'
+        );
+      }
+    } else {
+      return null;
+    }
+  } else {
+    if (media instanceof Api.MessageMediaDocument && media.document instanceof Api.Document) {
+      if (Number(media.document.size || 0) > 15 * 1024 * 1024) {
+        return null;
+      }
+      if (media.document.mimeType) {
+        contentType = media.document.mimeType;
+      }
+    }
+    downloaded = await withTimeout(client.downloadMedia(msg, {}), 7_500, 'downloadMedia');
+  }
+
   if (!downloaded) return null;
   const buffer = Buffer.isBuffer(downloaded) ? downloaded : Buffer.from(downloaded);
   if (buffer.length === 0) return null;
 
-  const contentType = 'image/jpeg';
   setMediaCache(cacheKey, buffer, contentType);
   return { buffer, contentType };
 }
@@ -1924,11 +2165,19 @@ export async function downloadMtprotoProfilePhoto(
 
   const entity =
     target === 'me'
-      ? await client.getMe()
-      : await client.getEntity(target.replace(/^@+/, '').trim());
+      ? await withTimeout(client.getMe(), 6_000, 'getMe')
+      : await withTimeout(
+          client.getEntity(target.replace(/^@+/, '').trim()),
+          6_000,
+          'getProfileEntity'
+        );
   if (!entity) return null;
 
-  const downloaded = await client.downloadProfilePhoto(entity, { isBig: true });
+  const downloaded = await withTimeout(
+    client.downloadProfilePhoto(entity, { isBig: true }),
+    7_500,
+    'downloadProfilePhoto'
+  );
   if (!downloaded) return null;
   const buffer = Buffer.isBuffer(downloaded) ? downloaded : Buffer.from(downloaded);
   if (buffer.length === 0) return null;

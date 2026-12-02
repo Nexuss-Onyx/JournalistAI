@@ -283,11 +283,13 @@ export function parseTelegramChannelHtml(
 export interface IncomingPostCursor {
   afterMessageId?: number | null;
   sinceMs?: number | null;
+  backfillLimit?: number | null;
 }
 
 export function normalizeIncomingPollCursor(
   afterMessageIdRaw: unknown,
-  sinceMsRaw: unknown
+  sinceMsRaw: unknown,
+  backfillLimitRaw?: unknown
 ): IncomingPostCursor {
   let afterMessageId: number | null = null;
   if (typeof afterMessageIdRaw === 'number' && Number.isFinite(afterMessageIdRaw) && afterMessageIdRaw >= 0) {
@@ -309,7 +311,19 @@ export function normalizeIncomingPollCursor(
     }
   }
 
-  return { afterMessageId, sinceMs };
+  let backfillLimit: number | null = null;
+  if (typeof backfillLimitRaw === 'number' && Number.isFinite(backfillLimitRaw) && backfillLimitRaw > 0) {
+    backfillLimit = Math.min(25, Math.floor(backfillLimitRaw));
+  } else if (typeof backfillLimitRaw === 'string' && backfillLimitRaw.trim()) {
+    const parsed = Number.parseInt(backfillLimitRaw.trim(), 10);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      backfillLimit = Math.min(25, parsed);
+    }
+  }
+
+  return backfillLimit !== null
+    ? { afterMessageId, sinceMs, backfillLimit }
+    : { afterMessageId, sinceMs };
 }
 
 export function filterIncomingPostsSinceAdded(
@@ -318,6 +332,16 @@ export function filterIncomingPostsSinceAdded(
 ): PulledTelegramPost[] {
   if (!cursor) return posts;
 
+  const applyBackfillLimit = (list: PulledTelegramPost[]): PulledTelegramPost[] => {
+    const rawLimit = cursor.backfillLimit;
+    if (typeof rawLimit === 'number' && Number.isFinite(rawLimit) && rawLimit > 0) {
+      const limit = Math.floor(rawLimit);
+      if (list.length <= limit) return list;
+      return [...list].sort((a, b) => b.messageId - a.messageId).slice(0, limit);
+    }
+    return list;
+  };
+
   const hasAfterMessageId =
     typeof cursor.afterMessageId === 'number' &&
     Number.isFinite(cursor.afterMessageId) &&
@@ -325,7 +349,7 @@ export function filterIncomingPostsSinceAdded(
 
   if (hasAfterMessageId) {
     const cutoffId = cursor.afterMessageId as number;
-    return posts.filter((post) => post.messageId > cutoffId);
+    return applyBackfillLimit(posts.filter((post) => post.messageId > cutoffId));
   }
 
   const hasSinceMs =
@@ -336,10 +360,10 @@ export function filterIncomingPostsSinceAdded(
   if (hasSinceMs) {
     // Telegram message dates have 1-second resolution; floor cutoff to the start of that second
     const cutoffSecMs = Math.floor((cursor.sinceMs as number) / 1000) * 1000;
-    return posts.filter((post) => post.postedAtMs >= cutoffSecMs);
+    return applyBackfillLimit(posts.filter((post) => post.postedAtMs >= cutoffSecMs));
   }
 
-  return posts;
+  return applyBackfillLimit(posts);
 }
 
 export function pulledPostToNewsPost(
@@ -616,10 +640,22 @@ export function computeInitialChannelBaseline(
   return Math.max(0, cleanLatest - cleanBackfill);
 }
 
+export function hasDeletedPostsForChannel(
+  channelHandle: string,
+  deletedPostIds: string[]
+): boolean {
+  const cleanHandle = channelHandle.replace(/^@+/, '').trim().toLowerCase();
+  return (
+    cleanHandle.length > 0 &&
+    deletedPostIds.some((id) => id.startsWith(`tg-${cleanHandle}-`))
+  );
+}
+
 /**
- * Computes the cursor to use during an explicit Refresh action. If a tracked channel
- * currently has zero posts in the feed and no deleted-post tombstones, widens the
- * cursor window to backfill up to `backfillCount` recent posts instead of staying empty.
+ * Computes the cursor to use during polling or an explicit Refresh action. If a tracked channel
+ * currently has zero posts in the feed and no deleted-post tombstones, widens the cursor window
+ * (`afterMessageId: 0` with `backfillLimit`) so the newest readable posts are recovered even when
+ * recent message IDs contain gaps, service messages, or unreadable media posts.
  */
 export function computeManualRefreshCursor(params: {
   channel: Pick<TelegramChannel, 'id' | 'handle' | 'baselineMessageId' | 'addedAt'>;
@@ -627,7 +663,6 @@ export function computeManualRefreshCursor(params: {
   deletedPostIds: string[];
   backfillCount?: number;
 }): IncomingPostCursor {
-  const cleanHandle = params.channel.handle.replace(/^@+/, '').trim().toLowerCase();
   const baseline =
     typeof params.channel.baselineMessageId === 'number' &&
     Number.isFinite(params.channel.baselineMessageId) &&
@@ -641,24 +676,18 @@ export function computeManualRefreshCursor(params: {
       ? Math.floor(params.channel.addedAt)
       : null;
 
-  const hasDeletedForChannel =
-    cleanHandle.length > 0 &&
-    params.deletedPostIds.some((id) => id.startsWith(`tg-${cleanHandle}-`));
+  const hasDeletedForChannel = hasDeletedPostsForChannel(
+    params.channel.handle,
+    params.deletedPostIds
+  );
 
   if (params.channelPostsCount === 0 && !hasDeletedForChannel) {
-    if (baseline !== null && baseline > 0) {
-      const backfill = Math.max(1, Math.floor(params.backfillCount ?? 5));
-      return {
-        afterMessageId: Math.max(0, baseline - backfill),
-        sinceMs,
-      };
-    }
-    if (baseline === null) {
-      return {
-        afterMessageId: 0,
-        sinceMs,
-      };
-    }
+    const backfill = Math.max(1, Math.floor(params.backfillCount ?? 5));
+    return {
+      afterMessageId: 0,
+      sinceMs,
+      backfillLimit: backfill,
+    };
   }
 
   return {

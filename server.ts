@@ -230,8 +230,8 @@ async function processPulledPostsForFeed(
       maxPosts: 25,
       maxTranslateCount: 12,
       concurrency: 3,
-      perPostTimeoutMs: 8_000,
-      batchBudgetMs: options?.batchBudgetMs ?? (process.env.VERCEL ? 12_000 : 18_000),
+      perPostTimeoutMs: 6_000,
+      batchBudgetMs: options?.batchBudgetMs ?? (process.env.VERCEL ? 8_000 : 18_000),
     }
   );
 }
@@ -1567,13 +1567,14 @@ function parseChannelCursorList(rawCursors: unknown): Map<string, IncomingPostCu
       channel?: unknown;
       afterMessageId?: unknown;
       sinceMs?: unknown;
+      backfillLimit?: unknown;
     };
     if (typeof entry.channel !== 'string') continue;
     const [normalized] = normalizeChannelHandles([entry.channel], 1);
     if (!normalized) continue;
     cursorMap.set(
       normalized,
-      normalizeIncomingPollCursor(entry.afterMessageId, entry.sinceMs)
+      normalizeIncomingPollCursor(entry.afterMessageId, entry.sinceMs, entry.backfillLimit)
     );
   }
   return cursorMap;
@@ -1600,7 +1601,7 @@ const handleCronRefresh: express.RequestHandler = async (req, res) => {
       20
     );
 
-    const sharedBatchBudgetMs = process.env.VERCEL ? 10_000 : 16_000;
+    const sharedBatchBudgetMs = process.env.VERCEL ? 7_500 : 16_000;
     const results =
       targets.length > 0
         ? await Promise.all(
@@ -1654,7 +1655,7 @@ app.post('/api/telegram/refresh', async (req, res) => {
       20
     );
 
-    const sharedBatchBudgetMs = process.env.VERCEL ? 11_000 : 18_000;
+    const sharedBatchBudgetMs = process.env.VERCEL ? 7_500 : 18_000;
     const results =
       targets.length > 0
         ? await Promise.all(
@@ -1723,7 +1724,8 @@ app.get('/api/telegram/poll', async (req, res) => {
     await syncSharedStateFromRemote(req, res);
     const cursor = normalizeIncomingPollCursor(
       req.query.afterMessageId,
-      req.query.sinceMs
+      req.query.sinceMs,
+      req.query.backfillLimit ?? req.query.backfill
     );
     const bypassCache = req.query.refresh === '1' || req.query.force === '1';
     const payload = await fetchSingleChannelPoll(cleanChannel, cursor, {
@@ -1786,16 +1788,23 @@ app.post('/api/telegram/check', async (req, res) => {
   let verified = false;
   let isPublicChannel = false;
   let latestMessageId: number | null = null;
+  let mtprotoConnected = false;
   const checkedAt = Date.now();
 
   try {
     await syncSharedStateFromRemote(req, res);
-    const mtRes = await fetchMtprotoOriginalMessages(username, 3).catch(() => null);
+    const mtRes = await fetchMtprotoOriginalMessages(username, 5).catch(() => null);
+    mtprotoConnected =
+      Boolean(mtRes) ||
+      getMtprotoStatusSnapshot().connected ||
+      (await getMtprotoStatus()
+        .then((s) => s.connected)
+        .catch(() => false));
     if (mtRes) {
       resolvedName = mtRes.channelName;
       verified = mtRes.verified;
       isPublicChannel = true;
-      latestMessageId = mtRes.latestMessageId ?? 0;
+      latestMessageId = mtRes.posts[0]?.messageId ?? mtRes.latestMessageId ?? 0;
     } else {
       const [previewRes, infoRes] = await Promise.all([
         fetch(`https://t.me/s/${username.toLowerCase()}`, {
@@ -1824,7 +1833,7 @@ app.post('/api/telegram/check', async (req, res) => {
           resolvedName = parsed.channelName;
           verified = parsed.verified;
           isPublicChannel = true;
-          latestMessageId = parsed.latestMessageId ?? 0;
+          latestMessageId = parsed.posts[0]?.messageId ?? parsed.latestMessageId ?? 0;
         }
       }
 
@@ -1847,7 +1856,6 @@ app.post('/api/telegram/check', async (req, res) => {
     }
   }
 
-  const mtprotoConnected = getMtprotoStatusSnapshot().connected;
   const warning = !isPublicChannel
     ? mtprotoConnected
       ? 'Could not read this channel via MTProto or public preview. Check the handle and your channel membership.'
