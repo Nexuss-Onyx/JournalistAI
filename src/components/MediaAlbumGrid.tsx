@@ -89,7 +89,20 @@ export function MediaAlbumGrid({
               src={item.url}
               alt={item.alt || `Media ${index + 1}`}
               referrerPolicy="no-referrer"
-              onError={() => markFailed(item.id)}
+              onError={(e) => {
+                const target = e.currentTarget;
+                const currentSrc = target.getAttribute('src') || '';
+                if (!currentSrc.includes('retry=1')) {
+                  const sep = currentSrc.includes('?') ? '&' : '?';
+                  target.setAttribute('src', `${currentSrc}${sep}retry=1&t=${Date.now()}`);
+                } else if (!currentSrc.includes('retry=2')) {
+                  const cleanBase = currentSrc.split('&retry=')[0].split('?retry=')[0];
+                  const sep = cleanBase.includes('?') ? '&' : '?';
+                  target.setAttribute('src', `${cleanBase}${sep}retry=2&t=${Date.now()}`);
+                } else {
+                  markFailed(item.id);
+                }
+              }}
               className="w-full h-full object-cover grayscale contrast-110 group-hover:scale-[1.015] transition-transform duration-200"
             />
           </button>
