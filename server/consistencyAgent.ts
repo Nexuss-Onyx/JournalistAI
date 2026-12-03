@@ -70,6 +70,7 @@ export interface ConsistencyVerdictResult {
   matchedOriginals: MatchedMemoryOriginal[];
   confirmationStage: number;
   usedFallback?: boolean;
+  fallbackKind?: 'empty_memory' | 'fast_duplicate' | 'ai_unavailable' | 'ai_paused';
   aiWarning?: GeminiPoolStatus;
 }
 
@@ -324,6 +325,7 @@ export async function runConsistencyVerdictAgent(params: {
       ],
       confirmationStage: 0,
       usedFallback: true,
+      fallbackKind: 'fast_duplicate',
     };
   }
 
@@ -342,6 +344,7 @@ export async function runConsistencyVerdictAgent(params: {
       matchedOriginals: [],
       confirmationStage: 1,
       usedFallback: true,
+      fallbackKind: 'empty_memory',
     };
   }
 
@@ -361,7 +364,17 @@ export async function runConsistencyVerdictAgent(params: {
     now,
   });
 
-  const topMatchedOriginals = rankedMatches.map(({ memory, score }) => ({
+  const topMatchedIds = new Set(rankedMatches.map((r) => r.memory.id));
+  const recentFill =
+    rankedMatches.length < 6
+      ? [...weekMemories]
+          .filter((m) => !topMatchedIds.has(m.id))
+          .sort((a, b) => b.createdAt - a.createdAt)
+          .slice(0, 6 - rankedMatches.length)
+          .map((memory) => ({ memory, score: 0 }))
+      : [];
+
+  const topMatchedOriginals = [...rankedMatches, ...recentFill].map(({ memory, score }) => ({
     id: memory.id,
     score,
     ageHours: Math.max(0, Math.round((now - memory.createdAt) / 3_600_000)),
@@ -401,6 +414,7 @@ export async function runConsistencyVerdictAgent(params: {
       matchedOriginals: [],
       confirmationStage: 1,
       usedFallback: true,
+      fallbackKind: params.pool.isPaused() ? 'ai_paused' : 'ai_unavailable',
       aiWarning: params.pool.getStatus(),
     };
   }
@@ -410,10 +424,11 @@ export async function runConsistencyVerdictAgent(params: {
 
   const userPrompt = [
     'INCOMING POST FOR CONSISTENCY & DEDUPLICATION VERDICT (DO NOT MODIFY POST TEXT):',
+    'Note: Incoming post may be RAW SOURCE ORIGINAL (English, Russian, Arabic, Spanish, Amharic, or mixed) evaluated BEFORE Translation. Compare claims, entities, and primary journalist/outlet cross-lingually against weekly memories.',
     `Channel: ${candidateChannel}${params.candidate.channelName ? ` (${params.candidate.channelName})` : ''}`,
     `Source kind: ${params.candidate.sourceKind || 'other'}`,
     `Story key: ${fallbackStoryKey}`,
-    `Primary journalist/outlet attribution (reportedBy): ${candidateSources.length > 0 ? candidateSources.join(', ') : '(unattributed)'}`,
+    `Primary journalist/outlet attribution (reportedBy): ${candidateSources.length > 0 ? candidateSources.join(', ') : '(extract from raw incoming text if named)'}`,
     params.candidate.memorySummary
       ? `Agent 1 Memory Summary:\n${params.candidate.memorySummary}`
       : null,
@@ -461,6 +476,12 @@ export async function runConsistencyVerdictAgent(params: {
         description:
           'True ONLY if this post is a brand-new official announcement/signature/match result that transitions a rumor to official fact.',
       },
+      detectedReportedBy: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description:
+          'Primary journalist(s) or outlet(s) cited in the incoming post (e.g. ["Fabrizio Romano"], ["David Ornstein"], ["Sky Sports"]). Empty array if unattributed.',
+      },
       polisherDirective: {
         type: Type.STRING,
         description:
@@ -476,6 +497,7 @@ export async function runConsistencyVerdictAgent(params: {
       'matchedMemoryIds',
       'targetStoryThreadId',
       'isOfficialMilestone',
+      'detectedReportedBy',
       'polisherDirective',
       'reason',
     ],
@@ -519,8 +541,18 @@ export async function runConsistencyVerdictAgent(params: {
       matchedMemoryIds?: unknown;
       targetStoryThreadId?: string;
       isOfficialMilestone?: boolean;
+      detectedReportedBy?: unknown;
       polisherDirective?: string;
       reason?: string;
+    };
+
+    const detectedSources = normalizeSourceList(parsed.detectedReportedBy);
+    const mergedCandidate: ConsistencyCandidateInput = {
+      ...params.candidate,
+      reportedBy: normalizeSourceList([
+        ...(params.candidate.reportedBy ?? []),
+        ...detectedSources,
+      ]),
     };
 
     const rawVerdict = normalizeVerdict(parsed.verdict);
@@ -543,7 +575,7 @@ export async function runConsistencyVerdictAgent(params: {
       targetStoryThreadId: parsed.targetStoryThreadId,
       isOfficialMilestone: Boolean(parsed.isOfficialMilestone),
       matchedMemories: effectiveMatches,
-      candidate: params.candidate,
+      candidate: mergedCandidate,
       fallbackStoryKey,
     });
 
@@ -585,6 +617,7 @@ export async function runConsistencyVerdictAgent(params: {
       matchedOriginals: [],
       confirmationStage: 1,
       usedFallback: true,
+      fallbackKind: result.status.paused ? 'ai_paused' : 'ai_unavailable',
       aiWarning: result.status,
     };
   }

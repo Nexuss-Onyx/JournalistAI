@@ -128,8 +128,20 @@ test('runConsistencyVerdictAgent catches cross-channel verbatim duplicate withou
 
   assert.equal(result.accepted, false);
   assert.equal(result.verdict, 'reject_duplicate');
+  assert.equal(result.fallbackKind, 'fast_duplicate');
   assert.equal(result.matchedOriginals.length, 1);
   assert.equal(result.matchedOriginals[0].originalText, mem.originalText);
+
+  const emptyResult = await runConsistencyVerdictAgent({
+    pool,
+    memories: [],
+    candidate: {
+      channelHandle: '@tg_mufc',
+      originalText: 'Brand new transfer update.',
+    },
+  });
+  assert.equal(emptyResult.accepted, true);
+  assert.equal(emptyResult.fallbackKind, 'empty_memory');
 });
 
 test('buildDefaultPolisherDirective formats confirm_with_new_detail clearly', () => {

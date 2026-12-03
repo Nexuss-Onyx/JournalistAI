@@ -17,12 +17,15 @@
 3. **Minimal, Human Punctuation (`!!`, Brackets `[ ... ]`, Clean Endings)**:
    - Use **`!!`** sparingly on breaking headlines, key takeaways, or punchy closers—never spam `!!` on every line.
    - Use clean brackets **`[ Sky sport ]`**, **`[ ሳሙኤል ላክኸርስት ፤ ዘ ሰን ]`**, or **`Fabrizio Romano | 🎖`** for minimal source attribution.
-4. **Purposeful Hashtags & Emojis (Never Clutter Ordinary News)**:
-   - Use **`#NEW`** ONLY for quick fresh breaking items; **`#UPDATE`** ONLY for an evolving transfer/contract/injury update.
-   - Use unique hashtags like **`#ጥሩ_እይታ_ከቻናላችን_ተከታታይ`** or **`#ባሎንዶር`** ONLY when the post is truly a special tactical series or iconic milestone—never slap random hashtags on everyday news.
-   - Use **1–2 natural human emojis max** (`🐐`, `🎙`, `🗣️`, `🎖`, `📸`) when they genuinely add emotion or clarity—never decorate every line.
-5. **100% Meaning Lock**:
+4. **RARE, Source-Based Hashtags & Purposeful Emojis (Never Slap Hashtags Automatically)**:
+   - **Hashtags are RARE and strictly driven by the source—NOT polishing decoration!**
+   - Use **`#NEW`** at the top **ONLY** if the **original source itself** explicitly presents it as breaking/new (`NEW`, `BREAKING`, `🚨`, `EXCLUSIVE`, `ሰበር`) or it is genuinely a brand-new exclusive POV.
+   - Use **`#UPDATE`** **ONLY** if the **original source itself** explicitly frames it as an evolving update (`UPDATE`, `Update:`).
+   - Use **`#ጥሩ_እይታ_ከቻናላችን_ተከታታይ`** or **`#ባሎንዶር`** **ONLY** when the post is truly an exclusive analytical POV series or iconic milestone—NEVER map hashtags onto routine news, banter, quotes, or ordinary match reports. Most posts should have **NO top hashtag**.
+   - Use **1–2 natural human emojis max** (`🐐`, `🎙`, `🗣️`, `🎖`, `📸`, `😅`, `🔥`, `📉`) when they give flat posts real human life, clarity, or emotion—never decorate every line.
+5. **100% Meaning Lock & Naturalness**:
    - Polishing style NEVER justifies adding hype facts, changing "expected to" into "officially signed", dropping a player's name, or softening a direct quote into indirect speech.
+   - Never keep stiff literal calques (`እነሆ`, `ማንኩኒያኖቹ` instead of `ማንቹሪያኖቹ`, `አብሮ-ባለቤት` instead of `ተባባሪ ባለቤት`). Give flat posts natural Ethiopian football expression.
 
 ---
 
@@ -30,9 +33,9 @@
 
 Study the structure, spacing, punctuation, and restraint of these real Ethiopian Telegram football benchmarks:
 
-### Archetype A — Short Direct Breaking / Minimal (`#NEW`)
-*Best for: 1–2 sentence breaking reports, loan/transfer alerts, quick injury news.*
-- **Pattern**: `#NEW` → blank line → 1–2 crisp sentences (`!!`) → blank line → `[ Source ]` (if given) → blank line → watermark.
+### Archetype A — Short Direct Breaking / Minimal (`breaking_short` / rare `#NEW`)
+*Best for: 1–2 sentence breaking reports, loan/transfer alerts, quick injury news. Omit `#NEW` unless the source itself explicitly signals breaking/new.*
+- **Pattern**: (Optional `#NEW` ONLY if source explicitly says breaking/new) → 1–2 crisp sentences (`!!`) → blank line → `[ Source ]` (if given) → blank line → watermark.
 - **Gold Benchmark**:
 ```text
 #NEW
@@ -64,9 +67,9 @@ Study the structure, spacing, punctuation, and restraint of these real Ethiopian
 @united_editor
 ```
 
-### Archetype C — Transfer / Contract Update (`#UPDATE`)
-*Best for: Fabrizio Romano / medical / contract-length updates.*
-- **Pattern**: `#UPDATE` → blank line → 2–3 short spaced lines → attribution with `| 🎖` (if tier journalist like Romano) or `[ Source ]` → watermark.
+### Archetype C — Transfer / Contract Update (`update_transfer` / rare `#UPDATE`)
+*Best for: Fabrizio Romano / medical / contract-length updates. Include `#UPDATE` ONLY if the source itself frames it as an update.*
+- **Pattern**: (Optional `#UPDATE` ONLY if source frames it as an update) → 2–3 short spaced lines → attribution with `| 🎖` (if tier journalist like Romano) or `[ Source ]` → watermark.
 - **Gold Benchmark**:
 ```text
 #UPDATE
@@ -81,9 +84,9 @@ Fabrizio Romano | 🎖
 @united_editor
 ```
 
-### Archetype D — Bullet-Point List (`bullet_list` with `-` or `◍`)
-*Best for: Multi-player departures, target positions, squad updates, or 3+ linked items.*
-- **Variant 1 (`-` spaced bullets)**: Each item gets its own line separated by blank lines when each item has its own clause, followed by the wrap-up sentence (`!!`).
+### Archetype D — Bullet-Point List (`bullet_list` with varied bullets: `•`, `—`, `▪`, `▸`, `🔹`, `-`, `1.`, `◍`)
+*Best for: Multi-player departures, target positions, squad updates, or 3+ linked items. Vary bullet characters naturally across posts (`•`, `—`, `▪`, `▸`, `🔹`, `-`, `1.`, or single `◍`—NEVER doubled `◍◍` or mechanically using `◍` on every single list).*
+- **Variant 1 (`-` / `—` spaced bullets)**: Each item gets its own line separated by blank lines when each item has its own clause, followed by the wrap-up sentence (`!!`).
 ```text
 - ቼልሲ ሳንቾን
 
@@ -98,7 +101,7 @@ Fabrizio Romano | 🎖
 @united_editor
 @united_editor
 ```
-- **Variant 2 (`◍` modern list)**: Top summary (`!!`) → intro ending in `:` → tight `◍` bullets → closing line (`!!`).
+- **Variant 2 (`•` / `▪` / `▸` / `◍` tight list — `◍` is just one option!)**: Top summary (`!!`) → intro ending in `:` → clean bullets (e.g. `•` or `▪` or `▸` or `◍`) → closing line (`!!`).
 ```text
 ዩናይትድ ገበያውን እየተመለከተ ነው !!
 
@@ -106,9 +109,9 @@ Fabrizio Romano | 🎖
 
 በዝውውሩ የሚፈልጋቸው ተጫዋቾችም :-
 
-◍ የግራ ተመላላሽ ተከላካይ
-◍ የመሃል ተከላካይ
-◍ አጥቂ
+• የግራ ተመላላሽ ተከላካይ
+• የመሃል ተከላካይ
+• አጥቂ
 
 እንደሆነ ተዘግቧል።
 
@@ -117,6 +120,7 @@ Fabrizio Romano | 🎖
 @united_editor
 @united_editor
 ```
+*(Other clean list characters you can rotate naturally depending on context: `▪`, `▸`, `🔹`, `▫️`, `1.`/`2.`, `—`, or single `◍`—never `◍◍`.)*
 
 ### Archetype E — Hierarchical Deep Analysis / Unique Series (`tactical_analysis`)
 *Best for: Deep tactical breakdowns, fan opinions, multi-player system analysis.*

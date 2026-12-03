@@ -59,6 +59,10 @@ import {
 import { runPublisherAgent } from './server/agentTools.js';
 import { runFinalJournalistAgent } from './server/journalistAgent.js';
 import {
+  applyDeterministicCoherenceFixes,
+  runCoherenceAuditAgent,
+} from './server/coherenceAgent.js';
+import {
   runConsistencyVerdictAgent,
   type PolisherMode,
 } from './server/consistencyAgent.js';
@@ -77,6 +81,7 @@ import {
   processPulledPostsWithBudget,
   type TranslationMemoryMetadata,
 } from './server/feedProcessor.js';
+import { processUpcomingPostsPipeline } from './server/editorialPipeline.js';
 import {
   cancelTelegramAuthFlow,
   disconnectIdleMtprotoClient,
@@ -189,8 +194,10 @@ const processedPostCache = createBoundedTranslationCache<CachedTranslationEntry>
 const inFlightTranslations = new Map<string, Promise<EditorialTranslationResult>>();
 
 async function translatePostWithEditorialSkill(
-  rawSource: string
+  rawSource: string,
+  options?: { skipCoherenceAudit?: boolean }
 ): Promise<EditorialTranslationResult> {
+  const skipCoherenceAudit = Boolean(options?.skipCoherenceAudit);
   const trimmed = rawSource.trim();
   if (!trimmed) {
     return { amharicText: '', englishText: '', isEnglishSource: true };
@@ -213,21 +220,23 @@ async function translatePostWithEditorialSkill(
     };
   }
 
-  const cached = processedPostCache.get(trimmed);
-  if (cached) {
-    if (cached.rejected) {
+  if (!skipCoherenceAudit) {
+    const cached = processedPostCache.get(trimmed);
+    if (cached) {
+      if (cached.rejected) {
+        return {
+          amharicText: null,
+          rejected: true,
+          rejectReason: cached.rejectReason || 'Pure advertisement or non-news post ignored.',
+        };
+      }
       return {
-        amharicText: null,
-        rejected: true,
-        rejectReason: cached.rejectReason || 'Pure advertisement or non-news post ignored.',
+        amharicText: cached.amharicText,
+        englishText: cached.englishText,
+        isEnglishSource: cached.isEnglishSource,
+        memory: cached.memory,
       };
     }
-    return {
-      amharicText: cached.amharicText,
-      englishText: cached.englishText,
-      isEnglishSource: cached.isEnglishSource,
-      memory: cached.memory,
-    };
   }
 
   const pool = getSyncedGeminiPool();
@@ -252,7 +261,8 @@ async function translatePostWithEditorialSkill(
     };
   }
 
-  const cacheKey = normalizeTextCacheKey(trimmed);
+  const baseKey = normalizeTextCacheKey(trimmed);
+  const cacheKey = skipCoherenceAudit ? `${baseKey}::stage2` : baseKey;
   const existingTask = inFlightTranslations.get(cacheKey);
   if (existingTask) {
     return existingTask;
@@ -490,7 +500,7 @@ async function translatePostWithEditorialSkill(
         amharicText?: string;
       };
       const cleanedAmharic = turn2.amharicText
-        ? sanitizeProcessedAmharic(turn2.amharicText)
+        ? applyDeterministicCoherenceFixes(turn2.amharicText)
         : '';
       if (!cleanedAmharic) {
         throw new Error('Translation response was empty.');
@@ -506,19 +516,51 @@ async function translatePostWithEditorialSkill(
     });
 
     if (result.ok && result.value) {
-      processedPostCache.set(trimmed, result.value);
       if (result.value.rejected) {
+        processedPostCache.set(trimmed, result.value);
         return {
           amharicText: null,
           rejected: true,
           rejectReason: result.value.rejectReason,
         };
       }
-      return {
+
+      if (skipCoherenceAudit) {
+        return {
+          amharicText: result.value.amharicText,
+          englishText: result.value.englishText,
+          isEnglishSource: result.value.isEnglishSource,
+          memory: result.value.memory,
+        };
+      }
+
+      // Stage 3: Isolated Amharic Grammar, Coherence & Naturalness Auditor
+      const coherencePass = await runCoherenceAuditAgent({
+        pool,
         amharicText: result.value.amharicText,
+        sourceText: cleanedSource,
         englishText: result.value.englishText,
-        isEnglishSource: result.value.isEnglishSource,
-        memory: result.value.memory,
+        preserveFormatting: false,
+      });
+
+      if (coherencePass.aiWarning?.paused) {
+        syncAiPauseToWorkspace(coherencePass.aiWarning);
+      }
+
+      const finalEntry: CachedTranslationEntry = {
+        ...result.value,
+        amharicText:
+          coherencePass.ok && coherencePass.auditedAmharic
+            ? coherencePass.auditedAmharic
+            : result.value.amharicText,
+      };
+
+      processedPostCache.set(trimmed, finalEntry);
+      return {
+        amharicText: finalEntry.amharicText,
+        englishText: finalEntry.englishText,
+        isEnglishSource: finalEntry.isEnglishSource,
+        memory: finalEntry.memory,
       };
     }
 
@@ -554,8 +596,8 @@ async function processPulledPostsForFeed(
       maxPosts: 25,
       maxTranslateCount: 10,
       concurrency: 1,
-      perPostTimeoutMs: 25_000,
-      batchBudgetMs: options?.batchBudgetMs ?? (process.env.VERCEL ? 25_000 : 55_000),
+      perPostTimeoutMs: process.env.VERCEL ? 25_000 : 45_000,
+      batchBudgetMs: options?.batchBudgetMs ?? (process.env.VERCEL ? 25_000 : 80_000),
       shouldAbortBatch: () => getSyncedGeminiPool().isPaused(),
     }
   );
@@ -662,7 +704,7 @@ function ensureWatcherRunning() {
 }
 
 const app = express();
-app.use(express.json({ limit: '8mb' }));
+app.use(express.json({ limit: '25mb' }));
 
 app.get('/api/health', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
@@ -1991,110 +2033,117 @@ async function fetchSingleChannelPoll(
     }
   }
 
-  const newlyProcessedRaw =
-    untranslatedPosts.length > 0
-      ? await processPulledPostsForFeed(untranslatedPosts, {
-          batchBudgetMs: options?.batchBudgetMs,
-        })
-      : [];
-
-  // Isolated Agent 2 (Consistency, Weekly Memory & Cross-Channel Deduplication Gate)
+  // Upcoming untranslated posts ONLY pass into JournalistAI strictly AFTER running:
+  // raw source original -> Redundancy Verdict Agent (if approved) -> Translate/Transliterate Agent
+  // -> Amharic Grammar, Coherence & Naturalness Auditor -> Final Polisher Agent -> Post to JournalistAI
   let consistencyRejectedCount = 0;
+  let adOrEmptyRejectedCount = 0;
+  let haltedForPauseOrError = false;
   const newlyAccepted: PulledTelegramPost[] = [];
+  const activeWatermark =
+    sharedWorkspaceState.publisherConfig.targetChannel.trim() || DEFAULT_TARGET_CHANNEL;
 
-  if (newlyProcessedRaw.length > 0) {
+  if (untranslatedPosts.length > 0) {
     await withMemoryVerdictLock(async () => {
-      for (const item of newlyProcessedRaw) {
-        const enriched = item as PulledTelegramPost & {
-          _memory?: TranslationMemoryMetadata;
-        };
-        const memMeta = enriched._memory;
-        const rawOrig = (enriched.originalText ?? enriched.text ?? '').trim();
-        const amhBody = (enriched.processedText ?? enriched.text ?? '').trim();
+      const pipelineOutcome = await processUpcomingPostsPipeline({
+        rawPosts: untranslatedPosts,
+        options: {
+          maxPosts: 25,
+          maxProcessCount: 8,
+          perPostTimeoutMs: process.env.VERCEL ? 25_000 : 65_000,
+          batchBudgetMs: options?.batchBudgetMs ?? (process.env.VERCEL ? 25_000 : 120_000),
+          requireAiCompletion: true,
+          shouldAbortBatch: () => getSyncedGeminiPool().isPaused(),
+          isPureAdOrEmptyFn: (text, mediaCount) => isPureAdOrEmptyPost(text, mediaCount),
+        },
+        checkRedundancy: async (post) => {
+          const verdict = await runConsistencyVerdictAgent({
+            pool,
+            memories: storyMemories,
+            candidate: {
+              postId: post.id,
+              channelHandle: post.channelHandle,
+              channelName: post.channelName,
+              messageId: post.messageId,
+              originalText: post.text.trim(),
+              excludeMemoryIds: [post.id],
+            },
+          });
+          if (verdict.aiWarning?.paused) {
+            syncAiPauseToWorkspace(verdict.aiWarning);
+          }
+          return verdict;
+        },
+        translatePost: async (rawOriginal) =>
+          translatePostWithEditorialSkill(rawOriginal, { skipCoherenceAudit: true }),
+        auditCoherence: async ({ amharicText, sourceText, englishText }) => {
+          const audited = await runCoherenceAuditAgent({
+            pool,
+            amharicText,
+            sourceText,
+            englishText,
+            preserveFormatting: false,
+          });
+          if (audited.aiWarning?.paused) {
+            syncAiPauseToWorkspace(audited.aiWarning);
+          }
+          return audited;
+        },
+        polishFinal: async ({ amharicText, sourceText, verdict }) => {
+          const polished = await runFinalJournalistAgent({
+            pool,
+            amharicText,
+            sourceText,
+            watermarkHandle: activeWatermark,
+            polisherMode: verdict.polisherMode,
+            polisherDirective: verdict.polisherDirective,
+            skipCoherenceAudit: true,
+          });
+          if (polished.aiWarning?.paused) {
+            syncAiPauseToWorkspace(polished.aiWarning);
+          }
+          return polished;
+        },
+        onPostAccepted: ({ post, verdict, memory, englishText, polishedAmharic }) => {
+          const memId = post.memoryId || `mem-${post.id}`;
+          const reportedSources = memory?.reportedBy ?? [];
+          const rawOrig = (post.originalText ?? '').trim();
+          storyMemories = recordStoryMemory(storyMemories, {
+            id: memId,
+            postId: post.id,
+            storyKey: verdict.storyKey,
+            storyThreadId: verdict.storyThreadId,
+            createdAt: post.postedAtMs || Date.now(),
+            channelHandle: normalizeChannelKey(post.channelHandle),
+            channelName: post.channelName,
+            messageId: post.messageId,
+            summary:
+              memory?.summary ||
+              englishText?.slice(0, 320) ||
+              rawOrig.slice(0, 320),
+            entities: memory?.entities ?? [],
+            claims: memory?.claims ?? [],
+            reportedBy: reportedSources,
+            sourceKind: memory ? normalizeMemorySourceKind(memory.sourceKind) : 'other',
+            confirmationCount: verdict.confirmationStage || 1,
+            confirmedSources: reportedSources,
+            originalText: rawOrig || polishedAmharic,
+            englishText,
+            amharicText: polishedAmharic,
+            publishedToChannel: false,
+          });
+          persistStoryMemories();
+        },
+      });
 
-        if (!rawOrig && !amhBody) {
-          newlyAccepted.push(item);
-          continue;
-        }
-
-        const verdict = await runConsistencyVerdictAgent({
-          pool,
-          memories: storyMemories,
-          candidate: {
-            postId: enriched.id,
-            channelHandle: enriched.channelHandle,
-            channelName: enriched.channelName,
-            messageId: enriched.messageId,
-            originalText: rawOrig || amhBody,
-            englishText: enriched.englishText,
-            amharicText: amhBody,
-            memorySummary: memMeta?.summary,
-            entities: memMeta?.entities,
-            claims: memMeta?.claims,
-            reportedBy: memMeta?.reportedBy,
-            sourceKind: memMeta
-              ? normalizeMemorySourceKind(memMeta.sourceKind)
-              : 'other',
-            storyKey: memMeta?.storyKey,
-            excludeMemoryIds: [enriched.id],
-          },
-        });
-
-        if (verdict.aiWarning?.paused) {
-          syncAiPauseToWorkspace(verdict.aiWarning);
-        }
-
-        if (!verdict.accepted) {
-          consistencyRejectedCount += 1;
-          continue;
-        }
-
-        const memId = `mem-${enriched.id}`;
-        const reportedSources = memMeta?.reportedBy ?? [];
-        storyMemories = recordStoryMemory(storyMemories, {
-          id: memId,
-          postId: enriched.id,
-          storyKey: verdict.storyKey,
-          storyThreadId: verdict.storyThreadId,
-          createdAt: enriched.postedAtMs || Date.now(),
-          channelHandle: normalizeChannelKey(enriched.channelHandle),
-          channelName: enriched.channelName,
-          messageId: enriched.messageId,
-          summary:
-            memMeta?.summary ||
-            enriched.englishText?.slice(0, 320) ||
-            rawOrig.slice(0, 320),
-          entities: memMeta?.entities ?? [],
-          claims: memMeta?.claims ?? [],
-          reportedBy: reportedSources,
-          sourceKind: memMeta
-            ? normalizeMemorySourceKind(memMeta.sourceKind)
-            : 'other',
-          confirmationCount: verdict.confirmationStage || 1,
-          confirmedSources: reportedSources,
-          originalText: rawOrig || amhBody,
-          englishText: enriched.englishText,
-          amharicText: amhBody,
-          publishedToChannel: false,
-        });
-
-        const { _memory: _omitted, ...cleanItem } = enriched;
-        newlyAccepted.push({
-          ...cleanItem,
-          editorialVerdict: verdict.verdict,
-          polisherMode: verdict.polisherMode,
-          ...(verdict.polisherDirective
-            ? { polisherDirective: verdict.polisherDirective }
-            : {}),
-          storyThreadId: verdict.storyThreadId,
-          memoryId: memId,
-        });
-      }
-      persistStoryMemories();
+      newlyAccepted.push(...pipelineOutcome.posts);
+      consistencyRejectedCount = pipelineOutcome.consistencyRejectedCount;
+      adOrEmptyRejectedCount = pipelineOutcome.adOrEmptyRejectedCount;
+      haltedForPauseOrError = pipelineOutcome.haltedForPauseOrError;
     });
   }
 
-  // Strict guarantee: unprocessed posts must NEVER land in returned results.
+  // Strict guarantee: unprocessed or unpolished posts must NEVER land in returned results.
   const combinedPosts = [...reusedPosts, ...newlyAccepted]
     .filter((p) =>
       p.text.trim() === ''
@@ -2103,11 +2152,9 @@ async function fetchSingleChannelPoll(
     )
     .sort((a, b) => b.messageId - a.messageId);
 
-  const adOrEmptyRejectedCount = Math.max(
-    0,
-    untranslatedPosts.length - newlyProcessedRaw.length
-  );
-  const totalRejectedCount = consistencyRejectedCount + (pool.isPaused() ? 0 : adOrEmptyRejectedCount);
+  const totalRejectedCount =
+    consistencyRejectedCount +
+    (pool.isPaused() || haltedForPauseOrError ? 0 : adOrEmptyRejectedCount);
 
   const nextStatus = pool.getStatus();
   if (nextStatus.paused) {
@@ -2883,7 +2930,9 @@ app.post('/api/ai/adjust', async (req, res) => {
       revisedAmharic?: string;
       editorNote?: string;
     };
-    const cleaned = parsed.revisedAmharic ? sanitizeProcessedAmharic(parsed.revisedAmharic) : '';
+    const cleaned = parsed.revisedAmharic
+      ? applyDeterministicCoherenceFixes(parsed.revisedAmharic)
+      : '';
     if (!cleaned) {
       throw new Error('AI adjustment response was empty.');
     }
@@ -2900,11 +2949,25 @@ app.post('/api/ai/adjust', async (req, res) => {
   }
 
   if (result.ok && result.value) {
+    const hasWatermark = /@united_editor\s*$/i.test(result.value.revisedAmharic);
+    const audited = await runCoherenceAuditAgent({
+      pool,
+      amharicText: result.value.revisedAmharic,
+      sourceText,
+      englishText: result.value.englishDraft,
+      preserveFormatting: hasWatermark,
+      watermarkHandle: hasWatermark ? DEFAULT_TARGET_CHANNEL : undefined,
+    });
+    if (audited.aiWarning?.paused) {
+      syncAiPauseToWorkspace(audited.aiWarning);
+    }
+
     res.json({
-      revisedAmharic: result.value.revisedAmharic,
+      revisedAmharic:
+        audited.ok && audited.auditedAmharic ? audited.auditedAmharic : result.value.revisedAmharic,
       englishDraft: result.value.englishDraft || undefined,
       editorNote: result.value.editorNote,
-      aiWarning: result.status,
+      aiWarning: audited.aiWarning ?? result.status,
     });
     return;
   }
@@ -2913,6 +2976,42 @@ app.post('/api/ai/adjust', async (req, res) => {
     error: result.error || 'AI adjustment failed.',
     aiWarning: result.status,
   });
+});
+
+app.post('/api/ai/coherence-audit', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const amharicText = typeof req.body?.amharicText === 'string' ? req.body.amharicText : '';
+  const sourceText = typeof req.body?.sourceText === 'string' ? req.body.sourceText : '';
+  const englishText = typeof req.body?.englishText === 'string' ? req.body.englishText : '';
+  const preserveFormatting = Boolean(req.body?.preserveFormatting);
+  const watermarkHandle =
+    typeof req.body?.watermarkHandle === 'string' ? req.body.watermarkHandle : undefined;
+
+  if (!amharicText.trim()) {
+    res.status(400).json({ ok: false, error: 'Amharic post text is required for audit.' });
+    return;
+  }
+
+  const pool = getSyncedGeminiPool();
+  const audited = await runCoherenceAuditAgent({
+    pool,
+    amharicText,
+    sourceText,
+    englishText,
+    preserveFormatting,
+    watermarkHandle,
+  });
+
+  if (audited.aiWarning?.paused) {
+    syncAiPauseToWorkspace(audited.aiWarning);
+  }
+
+  if (!audited.ok) {
+    res.status(400).json({ ok: false, error: audited.error || 'Could not audit Amharic text.' });
+    return;
+  }
+
+  res.json(audited);
 });
 
 app.post('/api/ai/journalist-polish', async (req, res) => {
@@ -3564,14 +3663,22 @@ app.post('/api/ai/agent', async (req, res) => {
 
   // Execute autonomous channel publish ONLY when autonomousPostEnabled === true
   if (decision.tool === 'publish_post' && autonomousPostEnabled && targetChannel) {
-    const polished = await runFinalJournalistAgent({
-      pool,
-      amharicText: decision.amharicText,
-      sourceText,
-      watermarkHandle: targetChannel || DEFAULT_TARGET_CHANNEL,
-      polisherMode: effectiveMode,
-      polisherDirective: effectiveDirective,
-    });
+    const alreadyPolished = Boolean(req.body?.alreadyPolished);
+    const polished = alreadyPolished
+      ? {
+          ok: true,
+          polishedText: decision.amharicText,
+          usedFallback: false,
+          aiWarning: decision.aiWarning,
+        }
+      : await runFinalJournalistAgent({
+          pool,
+          amharicText: decision.amharicText,
+          sourceText,
+          watermarkHandle: targetChannel || DEFAULT_TARGET_CHANNEL,
+          polisherMode: effectiveMode,
+          polisherDirective: effectiveDirective,
+        });
     if (polished.aiWarning?.paused) {
       syncAiPauseToWorkspace(polished.aiWarning);
     }

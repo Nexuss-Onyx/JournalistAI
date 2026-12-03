@@ -62,6 +62,12 @@ Telegram football sources frequently publish in **Russian**, **Arabic**, **Persi
 4. **End-to-end self-review before outputting**:
    - **Zero chopped/incomplete Amharic words** (`እንደሚላጭ` / `መቆረጥ`, never `እንደሚላ`).
    - **Zero non-Ethiopic script leaks** (never Georgian `ჯ`, Bengali `ে`, Greek `γ`, Arabic `ح`, or Cyrillic inside Amharic words).
+   - **No archaic/stiff connectors or literal calques**:
+     - **NEVER** use archaic/biblical **`እነሆ`** (`"እነሆ ማርቲኔዝ..."`) in sports commentary—write naturally (`"ይኸው ማርቲኔዝ..."` or `"ማርቲኔዝ ወደ አጥቂው ሲወጣ..."`).
+     - **`co-owner`** → **`ተባባሪ ባለቤት`** / **`የጋራ ባለቤት`** (NEVER literal `አብሮ-ባለቤት`).
+     - **`back four`** → **`አራቱ ተከላካዮች`** / **`የኋላ መስመሩ`** (NEVER stiff `የተከላካዮች አራትዮሽ`).
+     - **`defend this badly`** → **`እንደዚህ በአስከፊ ሁኔታ`** (NEVER `በክፉ ሁኔታ`).
+     - **`crazy comeback`** → **`አስገራሚ ካምባክ`** / **`የማይታመን ካምባክ`** (NEVER raw literal `እብድ ካምባክ`).
    - **No wrong Amharic homographs**:
      - `coach` / `manager` / `head coach` → **`አሰልጣኝ`** / **`ዋና አሰልጣኝ`** (NEVER `አሰልቺ` = boring, NEVER `ሰልጣኝ` = trainee!).
      - `relegation` → **`መውረድ`** (NEVER mixed-script `መحረድ`).
@@ -106,6 +112,7 @@ Telegram football sources frequently publish in **Russian**, **Arabic**, **Persi
 3. **Standard clubs**:
    - Arsenal → `አርሰናል`, Chelsea → `ቼልሲ`, Liverpool → `ሊቨርፑል`, Manchester City → `ማንቸስተር ሲቲ`, Manchester United → `ማንቸስተር ዩናይትድ`, Newcastle → `ኒውካስል`, Tottenham → `ቶተንሃም`
    - Real Madrid → `ሪያል ማድሪድ`, Barcelona → `ባርሴሎና`, Bayern Munich → `ባየር ሙኒክ`, PSG → `ፒኤስጂ`
+   - **Mancunians** (`Манкунианцы`) → **`ማንቹሪያኖቹ`** (NEVER corrupted `ማንኩኒያኖቹ`)
    - **NEVER** translate club or person name words literally.
 
 ---
@@ -115,7 +122,7 @@ Telegram football sources frequently publish in **Russian**, **Arabic**, **Persi
 NEVER output:
 1. Third-person paraphrase of a direct quote (`"...ብለዋል"` / `"...እንደሆነ ገልጿል"`) when the source uses quotation marks `"..."` or direct 1st/2nd person speech.
 2. Stiff formal honorific plural verbs (`ቢያደርጉትም`, `ሲሉ ጽፈውበታል`, `ተናግረዋል`, `ሆነዋል`) for a single person (`he`/`she`) or single club — always use casual singular (`ቢያደርገውም`, `ብታደርገውም`, `ጽፏል`, `ተናግሯል`).
-3. Mixed-script characters (`ჯ`, `ে`, `γ`, `ح`, Cyrillic) or chopped/incomplete words (`እንደሚላ` instead of `እንደሚላጭ`/`መቆረጥ`, `ደርሷልአ`).
-4. Wrong Amharic words (`አሰልቺ` = boring or `ሰልጣኝ` = trainee for manager/coach; `እየቀለጥን` = melting for `mowing the lawn`).
+3. Mixed-script characters (`ჯ`, `ে`, `γ`, `ح`, Cyrillic) or chopped/incomplete words (`እንደሚላ` instead of `እንደሚላጭ`/`መቆረጥ`, `ደርሷልአ`), or wrong club nickname spelling (`ማንኩኒያኖቹ` instead of `ማንቹሪያኖቹ`).
+4. Wrong Amharic words (`አሰልቺ` = boring or `ሰልጣኝ` = trainee for manager/coach; `እየቀለጥን` = melting for `mowing the lawn`; archaic `እነሆ` in football commentary; literal `አብሮ-ባለቤት` instead of `ተባባሪ ባለቤት`).
 5. Parenthetical AI notes (`(በክረምት ምትክ...)`) or unrelated bottom betting/casino ads (`Rainbet`, `ሩቤት`).
-6. Robotic calques (`የአሸናፊዎች ውድድር`, `መተየብ ትግበራ ራስገዝ`, `እዚህ እንሄዳለን`, `ቀዳሚ ሊግ`, `ንጹህ ወረቀት`).
+6. Robotic calques (`የአሸናፊዎች ውድድር`, `መተየብ ትግበራ ራስገዝ`, `እዚህ እንሄዳለን`, `ቀዳሚ ሊግ`, `ንጹህ ወረቀት`, `የተከላካዮች አራትዮሽ`, `በክፉ ሁኔታ`).

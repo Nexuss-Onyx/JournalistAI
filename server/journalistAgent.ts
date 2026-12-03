@@ -12,6 +12,10 @@ import {
   sanitizeProcessedAmharic,
 } from './prompts.js';
 import type { PolisherMode } from './consistencyAgent.js';
+import {
+  applyDeterministicCoherenceFixes,
+  runCoherenceAuditAgent,
+} from './coherenceAgent.js';
 
 export type JournalistArchetype =
   | 'breaking_short'
@@ -71,7 +75,7 @@ export function formatDeterministicHumanPost(
   rawAmharic: string,
   watermarkHandle = '@united_editor'
 ): string {
-  const cleaned = sanitizeProcessedAmharic(rawAmharic);
+  const cleaned = applyDeterministicCoherenceFixes(rawAmharic);
   if (!cleaned) return '';
 
   const paragraphs = cleaned.split(/\n{2,}/);
@@ -117,6 +121,7 @@ export async function runFinalJournalistAgent(params: {
   watermarkHandle?: string;
   polisherMode?: PolisherMode;
   polisherDirective?: string;
+  skipCoherenceAudit?: boolean;
 }): Promise<FinalJournalistResult> {
   const inputAmharic = sanitizeProcessedAmharic(params.amharicText || '');
   const sourceText = (params.sourceText || '').trim();
@@ -154,7 +159,7 @@ export async function runFinalJournalistAgent(params: {
     '1. Preserve 100% of facts, numbers, player/coach/club/journalist names, direct quotes, and exact meaning—ZERO invented facts and ZERO omitted clauses.',
     '2. Choose the best Telegram archetype for this story (breaking_short, summary_headline, update_transfer, bullet_list, tactical_analysis, milestone_emoji, match_report, or quote_spotlight).',
     '3. Apply clean Enter / blank-line (\\n\\n) spacing between distinct beats or bullet points so it reads effortlessly on Telegram mobile.',
-    '4. Use double exclamation (!!) minimally (max 1-2 places on headline or closer), hashtags ONLY when appropriate (#NEW, #UPDATE, or truly unique/special series/milestone posts), and bracketed/minimal source credit ONLY if a source exists in the input.',
+    '4. Use double exclamation (!!) minimally (max 1-2 places on headline or closer). Top hashtags (#NEW, #UPDATE, #ጥሩ_እይታ_ከቻናላችን_ተከታታይ) are RARE and allowed ONLY when the source text itself explicitly signals breaking/new/update/exclusive POV—NEVER slap them routinely. Vary clean list bullets (•, —, ▪, ▸, 🔹, -, 1., or single ◍ — NEVER ◍◍). Give flat short posts natural life & 1-2 restrained emojis without inventing facts, and NEVER use እነሆ, ማንኩኒያኖቹ (always ማንቹሪያኖቹ), or አብሮ-ባለቤት (always ተባባሪ ባለቤት).',
     '5. Strip any old foreign channel handles at the bottom and finish cleanly with a blank line + double watermark.',
     params.polisherMode && params.polisherMode !== 'standard' && params.polisherMode !== 'none'
       ? `UPSTREAM CONSISTENCY AGENT DIRECTIVE (Mode: ${params.polisherMode}):\n${
@@ -266,12 +271,41 @@ export async function runFinalJournalistAgent(params: {
     };
   }
 
+  if (params.skipCoherenceAudit) {
+    const safePolished = applyDeterministicCoherenceFixes(result.value.polishedText, {
+      preserveFormatting: true,
+      watermarkHandle: handle,
+    });
+    return {
+      ok: true,
+      polishedText: safePolished || result.value.polishedText,
+      archetype: result.value.archetype,
+      editSummary: result.value.editSummary,
+      usedFallback: false,
+      aiWarning: result.status,
+    };
+  }
+
+  const audited = await runCoherenceAuditAgent({
+    pool: params.pool,
+    amharicText: result.value.polishedText,
+    sourceText,
+    preserveFormatting: true,
+    watermarkHandle: handle,
+  });
+
+  const finalPolishedText =
+    audited.ok && audited.auditedAmharic ? audited.auditedAmharic : result.value.polishedText;
+
   return {
     ok: true,
-    polishedText: result.value.polishedText,
+    polishedText: finalPolishedText,
     archetype: result.value.archetype,
-    editSummary: result.value.editSummary,
+    editSummary:
+      audited.issuesFixed.length > 0
+        ? `${result.value.editSummary} (Coherence audit: ${audited.auditSummary})`
+        : result.value.editSummary,
     usedFallback: false,
-    aiWarning: result.status,
+    aiWarning: audited.aiWarning ?? result.status,
   };
 }

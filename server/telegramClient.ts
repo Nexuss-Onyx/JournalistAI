@@ -1884,29 +1884,39 @@ export async function fetchMtprotoOriginalMessages(
     });
   }
 
-  // Collapse consecutive posts with the same non-empty mediaGroupId into a single post with a combined media album
+  // Merge ALL messages with the same non-empty mediaGroupId into a single album post (works for 2-10+ item albums)
+  const chronologicalPosts = [...posts].sort((a, b) => a.messageId - b.messageId);
+  const groupedAlbums = new Map<string, PulledTelegramPost>();
   const mergedPosts: PulledTelegramPost[] = [];
-  for (const post of posts) {
-    const last = mergedPosts[mergedPosts.length - 1];
-    const firstMedia = post.mediaItems?.[0];
-    const lastMedia = last?.mediaItems?.[0];
-    const groupA = firstMedia?.mediaGroupId;
-    const groupB = lastMedia?.mediaGroupId;
 
-    if (groupA && groupB && groupA === groupB && Math.abs(post.messageId - last.messageId) <= 1) {
-      // Merge media items into last post and preserve longest non-empty text
-      const existingIds = new Set(last.mediaItems.map((m) => m.id));
-      const newItems = post.mediaItems.filter((m) => !existingIds.has(m.id));
-      last.mediaItems = [...last.mediaItems, ...newItems];
-      if (!last.text.trim() && post.text.trim()) {
-        last.text = post.text;
-      }
-      if (post.messageId > last.messageId) {
-        last.messageId = post.messageId;
-        last.id = post.id;
-      }
-    } else {
+  for (const post of chronologicalPosts) {
+    const groupId = post.mediaItems?.[0]?.mediaGroupId;
+    if (!groupId) {
       mergedPosts.push(post);
+      continue;
+    }
+
+    const existing = groupedAlbums.get(groupId);
+    if (!existing) {
+      groupedAlbums.set(groupId, post);
+      mergedPosts.push(post);
+      continue;
+    }
+
+    const existingIds = new Set(existing.mediaItems.map((m) => m.id));
+    const newItems = post.mediaItems.filter((m) => !existingIds.has(m.id));
+    existing.mediaItems = [...existing.mediaItems, ...newItems];
+    if (!existing.text.trim() && post.text.trim()) {
+      existing.text = post.text;
+    }
+    if (post.text.trim().length > existing.text.trim().length) {
+      existing.text = post.text;
+    }
+    if (post.messageId > existing.messageId) {
+      existing.messageId = post.messageId;
+      existing.id = post.id;
+      existing.postedAtMs = Math.max(existing.postedAtMs, post.postedAtMs);
+      existing.timestamp = post.timestamp;
     }
   }
 
@@ -1982,13 +1992,13 @@ export async function downloadMtprotoMessageMedia(
   const media = msg.media;
   if (thumbOnly) {
     if (media instanceof Api.MessageMediaPhoto) {
-      downloaded = await withTimeout(client.downloadMedia(msg, {}), 7_500, 'downloadPhoto');
+      downloaded = await withTimeout(client.downloadMedia(msg, {}), 10_000, 'downloadPhoto');
     } else if (media instanceof Api.MessageMediaDocument) {
       const videoCover = 'videoCover' in media ? media.videoCover : undefined;
       if (videoCover instanceof Api.Photo) {
         downloaded = await withTimeout(
           client.downloadMedia(new Api.MessageMediaPhoto({ photo: videoCover }), {}),
-          7_500,
+          10_000,
           'downloadVideoCover'
         );
       } else if (media.document instanceof Api.Document) {
@@ -1996,7 +2006,7 @@ export async function downloadMtprotoMessageMedia(
           contentType = media.document.mimeType || 'image/jpeg';
           downloaded = await withTimeout(
             client.downloadMedia(msg, {}),
-            7_500,
+            10_000,
             'downloadImageDoc'
           );
         } else {
@@ -2006,7 +2016,7 @@ export async function downloadMtprotoMessageMedia(
           }
           downloaded = await withTimeout(
             client.downloadMedia(msg, { thumb: pickedThumb }),
-            7_500,
+            10_000,
             'downloadDocThumb'
           );
         }
@@ -2015,7 +2025,7 @@ export async function downloadMtprotoMessageMedia(
       if (media.webpage.photo instanceof Api.Photo) {
         downloaded = await withTimeout(
           client.downloadMedia(new Api.MessageMediaPhoto({ photo: media.webpage.photo }), {}),
-          7_500,
+          10_000,
           'downloadWebPagePhoto'
         );
       } else if (media.webpage.document instanceof Api.Document) {
@@ -2028,7 +2038,7 @@ export async function downloadMtprotoMessageMedia(
             new Api.MessageMediaDocument({ document: media.webpage.document }),
             { thumb: pickedThumb }
           ),
-          7_500,
+          10_000,
           'downloadWebPageThumb'
         );
       }
@@ -2044,7 +2054,7 @@ export async function downloadMtprotoMessageMedia(
         contentType = media.document.mimeType;
       }
     }
-    downloaded = await withTimeout(client.downloadMedia(msg, {}), 7_500, 'downloadMedia');
+    downloaded = await withTimeout(client.downloadMedia(msg, {}), 15_000, 'downloadMedia');
   }
 
   if (!downloaded) return null;

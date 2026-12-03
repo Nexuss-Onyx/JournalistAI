@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   applyBottomWatermark,
   buildAdjustmentSystemInstruction,
+  buildCoherenceAuditorSystemInstruction,
   buildConsistencyVerdictSystemInstruction,
   buildFinalJournalistSystemInstruction,
   buildStage2AmharicSystemInstruction,
@@ -10,6 +11,7 @@ import {
   computeLengthGuidance,
   createBoundedTranslationCache,
   isPureAdOrEmptyPost,
+  loadCoherenceAuditorPrompts,
   loadConsistencyVerdictPrompts,
   loadEditorialPrompts,
   loadFinalJournalistPrompts,
@@ -72,6 +74,20 @@ test('loadConsistencyVerdictPrompts loads consistency system prompt and rigorous
   assert.ok(combined.includes(prompts.skillGuide));
 });
 
+test('loadCoherenceAuditorPrompts loads coherence auditor system prompt and skill rules', () => {
+  const prompts = loadCoherenceAuditorPrompts(true);
+  assert.match(prompts.systemPrompt, /ማንቹሪያኖቹ/);
+  assert.match(prompts.systemPrompt, /ተባባሪ ባለቤት/);
+  assert.match(prompts.systemPrompt, /እነሆ/);
+  assert.match(prompts.skillGuide, /ጄሚ ካራገር/);
+  assert.match(prompts.skillGuide, /አስገራሚ ካምባክ/);
+
+  const combined = buildCoherenceAuditorSystemInstruction(true);
+  assert.ok(combined.includes(prompts.systemPrompt));
+  assert.ok(combined.includes(prompts.skillGuide));
+  assert.match(combined, /Preserve Telegram Formatting Mode/);
+});
+
 test('applyBottomWatermark strips foreign footer handles and appends clean double @united_editor watermark', () => {
   const input = [
     '#NEW',
@@ -124,6 +140,9 @@ test('sanitizeProcessedAmharic eliminates forbidden calques, stray fences, mixed
     'ሳሙኤል ላክኸርስት እና ጄሰን ዊልኮክስ ከዋና አሰልጣኝ ጋር ተነጋገሩ። ፀጉሩን እንደሚላጭ ቃል ገባ።'
   );
   assert.equal(/[\u10A0-\u10FF\u0980-\u09FF\u0370-\u03FF\u0600-\u06FF\u0400-\u04FF]/.test(sanitized), false);
+
+  const nicknameFixed = sanitizeProcessedAmharic('◍◍ ማንኩኒያኖቹ እና አብሮ-ባለቤት');
+  assert.equal(nicknameFixed, '◍ ማንቹሪያኖቹ እና ተባባሪ ባለቤት');
 });
 
 test('stripUnrelatedBottomAds removes betting/casino sponsor lines and keeps real news', () => {

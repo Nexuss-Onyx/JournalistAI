@@ -20,17 +20,22 @@ export interface LoadedConsistencyVerdictPrompts {
   skillGuide: string;
 }
 
+export interface LoadedCoherenceAuditorPrompts {
+  systemPrompt: string;
+  skillGuide: string;
+}
+
 const FALLBACK_SYSTEM_PROMPT =
   'You are a strict bilingual Ethiopian sports translator-journalist. First reject pure ads or empty noise and strip unrelated bottom sponsor lines. Stage 1: translate completely and line by line into natural native football English (resolving all names and idioms accurately in English first). Stage 2: translate ONLY from that clean English into very natural, everyday conversational Ethiopian Amharic—casual simple singular he/she verbs (e.g. ቢያደርገውም / ብታደርገውም, ጽፏል, አለ), NEVER stiff honorific plurals like ቢያደርጉትም—preserving exact meaning, line breaks, and direct 1st/2nd person inside quotes. Always put spaces between first and last names (e.g. ማውሪሲዮ ፖቼቲኖ, ፋብሪዝዮ ሮማኖ, ሳሙኤል ላክኸርስት), never chop or stutter words, and output pure Ethiopic script with zero foreign glyphs.';
 
 const FALLBACK_TRANSLATION_SKILL =
-  'Always transliterate Champions League as ቻምፕየንስ ሊግ (never የአሸናፊዎች ውድድር), Premier League as ፕሪምየር ሊግ, Ballon d Or as ባሎን ዶር, Penalty as ፔናልቲ, Hat-trick as ሃት-ትሪክ, Clean sheet as ክሊን ሺት, Offside as ኦፍሳይድ, VAR as ቫር, and Head coach/Manager as አሰልጣኝ (never አሰልቺ or ሰልጣኝ). Use casual singular he/she verbs instead of formal ቢያደርጉትም honorifics, preserve line-by-line structure, exact direct quotes, and proper spaces between names.';
+  'Always transliterate Champions League as ቻምፕየንስ ሊግ (never የአሸናፊዎች ውድድር), Premier League as ፕሪምየንስ ሊግ, Ballon d Or as ባሎን ዶር, Penalty as ፔናልቲ, Hat-trick as ሃት-ትሪክ, Clean sheet as ክሊን ሺት, Offside as ኦፍሳይድ, VAR as ቫር, and Head coach/Manager as አሰልጣኝ (never አሰልቺ or ሰልጣኝ). Use casual singular he/she verbs instead of formal ቢያደርጉትም honorifics, preserve line-by-line structure, exact direct quotes, and proper spaces between names.';
 
 const FALLBACK_FINAL_JOURNALIST_SYSTEM =
   'You are the Final Senior Ethiopian Sports Journalist & Telegram Channel Editor for @united_editor. Accept an AI-drafted Amharic football post and transform its structure, Enter spacing, hierarchy, minimal double exclamation (!!), clean bracketed attribution, and purposeful hashtag/emoji usage into an authentic human Ethiopian Telegram football post with ZERO meaning change. Always end with a blank line followed by @united_editor\\n@united_editor.';
 
 const FALLBACK_FINAL_JOURNALIST_SKILL =
-  'Use clean \\n\\n blank lines between 1-2 sentence beats so mobile readers never face a wall of text. Pick the right archetype (#NEW minimal, top 1-line summary + !!, #UPDATE + | 🎖, - or ◍ bullet list, #ጥሩ_እይታ analytical hierarchy ONLY for unique posts, dynamic human emoji + minimal hashtag, or airy match report). Never invent or omit facts. End with @united_editor on two stacked lines.';
+  'Use clean \\n\\n blank lines between 1-2 sentence beats so mobile readers never face a wall of text. Pick the right archetype (#NEW minimal, top 1-line summary + !!, #UPDATE + | 🎖, varied bullet list, #ጥሩ_እይታ analytical hierarchy ONLY when justified by the source, dynamic human emoji + rare source-based hashtag, or airy match report). Never invent or omit facts. End with @united_editor on two stacked lines.';
 
 const FALLBACK_CONSISTENCY_VERDICT_SYSTEM =
   'You are the Isolated Weekly Memory, Cross-Channel Deduplication & Consistency Verdict Agent sitting before the Final Journalist Polisher. Inspect the incoming football post against all rolling 7-day weekly memories (with attached originalText for top matches) WITHOUT modifying the post text. Reject cross-channel duplicates and next-day recycled news (reject_duplicate). Link separated coach press-conference or interview statements (link_continuation). On independent source corroboration: 1st source -> approve_new; 2nd distinct trusted source confirming same/similar claim (e.g. Fabrizio -> Ornstein) -> confirm_short (directing Final Polisher to output short confirmation like ኦርኔስቴንም አረጋግጦታል); 2nd source with new details -> confirm_with_new_detail; 3rd/4th/5th+ source repeating same story -> reject_redundant_source.';
@@ -38,9 +43,16 @@ const FALLBACK_CONSISTENCY_VERDICT_SYSTEM =
 const FALLBACK_CONSISTENCY_VERDICT_SKILL =
   'Cross-channel exact/paraphrased duplicates -> reject_duplicate. Same-channel distinct coach quotes -> link_continuation. 2nd independent source confirmation -> confirm_short or confirm_with_new_detail. 3rd+ source echo -> reject_redundant_source.';
 
+const FALLBACK_COHERENCE_AUDITOR_SYSTEM =
+  'You are the Isolated Amharic Sports Grammar, Coherence & Naturalness Auditor Agent. Inspect every Amharic word, spelling, nickname (ማንኩኒያኖቹ -> ማንቹሪያኖቹ, አብሮ-ባለቤት -> ተባባሪ ባለቤት), verb agreement (casual singular he/she instead of stiff ቢያደርጉትም), archaic connectors (eliminate እነሆ), convoluted literal calques, and lifeless flat lines. Rewrite awkward/vague copy-paste phrasing into natural, lively, coherent everyday Ethiopian Amharic with zero invented facts.';
+
+const FALLBACK_COHERENCE_AUDITOR_SKILL =
+  'Fix ማንኩኒያኖቹ -> ማንቹሪያኖቹ, አብሮ-ባለቤት -> ተባባሪ ባለቤት, eliminate እነሆ, replace የተከላካዮች አራትዮሽ -> አራቱ ተከላካዮች and በክፉ ሁኔታ -> በአስከፊ ሁኔታ, replace እብድ ካምባክ -> አስገራሚ ካምባክ, untangle vague calques cleanly, give lifeless posts natural expression with 1-2 fitting emojis, collapse doubled ◍◍ bullets, and ensure top hashtags are strictly source-based.';
+
 let cachedPrompts: LoadedEditorialPrompts | null = null;
 let cachedFinalJournalistPrompts: LoadedFinalJournalistPrompts | null = null;
 let cachedConsistencyVerdictPrompts: LoadedConsistencyVerdictPrompts | null = null;
+let cachedCoherenceAuditorPrompts: LoadedCoherenceAuditorPrompts | null = null;
 
 function resolvePromptFile(fileName: string): string | null {
   const candidates = [
@@ -158,6 +170,33 @@ export function loadConsistencyVerdictPrompts(
 export function buildConsistencyVerdictSystemInstruction(): string {
   const { systemPrompt, skillGuide } = loadConsistencyVerdictPrompts();
   return `${systemPrompt}\n\n---\n\n${skillGuide}`;
+}
+
+export function loadCoherenceAuditorPrompts(
+  forceReload = false
+): LoadedCoherenceAuditorPrompts {
+  if (cachedCoherenceAuditorPrompts && !forceReload) {
+    return cachedCoherenceAuditorPrompts;
+  }
+
+  const systemPrompt =
+    resolvePromptFile('coherence-auditor-system-prompt.md') ||
+    FALLBACK_COHERENCE_AUDITOR_SYSTEM;
+  const skillGuide =
+    resolvePromptFile('coherence-auditor-skill.md') ||
+    FALLBACK_COHERENCE_AUDITOR_SKILL;
+
+  cachedCoherenceAuditorPrompts = { systemPrompt, skillGuide };
+  return cachedCoherenceAuditorPrompts;
+}
+
+export function buildCoherenceAuditorSystemInstruction(preserveFormatting = false): string {
+  const { systemPrompt, skillGuide } = loadCoherenceAuditorPrompts();
+  const base = `${systemPrompt}\n\n---\n\n${skillGuide}`;
+  if (!preserveFormatting) {
+    return base;
+  }
+  return `${base}\n\n---\n\n## Preserve Telegram Formatting Mode\nThis text is already formatted for Telegram. Keep clean \\n\\n paragraph pacing, bracketed source attributions, and stacked bottom watermark handles (e.g., @united_editor) intact while fixing any grammar, nickname/spelling errors (ማንኩኒያኖቹ -> ማንቹሪያኖቹ, አብሮ-ባለቤት -> ተባባሪ ባለቤት), archaic እነሆ connectors, stiff calques, lifeless phrasing, doubled ◍◍ bullets, or ungrounded top hashtags.`;
 }
 
 export function normalizeWatermarkHandle(handle?: string): string {
@@ -308,6 +347,12 @@ export function sanitizeProcessedAmharic(rawOutput: string): string {
     .replace(/[\u10A0-\u10FF]ේሰን\s+ዊልኮክስ/g, 'ጄሰን ዊልኮክስ')
     .replace(/[\u10A0-\u10FF][\u0980-\u09FF]+ን\s+ዊልኮክስ/g, 'ጄሰን ዊልኮክስ')
     .replace(/[\u10A0-\u10FF]ን\s+ቻፕማን/g, 'ጆን ቻፕማን')
+    // Fix corrupted nicknames & literal co-owner calques
+    .replace(/ማንኩኒያኖቹ/g, 'ማንቹሪያኖቹ')
+    .replace(/ማንኩኒያን/g, 'ማንቹሪያን')
+    .replace(/አብሮ[-\s]ባለቤት/g, 'ተባባሪ ባለቤት')
+    // Collapse accidental doubled circular bullets
+    .replace(/◍{2,}/g, '◍')
     // Fix mistranslated "boring" / "trainee" for football coach/manager
     .replace(/\bዋና\s+አሰልቺ\b|ዋና\s+አሰልቺ(?=[።፣\s]|$)/g, 'ዋና አሰልጣኝ')
     .replace(/(^|[\s«"(])አሰልቺ(?=[።፣\s»")]|$)/gm, '$1አሰልጣኝ')
