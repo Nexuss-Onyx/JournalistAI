@@ -103,7 +103,7 @@ export function MediaAlbumGrid({
                   markFailed(item.id);
                 }
               }}
-              className="w-full h-full object-cover grayscale contrast-110 group-hover:scale-[1.015] transition-transform duration-200"
+              className="w-full h-full object-contain group-hover:scale-[1.01] transition-transform duration-200"
             />
           </button>
         )}
@@ -142,13 +142,15 @@ export function MediaAlbumGrid({
     gridContent = renderTile(
       safeItems[0],
       0,
-      compact ? 'w-full aspect-[16/9]' : 'w-full aspect-[16/10] max-h-[380px]'
+      compact
+        ? 'w-full aspect-[16/9]'
+        : 'w-full max-w-xl mx-auto aspect-[16/10] max-h-[320px] sm:max-h-[360px] bg-neutral-900'
     );
   } else if (count === 2) {
     gridContent = (
-      <div className="grid grid-cols-2 gap-[2px]">
+      <div className="grid grid-cols-2 gap-[2px] max-w-2xl mx-auto">
         {safeItems.map((item, idx) =>
-          renderTile(item, idx, compact ? 'aspect-[4/3]' : 'aspect-[4/4]')
+          renderTile(item, idx, compact ? 'aspect-[4/3]' : 'aspect-[4/3] max-h-[280px] bg-neutral-900')
         )}
       </div>
     );
