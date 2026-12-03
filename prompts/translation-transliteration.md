@@ -1,6 +1,6 @@
 # Translation & Football Transliteration Skill Reference
 
-> Referenced by `./system-prompt.md`. Enforces ad/spam rejection, Stage 1 Native English normalization (correcting names/terms first), Stage 2 word-by-word, line-by-line natural everyday Ethiopian Amharic with end-to-end self-review, exact direct speech inside quotes, clean name spacing, and pure Ethiopic output hygiene.
+> Referenced by `./system-prompt.md`. Enforces ad/spam rejection, Stage 1 Native English normalization, Stage 2 isolated English → natural everyday Ethiopian Amharic (casual singular `he`/`she`, no formal `ቢያደርጉትም` honorifics, zero robotic calques), exact direct speech inside quotes, clean name spacing, and pure Ethiopic output hygiene.
 
 ---
 
@@ -17,7 +17,7 @@
 
 Telegram football sources frequently publish in **Russian**, **Arabic**, **Persian/Farsi**, **Spanish**, **French**, **Italian**, **German**, **Portuguese**, or mixed-script posts.
 
-1. **Translate word by word, line by line into natural native football English**:
+1. **Translate line by line into natural, idiomatic native football English**:
    - **Russian football idioms & names**:
      - `Самуэль Лакхерст` / `Сэм Лакхерст` → `Samuel Luckhurst` / `Sam Luckhurst`
      - `Кэтрин Уолш` / `Кэт Уолш` → `Kathryn Walsh` / `Kath Walsh`
@@ -44,18 +44,25 @@ Telegram football sources frequently publish in **Russian**, **Arabic**, **Persi
 
 ---
 
-### Step B — Native English → Natural Native Amharic + End-to-End Polish
+### Step B — Isolated Native English → Natural Everyday Ethiopian Amharic
 
 #### Core Golden Rules
-1. **Word for word, line by line**: Every line and clause in `englishText` MUST appear in the same order and with the same line breaks in `amharicText`. Never skip lines, never condense multiple sentences into a vague summary, and never add parenthetical translator notes.
-2. **Direct speech under quotes stays 100% direct**:
-   - Keep `"..."` and translate **exactly as they talk** (`"እዚህ መቆየት እፈልጋለሁ። ደጋፊዎቻችንን እናምናለን።"`), NEVER switching to 3rd-person (`"እዚህ መቆየት እንደሚፈልግ ተናግሯል"`).
-3. **Very natural everyday Amharic — zero stiffness, zero meaning drift**:
-   - Write crisp, natural Ethiopian Amharic that flows naturally like a real Ethiopian sports journalist—never stiff textbook phrasing, never vague paraphrasing.
-   - Keep the exact intention of every sentence while letting the Amharic phrasing read natively.
-4. **End-to-end self-review before sending**:
-   - Verify **zero non-Ethiopic script leaks** (never Georgian `ჯ`, Bengali `ে`, Greek `γ`, Arabic `ح`, or Cyrillic inside Amharic words).
-   - Verify **no wrong Amharic homographs**:
+1. **Translate from the clean English meaning — NOT stiff word-for-word calques**:
+   - Keep **every line, fact, clause, and line break** in the exact same order, never omitting any detail or adding anything not in the English text.
+   - Express each sentence the way an everyday Ethiopian football fan or journalist naturally says it in Amharic — clear, conversational, and idiomatic — bridging the English→Amharic gap completely.
+   - **Idiom & everyday accuracy**:
+     - Translate English idioms and banter by their **real everyday meaning in Amharic** (e.g., `"mowing the lawn"` = `ሳሩን ማጨድ`, NEVER `ሜዳውን መቅለጥ`; `"trolled"` = `አሾፈ` / `ተሳለቀ` / `ቀለደ`, NEVER stiff `መዘባበቱ ቀጥሎ ነበር`; `"get a haircut"` = `ፀጉሩን መላጨት` / `ፀጉሩን መቆረጥ`, NEVER chopped `እንደሚላ` or misspelled `መላጭት`).
+     - Keep verb endings crisp and grammatically clean (`አስፍሮበታል` / `ጽፏል`, never stray double suffixes like `አስፍሮበታልም`).
+2. **Casual Singular (`he` / `she`) — NO Stiff Respect Plurals (`ቢያደርጉትም`)**:
+   - In everyday Ethiopian sports news, refer to an individual person (`he` / `she`) or a single club with **simple casual singular verbs (`እሱ` / `እሷ`)**, NOT stiff formal honorific plurals (`እርሳቸው`-style `-ኡ` endings).
+   - **REQUIRED casual singular**: `ቢያደርገውም` / `ብታደርገውም`, `ቢያደርግም` / `ብታደርግም`, `አለ` / `አለች`, `ጽፏል` / `ጽፋለች`, `ተናገረ` / `ተናገረች`, `ሆነ` / `ሆኗል`.
+   - **FORBIDDEN stiff honorifics for one person/club**: `ቢያደርጉትም`, `ሲሉ ጽፈውበታል`, `ተናግረዋል`, `ሆነዋል` (only use plural `-ኡ` / `-ዋል` when the English subject is genuinely plural `they` = multiple people).
+3. **Direct speech under quotes stays 100% direct**:
+   - Keep `"..."` (or `«...»`) and translate **naturally as they speak** (`"እዚህ መቆየት እፈልጋለሁ። ደጋፊዎቻችንን እናምናለን።"`), NEVER switching to 3rd-person (`"እዚህ መቆየት እንደሚፈልግ ተናግሯል"`).
+4. **End-to-end self-review before outputting**:
+   - **Zero chopped/incomplete Amharic words** (`እንደሚላጭ` / `መቆረጥ`, never `እንደሚላ`).
+   - **Zero non-Ethiopic script leaks** (never Georgian `ჯ`, Bengali `ে`, Greek `γ`, Arabic `ح`, or Cyrillic inside Amharic words).
+   - **No wrong Amharic homographs**:
      - `coach` / `manager` / `head coach` → **`አሰልጣኝ`** / **`ዋና አሰልጣኝ`** (NEVER `አሰልቺ` = boring, NEVER `ሰልጣኝ` = trainee!).
      - `relegation` → **`መውረድ`** (NEVER mixed-script `መحረድ`).
      - `summer` → **`በጋ`** (`የበጋው የዝውውር መስኮት`); `winter` → **`ክረምት`** (`የክረምቱ የዝውውር መስኮት` or `የጥር የዝውውር መስኮት` if January).
@@ -107,7 +114,8 @@ Telegram football sources frequently publish in **Russian**, **Arabic**, **Persi
 
 NEVER output:
 1. Third-person paraphrase of a direct quote (`"...ብለዋል"` / `"...እንደሆነ ገልጿል"`) when the source uses quotation marks `"..."` or direct 1st/2nd person speech.
-2. Mixed-script characters (`ჯ`, `ে`, `γ`, `ح`, Cyrillic) or stray trailing typos (`ደርሷልአ`).
-3. Wrong Amharic words (`አሰልቺ` = boring or `ሰልጣኝ` = trainee for manager/coach; always use `አሰልጣኝ`).
-4. Parenthetical AI notes (`(በክረምት ምትክ...)`) or unrelated bottom betting/casino ads (`Rainbet`, `ሩቤት`).
-5. Robotic calques (`የአሸናፊዎች ውድድር`, `መተየብ ትግበራ ራስገዝ`, `እዚህ እንሄዳለን`, `ቀዳሚ ሊግ`, `ንጹህ ወረቀት`).
+2. Stiff formal honorific plural verbs (`ቢያደርጉትም`, `ሲሉ ጽፈውበታል`, `ተናግረዋል`, `ሆነዋል`) for a single person (`he`/`she`) or single club — always use casual singular (`ቢያደርገውም`, `ብታደርገውም`, `ጽፏል`, `ተናግሯል`).
+3. Mixed-script characters (`ჯ`, `ে`, `γ`, `ح`, Cyrillic) or chopped/incomplete words (`እንደሚላ` instead of `እንደሚላጭ`/`መቆረጥ`, `ደርሷልአ`).
+4. Wrong Amharic words (`አሰልቺ` = boring or `ሰልጣኝ` = trainee for manager/coach; `እየቀለጥን` = melting for `mowing the lawn`).
+5. Parenthetical AI notes (`(በክረምት ምትክ...)`) or unrelated bottom betting/casino ads (`Rainbet`, `ሩቤት`).
+6. Robotic calques (`የአሸናፊዎች ውድድር`, `መተየብ ትግበራ ራስገዝ`, `እዚህ እንሄዳለን`, `ቀዳሚ ሊግ`, `ንጹህ ወረቀት`).

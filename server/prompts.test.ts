@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildAdjustmentSystemInstruction,
+  buildStage2AmharicSystemInstruction,
   buildTranslationSystemInstruction,
   computeLengthGuidance,
   createBoundedTranslationCache,
@@ -18,6 +19,7 @@ test('loadEditorialPrompts reads system-prompt.md and translation-transliteratio
   assert.match(prompts.translationSkill, /Champions League/);
   assert.match(prompts.translationSkill, /የአሸናፊዎች ውድድር/);
   assert.match(prompts.translationSkill, /መተየብ ትግበራ ራስገዝ/);
+  assert.match(prompts.translationSkill, /ቢያደርገውም/);
 
   const combined = buildTranslationSystemInstruction();
   assert.ok(combined.includes(prompts.systemPrompt));
@@ -25,6 +27,10 @@ test('loadEditorialPrompts reads system-prompt.md and translation-transliteratio
   assert.match(combined, /line by line/i);
   assert.match(combined, /DIRECT SPEECH UNDER QUOTES/i);
   assert.match(combined, /ማውሪሲዮ ፖቼቲኖ/);
+
+  const stage2Prompt = buildStage2AmharicSystemInstruction();
+  assert.match(stage2Prompt, /Stage 2 Execution Mode/);
+  assert.match(stage2Prompt, /ቢያደርጉትም/);
 
   const adjustPrompt = buildAdjustmentSystemInstruction();
   assert.match(adjustPrompt, /Editorial Revision Mode/);
@@ -37,7 +43,7 @@ test('computeLengthGuidance scales tier and preserves line count guidance', () =
   assert.match(computeLengthGuidance('Line 1\nLine 2\nLine 3').guidance, /Preserve all 3 source lines/);
 });
 
-test('sanitizeProcessedAmharic eliminates forbidden calques, stray fences, mixed scripts, and wrong names/coach words', () => {
+test('sanitizeProcessedAmharic eliminates forbidden calques, stray fences, mixed scripts, chopped words, and wrong names/coach words', () => {
   const dirty =
     '```text\nማურিসিዮፖቼቲኖ እና ፋብሪዝዮ ፓብሪዝዮ ሮማኖ በየአሸናፊዎች ውድድር ላይ ተገናኙ። መተየብ ትግበራ ራስገዝ\n```';
   const clean = sanitizeProcessedAmharic(dirty);
@@ -47,11 +53,11 @@ test('sanitizeProcessedAmharic eliminates forbidden calques, stray fences, mixed
   );
 
   const mixedScript =
-    'ሳሙኤል ላክበርስት እና ჯේሰን ዊልኮክስ ከዋና አሰልቺ ጋር ተነጋገሩ። (በክረምት ምትክ በምንጩ መሰረት)\n💧 Rainbet.com Non-KYC crypto casino @rainbetcom';
+    'ሳሙኤል ላክበርስት እና ჯේሰን ዊልኮክስ ከዋና አሰልቺ ጋር ተነጋገሩ። ፀጉሩን እንደሚላ ቃል ገባ። (በክረምት ምትክ በምንጩ መሰረት)\n💧 Rainbet.com Non-KYC crypto casino @rainbetcom';
   const sanitized = sanitizeProcessedAmharic(mixedScript);
   assert.equal(
     sanitized,
-    'ሳሙኤል ላክኸርስት እና ጄሰን ዊልኮክስ ከዋና አሰልጣኝ ጋር ተነጋገሩ።'
+    'ሳሙኤል ላክኸርስት እና ጄሰን ዊልኮክስ ከዋና አሰልጣኝ ጋር ተነጋገሩ። ፀጉሩን እንደሚላጭ ቃል ገባ።'
   );
   assert.equal(/[\u10A0-\u10FF\u0980-\u09FF\u0370-\u03FF\u0600-\u06FF\u0400-\u04FF]/.test(sanitized), false);
 });

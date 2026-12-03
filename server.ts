@@ -33,6 +33,7 @@ import {
 } from './src/utils/publishingLogic.js';
 import {
   buildAdjustmentSystemInstruction,
+  buildStage2AmharicSystemInstruction,
   buildTranslationSystemInstruction,
   computeLengthGuidance,
   createBoundedTranslationCache,
@@ -237,12 +238,12 @@ async function translatePostWithEditorialSkill(
 
   const lengthInfo = computeLengthGuidance(cleanedSource);
   const turn1Prompt = [
-    'TURN 1 — Filter, Strip Unrelated Bottom Ads, & Translate Word-by-Word / Line-by-Line into Native Football English:',
+    'STAGE 1 — Filter, Strip Unrelated Bottom Ads, & Translate Line-by-Line into Clean Native Football English:',
     'Carefully inspect the source post before translating:',
     '1) REJECT (`rejected: true`) if the entire post is a pure advertisement, crypto-casino/betting promo (e.g. Rainbet, Rubet, 1xBet, Melbet), referral spam, channel promotion, or meaningless UI/0-content post.',
-    '2) If it is real sports/football news, strip ONLY unrelated bottom sponsor/betting/casino footers or UI artifacts (`Show more`, `Show less`, `photo`, `post media`) while preserving legitimate news attribution/handles.',
+    '2) If it is real sports/football news, strip ONLY unrelated bottom sponsor/betting/casino footers or UI artifacts (`Show more`, `Show less`, `photo`, `post media`) while preserving legitimate news attribution/handles and opening emojis/labels.',
     '3) Detect `isEnglishSource`: true ONLY if the meaningful news body is already purely in English; false if Russian, Arabic, Persian/Farsi, Spanish, French, Italian, German, Portuguese, or mixed-language.',
-    '4) Translate word by word and line by line into crisp, idiomatic, native football English (`englishText`). Resolve ALL person, journalist, player, coach, and club names accurately into standard English FIRST (e.g., Самуэль Лакхерст -> Samuel Luckhurst, Сэм Лакхерст -> Sam Luckhurst, Кэтрин Уолш -> Kathryn Walsh, Джейсон Уилкокс -> Jason Wilcox, Джон Чепмен -> John Chapman, Джейми Каррагер -> Jamie Carragher, Маурисио Почеттино -> Mauricio Pochettino). Keep every line break and keep direct quotes in exact 1st/2nd person inside "...".',
+    '4) Translate completely and line by line into crisp, idiomatic, native football English (`englishText`). Resolve ALL idioms and ALL person, journalist, player, coach, and club names accurately into standard English FIRST (e.g., Самуэль Лакхерст -> Samuel Luckhurst, Сэм Лакхерст -> Sam Luckhurst, Кэтрин Уолш -> Kathryn Walsh, Джейсон Уилкокс -> Jason Wilcox, Джон Чепмен -> John Chapman, Джейми Каррагер -> Jamie Carragher, Маурисио Почеттино -> Mauricio Pochettino). Keep every line break and keep direct quotes in exact 1st/2nd person inside "...".',
     `Faithfulness & line discipline: ${lengthInfo.guidance}`,
     `\nSource post:\n${cleanedSource}`,
   ].join('\n\n');
@@ -250,7 +251,8 @@ async function translatePostWithEditorialSkill(
   const task = (async (): Promise<EditorialTranslationResult> => {
     const result = await pool.executeWithFallback(async (apiKey, _keyIndex, reportUsage) => {
       const ai = createAiClientForKey(apiKey);
-      const systemInstruction = buildTranslationSystemInstruction();
+      const stage1SystemInstruction = buildTranslationSystemInstruction();
+      const stage2SystemInstruction = buildStage2AmharicSystemInstruction();
 
       const turn1Schema = {
         type: Type.OBJECT,
@@ -276,26 +278,21 @@ async function translatePostWithEditorialSkill(
           englishText: {
             type: Type.STRING,
             description:
-              'Clean, word-by-word, line-by-line native football English translation with accurate English person/club spellings and stripped bottom ads.',
+              'Clean, complete, line-by-line native football English translation with accurate English person/club spellings, natural idioms, and stripped bottom ads.',
           },
         },
         required: ['reasoningNotes', 'rejected', 'rejectReason', 'isEnglishSource', 'englishText'],
       };
 
       let useThinkingConfig = true;
-      let chat = ai.chats.create({
-        model: GEMINI_TEXT_MODEL,
-        config: {
-          systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
-        },
-      });
-
       let turn1Response;
       try {
-        turn1Response = await chat.sendMessage({
-          message: turn1Prompt,
+        turn1Response = await ai.models.generateContent({
+          model: GEMINI_TEXT_MODEL,
+          contents: turn1Prompt,
           config: {
+            systemInstruction: stage1SystemInstruction,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
             responseMimeType: 'application/json',
             responseSchema: turn1Schema,
           },
@@ -305,15 +302,11 @@ async function translatePostWithEditorialSkill(
           throw err;
         }
         useThinkingConfig = false;
-        chat = ai.chats.create({
+        turn1Response = await ai.models.generateContent({
           model: GEMINI_TEXT_MODEL,
+          contents: turn1Prompt,
           config: {
-            systemInstruction,
-          },
-        });
-        turn1Response = await chat.sendMessage({
-          message: turn1Prompt,
-          config: {
+            systemInstruction: stage1SystemInstruction,
             responseMimeType: 'application/json',
             responseSchema: turn1Schema,
           },
@@ -341,17 +334,22 @@ async function translatePostWithEditorialSkill(
         } satisfies CachedTranslationEntry;
       }
 
+      const stage2LengthInfo = computeLengthGuidance(cleanedEnglish);
       const turn2Prompt = [
-        'TURN 2 — Translate Word-by-Word / Line-by-Line from Native English to Polished Native Amharic:',
-        'Now review the verified Native English version you just produced (`englishText`) against the original post intent:',
-        `Verified Native English:\n${cleanedEnglish}`,
-        '1) Translate `englishText` word by word and line by line into VERY NATURAL, everyday Ethiopian Amharic—the way real Ethiopian football journalists and fans speak—never stiff, formal, or vague, while preserving the exact intention, clause order, and line breaks.',
-        '2) Keep direct quoted speech inside `"..."` strictly in 1st/2nd person (`እኔ / እኛ`), never indirect 3rd-person reporting.',
-        '3) Before outputting, carefully self-review every single word:',
+        'STAGE 2 — Translate ONLY this Verified Clean English into Very Natural Everyday Spoken Ethiopian Amharic:',
+        `English text to translate:\n${cleanedEnglish}`,
+        'CRITICAL RULES (READ CAREFULLY BEFORE WRITING):',
+        '1) Translate ONLY from the English text above—do NOT use stiff textbook phrasing or robotic word-for-word calques. Express EVERY line, detail, joke, and nuance naturally the way real Ethiopian football fans and sports journalists actually talk every day, bridging the English-to-Amharic gap completely while preserving exact meaning and line breaks.',
+        '2) CASUAL SINGULAR (`he` / `she`) — NO FORMAL HONORIFICS: For a single person (player, coach, fan, journalist) or single club, use simple casual singular verbs (`ቢያደርገውም` / `ብታደርገውም`, `ጽፏል`, `አለ`, `ቀለደ`, `አጋራ`) — NEVER stiff polite plural honorifics like `ቢያደርጉትም`, `ሲሉ ጽፈውበታል`, `ሆነዋል`, or `ተናግረዋል` unless there are genuinely multiple people (`they`).',
+        '3) DIRECT QUOTES STAY DIRECT: Keep quoted speech inside «...» or "..." strictly in 1st/2nd person (`እኔ / እኛ`), never 3rd-person indirect reporting.',
+        '4) CHECK CONCRETE VERBS & SPELLING (ZERO BROKEN WORDS):',
+        '   - Concrete meanings must match reality: "mowing the lawn" = `ሳሩን ማጨድ` (`ሳሩን በፍጥነት እያጨድን ነው`), NEVER `ሜዳውን እየቀለጥን`!',
+        '   - Complete words with zero dropped letters: `ፀጉሩን እንደሚላጭ` or `ፀጉሩን መቆረጥ`, NEVER broken `እንደሚላ`!',
         '   - Pure Ethiopic script only (ZERO Georgian `ჯ`, Bengali `ে`, Greek `γ`, Arabic `ح`, Cyrillic, or stray trailing characters).',
-        '   - Accurate vocabulary: head coach/manager = `አሰልጣኝ` / `ዋና አሰልጣኝ` (NEVER `አሰልቺ` or `ሰልጣኝ`), relegation = `መውረድ`, summer = `በጋ`, winter = `ክረምት`.',
-        '   - Accurate spaced names: Samuel Luckhurst -> `ሳሙኤል ላክኸርስት`, Sam Luckhurst -> `ሳም ላክኸርስት`, Kathryn Walsh -> `ካትሪን ዎልሽ`, Jason Wilcox -> `ጄሰን ዊልኮክስ`, John Chapman -> `ጆን ቻፕማን`, Jamie Carragher -> `ጄሚ ካራገር`, Mauricio Pochettino -> `ማውሪሲዮ ፖቼቲኖ`.',
-        '   - ZERO parenthetical translator disclaimers, ZERO bottom betting/casino ads, and ZERO robotic calques (`Champions League` -> `ቻምፕየንስ ሊግ`, `Premier League` -> `ፕሪምየር ሊግ`).',
+        '   - `head coach` / `manager` = `አሰልጣኝ` / `ዋና አሰልጣኝ` (NEVER `አሰልቺ` or `ሰልጣኝ`), `relegation` = `መውረድ`, `summer` = `በጋ`, `winter` = `ክረምት`.',
+        '   - Spaced names: `ሳሙኤል ላክኸርስት`, `ሳም ላክኸርስት`, `ካትሪን ዎልሽ`, `ጄሰን ዊልኮክስ`, `ጆን ቻፕማን`, `ጄሚ ካራገር`, `ማውሪሲዮ ፖቼቲኖ`.',
+        '   - ZERO parenthetical translator notes, ZERO bottom ads, and ZERO calques (`Champions League` -> `ቻምፕየንስ ሊግ`, `Premier League` -> `ፕሪምየር ሊግ`).',
+        `Line preservation: ${stage2LengthInfo.guidance}`,
       ].join('\n\n');
 
       const turn2Schema = {
@@ -360,12 +358,12 @@ async function translatePostWithEditorialSkill(
           selfReviewNotes: {
             type: Type.STRING,
             description:
-              'Brief self-audit verifying pure Ethiopic script, spaced names, 1st/2nd-person quotes, and zero ads/calques.',
+              'Brief self-audit verifying casual everyday Ethiopian Amharic flow, simple he/she singular verbs (no formal ቢያደርጉትም), exact English meaning, complete words, spaced names, 1st/2nd-person quotes, and pure Ethiopic script.',
           },
           amharicText: {
             type: Type.STRING,
             description:
-              'Final end-to-end polished, word-by-word, line-by-line natural everyday Ethiopian Amharic translation with pure Ethiopic script and zero ads/glitches.',
+              'Final natural everyday conversational Ethiopian Amharic translation of the English text, preserving exact meaning, line breaks, casual he/she singular verbs, pure Ethiopic script, and zero broken words or calques.',
           },
         },
         required: ['selfReviewNotes', 'amharicText'],
@@ -373,9 +371,12 @@ async function translatePostWithEditorialSkill(
 
       let turn2Response;
       try {
-        turn2Response = await chat.sendMessage({
-          message: turn2Prompt,
+        turn2Response = await ai.models.generateContent({
+          model: GEMINI_TEXT_MODEL,
+          contents: turn2Prompt,
           config: {
+            systemInstruction: stage2SystemInstruction,
+            ...(useThinkingConfig ? { thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } } : {}),
             responseMimeType: 'application/json',
             responseSchema: turn2Schema,
           },
@@ -385,13 +386,11 @@ async function translatePostWithEditorialSkill(
           reportUsage({ extraRequests: 1 });
           throw err;
         }
-        const fallbackChat = ai.chats.create({
+        turn2Response = await ai.models.generateContent({
           model: GEMINI_TEXT_MODEL,
-          config: { systemInstruction },
-        });
-        turn2Response = await fallbackChat.sendMessage({
-          message: `${turn1Prompt}\n\nVerified Native English:\n${cleanedEnglish}\n\n${turn2Prompt}`,
+          contents: turn2Prompt,
           config: {
+            systemInstruction: stage2SystemInstruction,
             responseMimeType: 'application/json',
             responseSchema: turn2Schema,
           },
@@ -2469,7 +2468,7 @@ app.post('/api/ai/adjust', async (req, res) => {
     amharicDraft ? `Current post text:\n${amharicDraft}` : null,
     recentHistory ? `Recent revision thread:\n${recentHistory}` : null,
     `Editor instruction:\n${instruction.trim()}`,
-    `Two-stage editorial pipeline:\n1) Normalize any foreign/mixed parts word for word, line by line to faithful native football English in \`englishDraft\` (preserving line breaks, direct 1st/2nd-person quotes, accurate English names, and stripping unrelated ads).\n2) Output very natural, everyday Ethiopian Amharic in \`revisedAmharic\` following the editor's exact instruction while preserving line structure, direct quoted voice, spaced names (e.g. ማውሪሲዮ ፖቼቲኖ, ሳሙኤል ላክኸርስት, ፋብሪዝዮ ሮማኖ), pure Ethiopic script, and exact football transliterations (Champions League -> ቻምፕየንስ ሊግ, head coach -> አሰልጣኝ, no robotic calques).\n3) Faithfulness rule: ${lengthInfo.guidance}`,
+    `Two-stage editorial pipeline:\n1) Normalize any foreign/mixed parts completely and line by line to faithful native football English in \`englishDraft\` (preserving line breaks, direct 1st/2nd-person quotes, accurate English names, and stripping unrelated ads).\n2) Translate from that English into very natural, everyday spoken Ethiopian Amharic in \`revisedAmharic\` following the editor's exact instruction—using casual simple singular he/she verbs (e.g. ቢያደርገውም / ብታደርገውም, ጽፏል, አለ) rather than stiff honorific plurals like ቢያደርጉትም—while preserving line structure, direct quoted voice, spaced names (e.g. ማውሪሲዮ ፖቼቲኖ, ሳሙኤል ላክኸርስት, ፋብሪዝዮ ሮማኖ), pure Ethiopic script, and exact football transliterations (Champions League -> ቻምፕየንስ ሊግ, head coach -> አሰልጣኝ, no robotic calques).\n3) Faithfulness rule: ${lengthInfo.guidance}`,
   ]
     .filter(Boolean)
     .join('\n\n');

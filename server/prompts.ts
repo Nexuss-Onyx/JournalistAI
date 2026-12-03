@@ -11,10 +11,10 @@ export interface LoadedEditorialPrompts {
 }
 
 const FALLBACK_SYSTEM_PROMPT =
-  'You are a strict bilingual Ethiopian sports translator-journalist. First reject pure ads or empty noise and strip unrelated bottom sponsor lines. Stage 1: translate word by word and line by line into natural native football English (resolving all names accurately in English first). Stage 2: translate from English word by word and line by line into natural, everyday native Amharic preserving exact meaning, line breaks, and direct 1st/2nd person inside quotes—never converting quotes to 3rd-person indirect speech. Always put spaces between first and last names (e.g. ማውሪሲዮ ፖቼቲኖ, ፋብሪዝዮ ሮማኖ, ሳሙኤል ላክኸርስት), never stutter or invent names, and output pure Ethiopic script with zero foreign glyphs.';
+  'You are a strict bilingual Ethiopian sports translator-journalist. First reject pure ads or empty noise and strip unrelated bottom sponsor lines. Stage 1: translate completely and line by line into natural native football English (resolving all names and idioms accurately in English first). Stage 2: translate ONLY from that clean English into very natural, everyday conversational Ethiopian Amharic—casual simple singular he/she verbs (e.g. ቢያደርገውም / ብታደርገውም, ጽፏል, አለ), NEVER stiff honorific plurals like ቢያደርጉትም—preserving exact meaning, line breaks, and direct 1st/2nd person inside quotes. Always put spaces between first and last names (e.g. ማውሪሲዮ ፖቼቲኖ, ፋብሪዝዮ ሮማኖ, ሳሙኤል ላክኸርስት), never chop or stutter words, and output pure Ethiopic script with zero foreign glyphs.';
 
 const FALLBACK_TRANSLATION_SKILL =
-  'Always transliterate Champions League as ቻምፕየንስ ሊግ (never የአሸናፊዎች ውድድር), Premier League as ፕሪምየር ሊግ, Ballon d Or as ባሎን ዶር, Penalty as ፔናልቲ, Hat-trick as ሃት-ትሪክ, Clean sheet as ክሊን ሺት, Offside as ኦፍሳይድ, VAR as ቫር, and Head coach/Manager as አሰልጣኝ (never አሰልቺ or ሰልጣኝ). Preserve line-by-line structure, exact direct quotes, and proper spaces between names.';
+  'Always transliterate Champions League as ቻምፕየንስ ሊግ (never የአሸናፊዎች ውድድር), Premier League as ፕሪምየር ሊግ, Ballon d Or as ባሎን ዶር, Penalty as ፔናልቲ, Hat-trick as ሃት-ትሪክ, Clean sheet as ክሊን ሺት, Offside as ኦፍሳይድ, VAR as ቫር, and Head coach/Manager as አሰልጣኝ (never አሰልቺ or ሰልጣኝ). Use casual singular he/she verbs instead of formal ቢያደርጉትም honorifics, preserve line-by-line structure, exact direct quotes, and proper spaces between names.';
 
 let cachedPrompts: LoadedEditorialPrompts | null = null;
 
@@ -59,18 +59,18 @@ export function computeLengthGuidance(sourceText: string): {
   if (len <= 160) {
     return {
       tier: 'short',
-      guidance: `Source is short (<= 160 chars). ${lineRule} Match the exact brevity, expression, and directness in natural everyday Amharic.`,
+      guidance: `Source is short (<= 160 chars). ${lineRule} Match the exact brevity, expression, and casual directness in natural everyday Amharic.`,
     };
   }
   if (len <= 450) {
     return {
       tier: 'medium',
-      guidance: `Source is medium length (161-450 chars). ${lineRule} Translate every detail faithfully in natural Amharic without summarizing or retransforming meaning.`,
+      guidance: `Source is medium length (161-450 chars). ${lineRule} Convey every single detail naturally in everyday Ethiopian Amharic without summarizing, stiff formality, or altering meaning.`,
     };
   }
   return {
     tier: 'long',
-    guidance: `Source is detailed (> 450 chars). ${lineRule} Translate every sentence, quote, stat, and line completely in natural Amharic with zero omissions or invented context.`,
+    guidance: `Source is detailed (> 450 chars). ${lineRule} Convey every sentence, quote, stat, and line naturally and completely in everyday Amharic with zero omissions or invented context.`,
   };
 }
 
@@ -79,9 +79,14 @@ export function buildTranslationSystemInstruction(): string {
   return `${systemPrompt}\n\n---\n\n${translationSkill}`;
 }
 
+export function buildStage2AmharicSystemInstruction(): string {
+  const base = buildTranslationSystemInstruction();
+  return `${base}\n\n---\n\n## Stage 2 Execution Mode — Clean English → Everyday Spoken Amharic ONLY\n\nTranslate ONLY from the clean Native English text provided—completely free from foreign grammar or stiff textbook phrasing.\n- Write very natural, fluent, everyday Ethiopian Amharic the way real Ethiopian football fans speak.\n- Keep 100% of the meaning, tone, jokes/banter, direct quotes (1st/2nd person inside «...» or "..."), and line breaks.\n- Use casual simple singular he/she verbs (e.g. ቢያደርገውም / ብታደርገውም, ጽፏል, አለ, ቀለደ), NEVER stiff formal honorific plurals like ቢያደርጉትም or ሲሉ ጽፈውበታል unless referring to multiple people.\n- Double-check every concrete verb and word ending so zero words are broken or mistranslated.`;
+}
+
 export function buildAdjustmentSystemInstruction(): string {
   const base = buildTranslationSystemInstruction();
-  return `${base}\n\n---\n\n## Editorial Revision Mode\n\nWhen revising an existing Amharic post (or translating an un-translated dispatch on request), strictly preserve verified facts, names (properly spaced), numbers, line-by-line structure, and direct-speech person inside quotes unless the editor explicitly asks to change them. Apply ONLY the editor's exact instruction in natural everyday Amharic without adding inferences, and return a brief 1-sentence editorNote confirming the edit.`;
+  return `${base}\n\n---\n\n## Editorial Revision Mode\n\nWhen revising an existing Amharic post (or translating an un-translated dispatch on request), strictly preserve verified facts, names (properly spaced), numbers, line-by-line structure, and direct-speech person inside quotes unless the editor explicitly asks to change them. Apply ONLY the editor's exact instruction in very natural everyday conversational Amharic (using casual singular he/she instead of stiff honorifics like ቢያደርጉትም) without adding inferences, and return a brief 1-sentence editorNote confirming the edit.`;
 }
 
 const AD_LINE_PATTERNS: RegExp[] = [
@@ -200,6 +205,8 @@ export function sanitizeProcessedAmharic(rawOutput: string): string {
     .replace(/\bዋና\s+አሰልቺ\b|ዋና\s+አሰልቺ(?=[።፣\s]|$)/g, 'ዋና አሰልጣኝ')
     .replace(/(^|[\s«"(])አሰልቺ(?=[።፣\s»")]|$)/gm, '$1አሰልጣኝ')
     .replace(/አርጀንቲናዊው\s+ሰልጣኝ/g, 'አርጀንቲናዊው አሰልጣኝ')
+    // Fix chopped/dropped-letter hair-shaving typo ("እንደሚላ" -> "እንደሚላጭ")
+    .replace(/ፀጉሩን\s+እንደሚላ(?=\s|[።፣»")]|$)/g, 'ፀጉሩን እንደሚላጭ')
     // Strip stray Georgian, Bengali, Greek, Arabic, Cyrillic script glyphs mixed into Amharic output
     .replace(/[\u10A0-\u10FF\u0980-\u09FF\u0370-\u03FF\u0600-\u06FF\u0400-\u04FF]/g, '')
     // Clean up spacing artifacts caused by stripped glyphs or punctuation
