@@ -459,6 +459,11 @@ export function pulledPostToNewsPost(
     telegramMessageId: pulled.messageId,
     rawPulled: !isProcessed,
     postedAtMs: pulled.postedAtMs,
+    ...(pulled.editorialVerdict ? { editorialVerdict: pulled.editorialVerdict } : {}),
+    ...(pulled.polisherMode ? { polisherMode: pulled.polisherMode } : {}),
+    ...(pulled.polisherDirective ? { polisherDirective: pulled.polisherDirective } : {}),
+    ...(pulled.storyThreadId ? { storyThreadId: pulled.storyThreadId } : {}),
+    ...(pulled.memoryId ? { memoryId: pulled.memoryId } : {}),
   };
 }
 

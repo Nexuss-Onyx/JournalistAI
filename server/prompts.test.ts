@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import {
   applyBottomWatermark,
   buildAdjustmentSystemInstruction,
+  buildConsistencyVerdictSystemInstruction,
   buildFinalJournalistSystemInstruction,
   buildStage2AmharicSystemInstruction,
   buildTranslationSystemInstruction,
   computeLengthGuidance,
   createBoundedTranslationCache,
   isPureAdOrEmptyPost,
+  loadConsistencyVerdictPrompts,
   loadEditorialPrompts,
   loadFinalJournalistPrompts,
   sanitizeProcessedAmharic,
@@ -48,8 +50,24 @@ test('loadFinalJournalistPrompts reads final-journalist-system-prompt.md and fin
   assert.match(prompts.skillGuide, /#UPDATE/);
   assert.match(prompts.skillGuide, /Sky sport/);
   assert.match(prompts.skillGuide, /Fabrizio Romano/);
+  assert.match(prompts.skillGuide, /ኦርንስታይንም/);
 
   const combined = buildFinalJournalistSystemInstruction('@united_editor');
+  assert.ok(combined.includes(prompts.systemPrompt));
+  assert.ok(combined.includes(prompts.skillGuide));
+});
+
+test('loadConsistencyVerdictPrompts loads consistency system prompt and rigorous skill examples', () => {
+  const prompts = loadConsistencyVerdictPrompts(true);
+  assert.match(prompts.systemPrompt, /reject_duplicate/);
+  assert.match(prompts.systemPrompt, /confirm_short/);
+  assert.match(prompts.systemPrompt, /link_continuation/);
+  assert.match(prompts.systemPrompt, /reject_redundant_source/);
+  assert.match(prompts.skillGuide, /Fabrizio Romano/);
+  assert.match(prompts.skillGuide, /David Ornstein/);
+  assert.match(prompts.skillGuide, /ኦርኔስቴንም አረጋግጦታል/);
+
+  const combined = buildConsistencyVerdictSystemInstruction();
   assert.ok(combined.includes(prompts.systemPrompt));
   assert.ok(combined.includes(prompts.skillGuide));
 });

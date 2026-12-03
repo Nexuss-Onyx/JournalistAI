@@ -50,6 +50,11 @@ export interface NewsPost {
   publishedToChannelAt?: number;
   publishedChannelHandle?: string;
   publishedTelegramMessageId?: number | null;
+  editorialVerdict?: string;
+  polisherMode?: string;
+  polisherDirective?: string;
+  storyThreadId?: string;
+  memoryId?: string;
 }
 
 export interface PulledTelegramPost {
@@ -69,6 +74,11 @@ export interface PulledTelegramPost {
   forwardedFrom?: string;
   postedAtMs: number;
   timestamp: string;
+  editorialVerdict?: string;
+  polisherMode?: string;
+  polisherDirective?: string;
+  storyThreadId?: string;
+  memoryId?: string;
 }
 
 export interface GeminiWarningStatus {
@@ -110,6 +120,7 @@ export interface TelegramPollResponse {
   latestMessageId: number | null;
   checkedCount?: number;
   filteredCount?: number;
+  rejectedCount?: number;
   fetchedAt: number;
   aiWarning?: GeminiWarningStatus | null;
 }
@@ -148,6 +159,10 @@ export interface DraftPost {
   sourceViewsCount?: number;
   publishedAt?: number | null;
   telegramMessageId?: number | null;
+  editorialVerdict?: string;
+  polisherMode?: string;
+  polisherDirective?: string;
+  storyThreadId?: string;
 }
 
 export interface PublisherConfig {

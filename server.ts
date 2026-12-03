@@ -58,7 +58,25 @@ import {
 } from './server/telegramPublisher.js';
 import { runPublisherAgent } from './server/agentTools.js';
 import { runFinalJournalistAgent } from './server/journalistAgent.js';
-import { processPulledPostsWithBudget } from './server/feedProcessor.js';
+import {
+  runConsistencyVerdictAgent,
+  type PolisherMode,
+} from './server/consistencyAgent.js';
+import {
+  getCurrentWeekMemories,
+  normalizeChannelKey,
+  normalizeMemorySourceKind,
+  normalizeSourceList,
+  normalizeStoryKey,
+  recordStoryMemory,
+  removeMemoryByPostId,
+  searchStoryMemories,
+  type StoryMemoryRecord,
+} from './server/storyMemory.js';
+import {
+  processPulledPostsWithBudget,
+  type TranslationMemoryMetadata,
+} from './server/feedProcessor.js';
 import {
   cancelTelegramAuthFlow,
   disconnectIdleMtprotoClient,
@@ -149,6 +167,7 @@ interface CachedTranslationEntry {
   amharicText: string;
   englishText: string;
   isEnglishSource: boolean;
+  memory?: TranslationMemoryMetadata;
   rejected?: boolean;
   rejectReason?: string;
 }
@@ -157,6 +176,7 @@ export interface EditorialTranslationResult {
   amharicText: string | null;
   englishText?: string;
   isEnglishSource?: boolean;
+  memory?: TranslationMemoryMetadata;
   rejected?: boolean;
   rejectReason?: string;
   error?: string;
@@ -206,6 +226,7 @@ async function translatePostWithEditorialSkill(
       amharicText: cached.amharicText,
       englishText: cached.englishText,
       isEnglishSource: cached.isEnglishSource,
+      memory: cached.memory,
     };
   }
 
@@ -245,6 +266,7 @@ async function translatePostWithEditorialSkill(
     '2) If it is real sports/football news, strip ONLY unrelated bottom sponsor/betting/casino footers or UI artifacts (`Show more`, `Show less`, `photo`, `post media`) while preserving legitimate news attribution/handles and opening emojis/labels.',
     '3) Detect `isEnglishSource`: true ONLY if the meaningful news body is already purely in English; false if Russian, Arabic, Persian/Farsi, Spanish, French, Italian, German, Portuguese, or mixed-language.',
     '4) Translate completely and line by line into crisp, idiomatic, native football English (`englishText`). Resolve ALL idioms and ALL person, journalist, player, coach, and club names accurately into standard English FIRST (e.g., Самуэль Лакхерст -> Samuel Luckhurst, Сэм Лакхерст -> Sam Luckhurst, Кэтрин Уолш -> Kathryn Walsh, Джейсон Уилкокс -> Jason Wilcox, Джон Чепмен -> John Chapman, Джейми Каррагер -> Jamie Carragher, Маурисио Почеттино -> Mauricio Pochettino). Keep every line break and keep direct quotes in exact 1st/2nd person inside "...".',
+    '5) Internal Memory Summary (for downstream weekly deduplication & linking only—NEVER put into the translated text): produce a crisp 2–3 sentence `memorySummary` detailing WHO said/did WHAT, WHICH journalist/outlet reported it (`reportedBy`), exact key facts (`memoryClaims`), normalized English `memoryEntities`, `sourceKind` (`breaking`, `transfer`, `coach_quote`, `pundit_quote`, `club_news`, `match_report`, `stat_milestone`, `opinion`, `other`), and a concise hyphenated `storyKey`.',
     `Faithfulness & line discipline: ${lengthInfo.guidance}`,
     `\nSource post:\n${cleanedSource}`,
   ].join('\n\n');
@@ -281,8 +303,48 @@ async function translatePostWithEditorialSkill(
             description:
               'Clean, complete, line-by-line native football English translation with accurate English person/club spellings, natural idioms, and stripped bottom ads.',
           },
+          memorySummary: {
+            type: Type.STRING,
+            description:
+              'Rich internal 2-3 sentence factual English summary of the post (who, what claim/quote, which journalist/outlet, key figures/dates) for rolling weekly memory.',
+          },
+          memoryEntities: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'Normalized English names of players, coaches, clubs, journalists, outlets, and competitions.',
+          },
+          memoryClaims: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'Short atomic factual claims or quote topics inside the post.',
+          },
+          reportedBy: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'Primary journalist(s) or outlet(s) credited (e.g. ["Fabrizio Romano"], ["David Ornstein"]). Empty if none.',
+          },
+          sourceKind: {
+            type: Type.STRING,
+            description: 'One of: breaking, transfer, coach_quote, pundit_quote, club_news, match_report, stat_milestone, opinion, other.',
+          },
+          storyKey: {
+            type: Type.STRING,
+            description: 'Short lowercase hyphenated topic slug (e.g. man-utd-bryan-mbeumo-transfer).',
+          },
         },
-        required: ['reasoningNotes', 'rejected', 'rejectReason', 'isEnglishSource', 'englishText'],
+        required: [
+          'reasoningNotes',
+          'rejected',
+          'rejectReason',
+          'isEnglishSource',
+          'englishText',
+          'memorySummary',
+          'memoryEntities',
+          'memoryClaims',
+          'reportedBy',
+          'sourceKind',
+          'storyKey',
+        ],
       };
 
       let useThinkingConfig = true;
@@ -321,6 +383,12 @@ async function translatePostWithEditorialSkill(
         rejectReason?: string;
         isEnglishSource?: boolean;
         englishText?: string;
+        memorySummary?: string;
+        memoryEntities?: unknown;
+        memoryClaims?: unknown;
+        reportedBy?: unknown;
+        sourceKind?: string;
+        storyKey?: string;
       };
 
       const cleanedEnglish = stripUnrelatedBottomAds(turn1.englishText ?? '');
@@ -334,6 +402,21 @@ async function translatePostWithEditorialSkill(
             turn1.rejectReason?.trim() || 'Pure advertisement or non-news post ignored.',
         } satisfies CachedTranslationEntry;
       }
+
+      const extractedMemory: TranslationMemoryMetadata = {
+        summary:
+          (typeof turn1.memorySummary === 'string' && turn1.memorySummary.trim()) ||
+          cleanedEnglish.slice(0, 280),
+        entities: Array.isArray(turn1.memoryEntities)
+          ? turn1.memoryEntities.filter((e): e is string => typeof e === 'string' && e.trim().length > 0).slice(0, 18)
+          : [],
+        claims: Array.isArray(turn1.memoryClaims)
+          ? turn1.memoryClaims.filter((c): c is string => typeof c === 'string' && c.trim().length > 0).slice(0, 10)
+          : [],
+        reportedBy: normalizeSourceList(turn1.reportedBy),
+        sourceKind: normalizeMemorySourceKind(turn1.sourceKind),
+        storyKey: normalizeStoryKey(turn1.storyKey, cleanedEnglish),
+      };
 
       const stage2LengthInfo = computeLengthGuidance(cleanedEnglish);
       const turn2Prompt = [
@@ -417,6 +500,7 @@ async function translatePostWithEditorialSkill(
         amharicText: cleanedAmharic,
         englishText: cleanedEnglish,
         isEnglishSource: Boolean(turn1.isEnglishSource),
+        memory: extractedMemory,
         rejected: false,
       } satisfies CachedTranslationEntry;
     });
@@ -434,6 +518,7 @@ async function translatePostWithEditorialSkill(
         amharicText: result.value.amharicText,
         englishText: result.value.englishText,
         isEnglishSource: result.value.isEnglishSource,
+        memory: result.value.memory,
       };
     }
 
@@ -714,8 +799,30 @@ if (sharedWorkspaceState.admins.length > 0) {
   syncRegisteredInvitesFromAdmins(sharedWorkspaceState.admins);
 }
 
+let storyMemories: StoryMemoryRecord[] = getCurrentWeekMemories(
+  sharedSessionStore.loadSync().storyMemories ?? []
+);
+let memoryVerdictMutex: Promise<void> = Promise.resolve();
+
+function withMemoryVerdictLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = memoryVerdictMutex;
+  let release!: () => void;
+  memoryVerdictMutex = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return prev
+    .catch(() => {})
+    .then(fn)
+    .finally(() => release());
+}
+
 function persistWorkspaceState() {
   void sharedSessionStore.updateWorkspace(sharedWorkspaceState);
+}
+
+function persistStoryMemories() {
+  storyMemories = getCurrentWeekMemories(storyMemories);
+  void sharedSessionStore.updateStoryMemories(storyMemories);
 }
 
 function isSecureRequest(req: express.Request): boolean {
@@ -771,6 +878,10 @@ async function syncSharedStateFromRemote(
     });
     if (sharedWorkspaceState.admins.length > 0) {
       syncRegisteredInvitesFromAdmins(sharedWorkspaceState.admins);
+    }
+    const storeMemories = sharedSessionStore.getState().storyMemories ?? [];
+    if (storeMemories.length > 0) {
+      storyMemories = getCurrentWeekMemories([...storyMemories, ...storeMemories]);
     }
     const remotePause = sharedWorkspaceState.aiOperationsPaused;
     if (
@@ -916,22 +1027,102 @@ async function processDueScheduledDraftsOnServer(): Promise<number> {
     const bodyText = nextDraft.amharicText.trim() || nextDraft.sourceText.trim();
     if (!bodyText) return 0;
 
-    const result = await publishToTelegramChannel({
-      botToken,
-      targetChannel,
-      text: bodyText,
-      mediaItems: nextDraft.mediaItems,
-      downloadMtprotoMediaFn: downloadMtprotoMessageMedia,
-    });
+    const pool = getSyncedGeminiPool();
+    const verdict = await withMemoryVerdictLock(async () =>
+      runConsistencyVerdictAgent({
+        pool,
+        memories: storyMemories,
+        candidate: {
+          postId: nextDraft.sourcePostId ?? nextDraft.id,
+          channelHandle: nextDraft.sourceHandle,
+          channelName: nextDraft.sourceName,
+          originalText: nextDraft.sourceText || bodyText,
+          amharicText: bodyText,
+          excludeMemoryIds: [nextDraft.sourcePostId, nextDraft.id].filter(
+            (id): id is string => Boolean(id)
+          ),
+        },
+      })
+    );
 
-    if (result.ok) {
-      const sentAt = Date.now();
+    if (!verdict.accepted) {
+      const ignoredAt = Date.now();
       sharedWorkspaceState = {
         ...sharedWorkspaceState,
         drafts: sharedWorkspaceState.drafts.map((d) =>
           d.id === nextDraft.id
             ? {
                 ...d,
+                status: 'draft',
+                scheduledFor: null,
+                pacingReason: `Ignored by Consistency Agent (${verdict.verdict}): ${verdict.reason}`,
+              }
+            : d
+        ),
+        updatedAt: ignoredAt,
+      };
+      persistWorkspaceState();
+      return 0;
+    }
+
+    const effectiveMode =
+      nextDraft.polisherMode && nextDraft.polisherMode !== 'standard'
+        ? (nextDraft.polisherMode as PolisherMode)
+        : verdict.polisherMode;
+    const effectiveDirective =
+      (nextDraft.polisherDirective || '').trim() || verdict.polisherDirective;
+
+    const polished = await runFinalJournalistAgent({
+      pool,
+      amharicText: bodyText,
+      sourceText: nextDraft.sourceText,
+      watermarkHandle: targetChannel,
+      polisherMode: effectiveMode,
+      polisherDirective: effectiveDirective,
+    });
+    const finalText =
+      polished.ok && polished.polishedText ? polished.polishedText : bodyText;
+
+    const result = await publishToTelegramChannel({
+      botToken,
+      targetChannel,
+      text: finalText,
+      mediaItems: nextDraft.mediaItems,
+      downloadMtprotoMediaFn: downloadMtprotoMessageMedia,
+    });
+
+    if (result.ok) {
+      const sentAt = Date.now();
+      await withMemoryVerdictLock(async () => {
+        storyMemories = recordStoryMemory(storyMemories, {
+          id: nextDraft.sourcePostId ? `mem-${nextDraft.sourcePostId}` : `mem-${nextDraft.id}`,
+          postId: nextDraft.sourcePostId ?? nextDraft.id,
+          storyKey: verdict.storyKey,
+          storyThreadId: nextDraft.storyThreadId || verdict.storyThreadId,
+          createdAt: sentAt,
+          channelHandle: normalizeChannelKey(nextDraft.sourceHandle || targetChannel),
+          channelName: nextDraft.sourceName,
+          summary: nextDraft.sourceText.slice(0, 320) || finalText.slice(0, 320),
+          entities: [],
+          claims: [],
+          reportedBy: [],
+          sourceKind: 'other',
+          confirmationCount: verdict.confirmationStage || 1,
+          confirmedSources: [],
+          originalText: nextDraft.sourceText || finalText,
+          amharicText: finalText,
+          publishedToChannel: true,
+        });
+        persistStoryMemories();
+      });
+
+      sharedWorkspaceState = {
+        ...sharedWorkspaceState,
+        drafts: sharedWorkspaceState.drafts.map((d) =>
+          d.id === nextDraft.id
+            ? {
+                ...d,
+                amharicText: finalText,
                 status: 'published',
                 publishedAt: sentAt,
                 telegramMessageId: result.messageId ?? null,
@@ -1220,6 +1411,22 @@ app.post('/api/workspace/state', async (req, res) => {
 
   if (allowAdminsReplace) {
     syncRegisteredInvitesFromAdmins(sharedWorkspaceState.admins);
+  }
+  if (Array.isArray(incoming.deletedPostIds) && incoming.deletedPostIds.length > 0) {
+    let memChanged = false;
+    const incomingDeletedSet = new Set(incoming.deletedPostIds);
+    const filteredMemories = storyMemories.filter((m) => {
+      const targetId = m.postId || m.id;
+      if (!m.publishedToChannel && incomingDeletedSet.has(targetId)) {
+        memChanged = true;
+        return false;
+      }
+      return true;
+    });
+    if (memChanged) {
+      storyMemories = filteredMemories;
+      persistStoryMemories();
+    }
   }
   persistWorkspaceState();
 
@@ -1647,6 +1854,7 @@ type ChannelPollResult = {
   latestMessageId: number | null;
   checkedCount?: number;
   filteredCount?: number;
+  rejectedCount?: number;
   fetchedAt: number;
   aiWarning?: GeminiPoolStatus | null;
 };
@@ -1783,21 +1991,123 @@ async function fetchSingleChannelPoll(
     }
   }
 
-  const newlyProcessed =
+  const newlyProcessedRaw =
     untranslatedPosts.length > 0
       ? await processPulledPostsForFeed(untranslatedPosts, {
           batchBudgetMs: options?.batchBudgetMs,
         })
       : [];
 
+  // Isolated Agent 2 (Consistency, Weekly Memory & Cross-Channel Deduplication Gate)
+  let consistencyRejectedCount = 0;
+  const newlyAccepted: PulledTelegramPost[] = [];
+
+  if (newlyProcessedRaw.length > 0) {
+    await withMemoryVerdictLock(async () => {
+      for (const item of newlyProcessedRaw) {
+        const enriched = item as PulledTelegramPost & {
+          _memory?: TranslationMemoryMetadata;
+        };
+        const memMeta = enriched._memory;
+        const rawOrig = (enriched.originalText ?? enriched.text ?? '').trim();
+        const amhBody = (enriched.processedText ?? enriched.text ?? '').trim();
+
+        if (!rawOrig && !amhBody) {
+          newlyAccepted.push(item);
+          continue;
+        }
+
+        const verdict = await runConsistencyVerdictAgent({
+          pool,
+          memories: storyMemories,
+          candidate: {
+            postId: enriched.id,
+            channelHandle: enriched.channelHandle,
+            channelName: enriched.channelName,
+            messageId: enriched.messageId,
+            originalText: rawOrig || amhBody,
+            englishText: enriched.englishText,
+            amharicText: amhBody,
+            memorySummary: memMeta?.summary,
+            entities: memMeta?.entities,
+            claims: memMeta?.claims,
+            reportedBy: memMeta?.reportedBy,
+            sourceKind: memMeta
+              ? normalizeMemorySourceKind(memMeta.sourceKind)
+              : 'other',
+            storyKey: memMeta?.storyKey,
+            excludeMemoryIds: [enriched.id],
+          },
+        });
+
+        if (verdict.aiWarning?.paused) {
+          syncAiPauseToWorkspace(verdict.aiWarning);
+        }
+
+        if (!verdict.accepted) {
+          consistencyRejectedCount += 1;
+          continue;
+        }
+
+        const memId = `mem-${enriched.id}`;
+        const reportedSources = memMeta?.reportedBy ?? [];
+        storyMemories = recordStoryMemory(storyMemories, {
+          id: memId,
+          postId: enriched.id,
+          storyKey: verdict.storyKey,
+          storyThreadId: verdict.storyThreadId,
+          createdAt: enriched.postedAtMs || Date.now(),
+          channelHandle: normalizeChannelKey(enriched.channelHandle),
+          channelName: enriched.channelName,
+          messageId: enriched.messageId,
+          summary:
+            memMeta?.summary ||
+            enriched.englishText?.slice(0, 320) ||
+            rawOrig.slice(0, 320),
+          entities: memMeta?.entities ?? [],
+          claims: memMeta?.claims ?? [],
+          reportedBy: reportedSources,
+          sourceKind: memMeta
+            ? normalizeMemorySourceKind(memMeta.sourceKind)
+            : 'other',
+          confirmationCount: verdict.confirmationStage || 1,
+          confirmedSources: reportedSources,
+          originalText: rawOrig || amhBody,
+          englishText: enriched.englishText,
+          amharicText: amhBody,
+          publishedToChannel: false,
+        });
+
+        const { _memory: _omitted, ...cleanItem } = enriched;
+        newlyAccepted.push({
+          ...cleanItem,
+          editorialVerdict: verdict.verdict,
+          polisherMode: verdict.polisherMode,
+          ...(verdict.polisherDirective
+            ? { polisherDirective: verdict.polisherDirective }
+            : {}),
+          storyThreadId: verdict.storyThreadId,
+          memoryId: memId,
+        });
+      }
+      persistStoryMemories();
+    });
+  }
+
   // Strict guarantee: unprocessed posts must NEVER land in returned results.
-  const combinedPosts = [...reusedPosts, ...newlyProcessed]
+  const combinedPosts = [...reusedPosts, ...newlyAccepted]
     .filter((p) =>
       p.text.trim() === ''
         ? Boolean(p.processed && p.mediaItems.length > 0)
         : Boolean(p.processed && p.processedText?.trim())
     )
     .sort((a, b) => b.messageId - a.messageId);
+
+  const adOrEmptyRejectedCount = Math.max(
+    0,
+    untranslatedPosts.length - newlyProcessedRaw.length
+  );
+  const totalRejectedCount = consistencyRejectedCount + (pool.isPaused() ? 0 : adOrEmptyRejectedCount);
 
   const nextStatus = pool.getStatus();
   if (nextStatus.paused) {
@@ -1810,6 +2120,7 @@ async function fetchSingleChannelPoll(
     posts: combinedPosts,
     checkedCount,
     filteredCount: filteredPosts.length,
+    rejectedCount: totalRejectedCount,
     aiWarning: nextStatus,
   };
 }
@@ -2633,14 +2944,72 @@ app.post('/api/ai/journalist-polish', async (req, res) => {
   const mediaItems: MediaItem[] = Array.isArray(req.body?.mediaItems) ? req.body.mediaItems : [];
   const postId = typeof req.body?.postId === 'string' ? req.body.postId : null;
   const draftId = typeof req.body?.draftId === 'string' ? req.body.draftId : null;
+  const sourcePostId =
+    typeof req.body?.sourcePostId === 'string' ? req.body.sourcePostId : null;
+  const sourceHandle =
+    typeof req.body?.sourceHandle === 'string' ? req.body.sourceHandle : undefined;
+  const sourceName =
+    typeof req.body?.sourceName === 'string' ? req.body.sourceName : undefined;
+  const incomingPolisherMode =
+    typeof req.body?.polisherMode === 'string'
+      ? (req.body.polisherMode as PolisherMode)
+      : undefined;
+  const incomingPolisherDirective =
+    typeof req.body?.polisherDirective === 'string' ? req.body.polisherDirective : '';
 
   const pool = getSyncedGeminiPool();
+  const excludeIds = [postId, draftId, sourcePostId].filter(
+    (id): id is string => Boolean(id && id.trim())
+  );
+
+  // Isolated Agent 2 check strictly BEFORE Final Polisher
+  const verdict = await withMemoryVerdictLock(async () =>
+    runConsistencyVerdictAgent({
+      pool,
+      memories: storyMemories,
+      candidate: {
+        postId: postId ?? sourcePostId ?? draftId,
+        channelHandle: sourceHandle,
+        channelName: sourceName,
+        originalText: sourceText || amharicText,
+        amharicText,
+        excludeMemoryIds: excludeIds,
+      },
+    })
+  );
+
+  if (verdict.aiWarning?.paused) {
+    syncAiPauseToWorkspace(verdict.aiWarning);
+  }
+
+  if (!verdict.accepted) {
+    res.status(409).json({
+      ok: false,
+      rejected: true,
+      verdict: verdict.verdict,
+      reason: verdict.reason,
+      matchedMemoryIds: verdict.matchedMemoryIds,
+      error: verdict.reason || 'Ignored by Consistency Agent as a redundant duplicate.',
+      aiWarning: verdict.aiWarning,
+    });
+    return;
+  }
+
+  const effectiveMode: PolisherMode =
+    incomingPolisherMode && incomingPolisherMode !== 'standard'
+      ? incomingPolisherMode
+      : verdict.polisherMode;
+  const effectiveDirective =
+    incomingPolisherDirective.trim() || verdict.polisherDirective;
+
   const polished = await runFinalJournalistAgent({
     pool,
     amharicText,
     sourceText,
     instruction,
     watermarkHandle,
+    polisherMode: effectiveMode,
+    polisherDirective: effectiveDirective,
   });
 
   if (polished.aiWarning?.paused) {
@@ -2726,6 +3095,31 @@ app.post('/api/ai/journalist-polish', async (req, res) => {
 
   const publishedAt = Date.now();
   const resolvedChatId = pubResult.chatId ?? targetChannel;
+
+  await withMemoryVerdictLock(async () => {
+    const targetMemPostId = postId ?? sourcePostId ?? draftId ?? `pub-${publishedAt}`;
+    storyMemories = recordStoryMemory(storyMemories, {
+      id: `mem-${targetMemPostId}`,
+      postId: targetMemPostId,
+      storyKey: verdict.storyKey,
+      storyThreadId: verdict.storyThreadId,
+      createdAt: publishedAt,
+      channelHandle: normalizeChannelKey(sourceHandle || resolvedChatId),
+      channelName: sourceName,
+      summary: (sourceText || polished.polishedText).slice(0, 320),
+      entities: [],
+      claims: [],
+      reportedBy: [],
+      sourceKind: 'other',
+      confirmationCount: verdict.confirmationStage || 1,
+      confirmedSources: [],
+      originalText: sourceText || amharicText || polished.polishedText,
+      amharicText: polished.polishedText,
+      publishedToChannel: true,
+    });
+    persistStoryMemories();
+  });
+
   sharedWorkspaceState = {
     ...sharedWorkspaceState,
     posts: postId
@@ -2738,6 +3132,9 @@ app.post('/api/ai/journalist-polish', async (req, res) => {
                 publishedToChannelAt: publishedAt,
                 publishedChannelHandle: resolvedChatId,
                 publishedTelegramMessageId: pubResult.messageId ?? null,
+                editorialVerdict: verdict.verdict,
+                polisherMode: effectiveMode,
+                storyThreadId: verdict.storyThreadId,
               }
             : p
         )
@@ -2771,6 +3168,8 @@ app.post('/api/ai/journalist-polish', async (req, res) => {
     polishedText: polished.polishedText,
     archetype: polished.archetype,
     editSummary: polished.editSummary,
+    verdict: verdict.verdict,
+    polisherMode: effectiveMode,
     usedFallback: Boolean(polished.usedFallback),
     published: true,
     messageId: pubResult.messageId ?? null,
@@ -2954,6 +3353,49 @@ app.post('/api/telegram/publish', async (req, res) => {
 
   const publishedAt = Date.now();
   const resolvedChatId = result.chatId ?? targetChannel;
+  const linkedPost = postId
+    ? sharedWorkspaceState.posts.find((p) => p.id === postId)
+    : undefined;
+  const linkedDraft = draftId
+    ? sharedWorkspaceState.drafts.find((d) => d.id === draftId)
+    : undefined;
+
+  await withMemoryVerdictLock(async () => {
+    const targetMemPostId = postId ?? linkedDraft?.sourcePostId ?? draftId ?? `pub-${publishedAt}`;
+    const existingMem = storyMemories.find(
+      (m) => m.postId === targetMemPostId || m.id === `mem-${targetMemPostId}`
+    );
+    storyMemories = recordStoryMemory(storyMemories, {
+      id: existingMem?.id ?? `mem-${targetMemPostId}`,
+      postId: targetMemPostId,
+      storyKey: existingMem?.storyKey ?? normalizeStoryKey(undefined, text),
+      storyThreadId:
+        existingMem?.storyThreadId ??
+        linkedPost?.storyThreadId ??
+        linkedDraft?.storyThreadId ??
+        `thread-${normalizeStoryKey(undefined, text)}`,
+      createdAt: existingMem?.createdAt ?? publishedAt,
+      channelHandle: existingMem?.channelHandle ?? normalizeChannelKey(linkedPost?.sourceHandle || resolvedChatId),
+      channelName: existingMem?.channelName ?? linkedPost?.sourceName,
+      summary: existingMem?.summary ?? (linkedPost?.englishText || text).slice(0, 320),
+      entities: existingMem?.entities ?? [],
+      claims: existingMem?.claims ?? [],
+      reportedBy: existingMem?.reportedBy ?? [],
+      sourceKind: existingMem?.sourceKind ?? 'other',
+      confirmationCount: existingMem?.confirmationCount ?? 1,
+      confirmedSources: existingMem?.confirmedSources ?? [],
+      originalText:
+        existingMem?.originalText ||
+        linkedPost?.originalText ||
+        linkedDraft?.sourceText ||
+        text,
+      englishText: existingMem?.englishText ?? linkedPost?.englishText,
+      amharicText: text,
+      publishedToChannel: true,
+    });
+    persistStoryMemories();
+  });
+
   sharedWorkspaceState = {
     ...sharedWorkspaceState,
     posts: postId
@@ -3036,8 +3478,64 @@ app.post('/api/ai/agent', async (req, res) => {
     typeof req.body?.postViewsCount === 'number' && Number.isFinite(req.body.postViewsCount)
       ? req.body.postViewsCount
       : 0;
+  const postId = typeof req.body?.postId === 'string' ? req.body.postId : null;
+  const sourcePostId =
+    typeof req.body?.sourcePostId === 'string' ? req.body.sourcePostId : null;
+  const sourceHandle =
+    typeof req.body?.sourceHandle === 'string' ? req.body.sourceHandle : undefined;
+  const sourceName =
+    typeof req.body?.sourceName === 'string' ? req.body.sourceName : undefined;
+  const incomingPolisherMode =
+    typeof req.body?.polisherMode === 'string'
+      ? (req.body.polisherMode as PolisherMode)
+      : undefined;
+  const incomingPolisherDirective =
+    typeof req.body?.polisherDirective === 'string' ? req.body.polisherDirective : '';
 
   const pool = getSyncedGeminiPool();
+  const excludeIds = [postId, sourcePostId].filter((id): id is string => Boolean(id && id.trim()));
+
+  // Isolated Agent 2 Consistency & Weekly Memory Verdict Check BEFORE routing or publishing
+  const verdict = await withMemoryVerdictLock(async () =>
+    runConsistencyVerdictAgent({
+      pool,
+      memories: storyMemories,
+      candidate: {
+        postId: postId ?? sourcePostId,
+        channelHandle: sourceHandle,
+        channelName: sourceName,
+        originalText: sourceText || amharicText,
+        amharicText,
+        excludeMemoryIds: excludeIds,
+      },
+    })
+  );
+
+  if (verdict.aiWarning?.paused) {
+    syncAiPauseToWorkspace(verdict.aiWarning);
+  }
+
+  if (!verdict.accepted) {
+    res.json({
+      ok: true,
+      rejected: true,
+      tool: 'rejected_duplicate',
+      verdict: verdict.verdict,
+      published: false,
+      reason: verdict.reason,
+      matchedMemoryIds: verdict.matchedMemoryIds,
+      aiWarning: verdict.aiWarning,
+    });
+    return;
+  }
+
+  const effectiveMode: PolisherMode =
+    incomingPolisherMode && incomingPolisherMode !== 'standard'
+      ? incomingPolisherMode
+      : verdict.polisherMode;
+  const effectiveDirective =
+    incomingPolisherDirective.trim() || verdict.polisherDirective;
+
   const decision = await runPublisherAgent({
     pool,
     amharicText,
@@ -3070,7 +3568,9 @@ app.post('/api/ai/agent', async (req, res) => {
       pool,
       amharicText: decision.amharicText,
       sourceText,
-      watermarkHandle: DEFAULT_TARGET_CHANNEL,
+      watermarkHandle: targetChannel || DEFAULT_TARGET_CHANNEL,
+      polisherMode: effectiveMode,
+      polisherDirective: effectiveDirective,
     });
     if (polished.aiWarning?.paused) {
       syncAiPauseToWorkspace(polished.aiWarning);
@@ -3087,6 +3587,30 @@ app.post('/api/ai/agent', async (req, res) => {
 
     if (pubResult.ok) {
       const publishedAt = Date.now();
+      await withMemoryVerdictLock(async () => {
+        const memPostId = postId ?? sourcePostId ?? `agent-${publishedAt}`;
+        storyMemories = recordStoryMemory(storyMemories, {
+          id: `mem-${memPostId}`,
+          postId: memPostId,
+          storyKey: verdict.storyKey,
+          storyThreadId: verdict.storyThreadId,
+          createdAt: publishedAt,
+          channelHandle: normalizeChannelKey(sourceHandle || targetChannel),
+          channelName: sourceName,
+          summary: (sourceText || finalText).slice(0, 320),
+          entities: [],
+          claims: [],
+          reportedBy: [],
+          sourceKind: 'other',
+          confirmationCount: verdict.confirmationStage || 1,
+          confirmedSources: [],
+          originalText: sourceText || amharicText || finalText,
+          amharicText: finalText,
+          publishedToChannel: true,
+        });
+        persistStoryMemories();
+      });
+
       sharedWorkspaceState = {
         ...sharedWorkspaceState,
         publisherConfig: {
@@ -3100,6 +3624,8 @@ app.post('/api/ai/agent', async (req, res) => {
         ok: true,
         tool: 'publish_post',
         published: true,
+        verdict: verdict.verdict,
+        polisherMode: effectiveMode,
         messageId: pubResult.messageId ?? null,
         chatId: pubResult.chatId ?? targetChannel,
         publishedAt,
@@ -3116,6 +3642,10 @@ app.post('/api/ai/agent', async (req, res) => {
       tool: 'draft_post',
       published: false,
       downgradedFromPublish: true,
+      verdict: verdict.verdict,
+      polisherMode: effectiveMode,
+      polisherDirective: effectiveDirective,
+      storyThreadId: verdict.storyThreadId,
       amharicText: decision.amharicText,
       gapMinutes: decision.gapMinutes,
       prioritizeByViews: decision.prioritizeByViews,
@@ -3158,6 +3688,10 @@ app.post('/api/ai/agent', async (req, res) => {
     tool: decision.tool,
     published: false,
     downgradedFromPublish: decision.downgradedFromPublish,
+    verdict: verdict.verdict,
+    polisherMode: effectiveMode,
+    polisherDirective: effectiveDirective,
+    storyThreadId: verdict.storyThreadId,
     amharicText: decision.amharicText,
     gapMinutes: decision.gapMinutes,
     prioritizeByViews: decision.prioritizeByViews,
@@ -3165,6 +3699,96 @@ app.post('/api/ai/agent', async (req, res) => {
     reason: decision.reason,
     aiWarning: decision.aiWarning,
   });
+});
+
+// Internal searchable current-week memory API & isolated consistency verdict inspection (zero UI exposure)
+app.get('/api/internal/memories/search', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const caller = verifyWorkspaceCaller(req);
+  if (!caller.ok) {
+    res.status(caller.statusCode).json({ ok: false, error: caller.error });
+    return;
+  }
+
+  const q = typeof req.query.q === 'string' ? req.query.q : '';
+  const channel = typeof req.query.channel === 'string' ? req.query.channel : undefined;
+  const sourceKind =
+    typeof req.query.kind === 'string'
+      ? normalizeMemorySourceKind(req.query.kind)
+      : undefined;
+  const limitRaw = typeof req.query.limit === 'string' ? Number.parseInt(req.query.limit, 10) : 20;
+  const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(100, limitRaw) : 20;
+
+  const weekMemories = getCurrentWeekMemories(storyMemories);
+  const matches = searchStoryMemories(weekMemories, {
+    text: q,
+    channelHandle: channel,
+    sourceKind: typeof req.query.kind === 'string' ? sourceKind : undefined,
+    limit,
+  });
+
+  res.json({
+    ok: true,
+    totalWeekMemories: weekMemories.length,
+    count: matches.length,
+    results: matches.map((m) => ({
+      score: m.score,
+      matchedTerms: m.matchedTerms,
+      memory: m.memory,
+    })),
+  });
+});
+
+app.post('/api/ai/consistency-verdict', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const caller = verifyWorkspaceCaller(req);
+  if (!caller.ok) {
+    res.status(caller.statusCode).json({ ok: false, error: caller.error });
+    return;
+  }
+
+  const originalText = typeof req.body?.originalText === 'string' ? req.body.originalText : '';
+  const englishText = typeof req.body?.englishText === 'string' ? req.body.englishText : undefined;
+  const amharicText = typeof req.body?.amharicText === 'string' ? req.body.amharicText : undefined;
+  const memorySummary = typeof req.body?.memorySummary === 'string' ? req.body.memorySummary : undefined;
+  const channelHandle = typeof req.body?.channelHandle === 'string' ? req.body.channelHandle : undefined;
+  const channelName = typeof req.body?.channelName === 'string' ? req.body.channelName : undefined;
+  const reportedBy = normalizeSourceList(req.body?.reportedBy);
+  const entities = Array.isArray(req.body?.entities)
+    ? req.body.entities.filter((e: unknown): e is string => typeof e === 'string')
+    : undefined;
+  const claims = Array.isArray(req.body?.claims)
+    ? req.body.claims.filter((c: unknown): c is string => typeof c === 'string')
+    : undefined;
+  const postId = typeof req.body?.postId === 'string' ? req.body.postId : null;
+  const excludeMemoryIds = Array.isArray(req.body?.excludeMemoryIds)
+    ? req.body.excludeMemoryIds.filter((id: unknown): id is string => typeof id === 'string')
+    : undefined;
+
+  const pool = getSyncedGeminiPool();
+  const verdict = await withMemoryVerdictLock(async () =>
+    runConsistencyVerdictAgent({
+      pool,
+      memories: storyMemories,
+      candidate: {
+        postId,
+        channelHandle,
+        channelName,
+        originalText,
+        englishText,
+        amharicText,
+        memorySummary,
+        entities,
+        claims,
+        reportedBy,
+        sourceKind: normalizeMemorySourceKind(req.body?.sourceKind),
+        storyKey: typeof req.body?.storyKey === 'string' ? req.body.storyKey : undefined,
+        excludeMemoryIds,
+      },
+    })
+  );
+
+  res.json(verdict);
 });
 
 if (process.env.NODE_ENV !== 'production') {

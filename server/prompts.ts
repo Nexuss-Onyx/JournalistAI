@@ -15,6 +15,11 @@ export interface LoadedFinalJournalistPrompts {
   skillGuide: string;
 }
 
+export interface LoadedConsistencyVerdictPrompts {
+  systemPrompt: string;
+  skillGuide: string;
+}
+
 const FALLBACK_SYSTEM_PROMPT =
   'You are a strict bilingual Ethiopian sports translator-journalist. First reject pure ads or empty noise and strip unrelated bottom sponsor lines. Stage 1: translate completely and line by line into natural native football English (resolving all names and idioms accurately in English first). Stage 2: translate ONLY from that clean English into very natural, everyday conversational Ethiopian Amharic—casual simple singular he/she verbs (e.g. ቢያደርገውም / ብታደርገውም, ጽፏል, አለ), NEVER stiff honorific plurals like ቢያደርጉትም—preserving exact meaning, line breaks, and direct 1st/2nd person inside quotes. Always put spaces between first and last names (e.g. ማውሪሲዮ ፖቼቲኖ, ፋብሪዝዮ ሮማኖ, ሳሙኤል ላክኸርስት), never chop or stutter words, and output pure Ethiopic script with zero foreign glyphs.';
 
@@ -27,8 +32,15 @@ const FALLBACK_FINAL_JOURNALIST_SYSTEM =
 const FALLBACK_FINAL_JOURNALIST_SKILL =
   'Use clean \\n\\n blank lines between 1-2 sentence beats so mobile readers never face a wall of text. Pick the right archetype (#NEW minimal, top 1-line summary + !!, #UPDATE + | 🎖, - or ◍ bullet list, #ጥሩ_እይታ analytical hierarchy ONLY for unique posts, dynamic human emoji + minimal hashtag, or airy match report). Never invent or omit facts. End with @united_editor on two stacked lines.';
 
+const FALLBACK_CONSISTENCY_VERDICT_SYSTEM =
+  'You are the Isolated Weekly Memory, Cross-Channel Deduplication & Consistency Verdict Agent sitting before the Final Journalist Polisher. Inspect the incoming football post against all rolling 7-day weekly memories (with attached originalText for top matches) WITHOUT modifying the post text. Reject cross-channel duplicates and next-day recycled news (reject_duplicate). Link separated coach press-conference or interview statements (link_continuation). On independent source corroboration: 1st source -> approve_new; 2nd distinct trusted source confirming same/similar claim (e.g. Fabrizio -> Ornstein) -> confirm_short (directing Final Polisher to output short confirmation like ኦርኔስቴንም አረጋግጦታል); 2nd source with new details -> confirm_with_new_detail; 3rd/4th/5th+ source repeating same story -> reject_redundant_source.';
+
+const FALLBACK_CONSISTENCY_VERDICT_SKILL =
+  'Cross-channel exact/paraphrased duplicates -> reject_duplicate. Same-channel distinct coach quotes -> link_continuation. 2nd independent source confirmation -> confirm_short or confirm_with_new_detail. 3rd+ source echo -> reject_redundant_source.';
+
 let cachedPrompts: LoadedEditorialPrompts | null = null;
 let cachedFinalJournalistPrompts: LoadedFinalJournalistPrompts | null = null;
+let cachedConsistencyVerdictPrompts: LoadedConsistencyVerdictPrompts | null = null;
 
 function resolvePromptFile(fileName: string): string | null {
   const candidates = [
@@ -123,6 +135,29 @@ export function buildFinalJournalistSystemInstruction(watermarkHandle = '@united
     return base;
   }
   return `${base}\n\n---\n\nActive destination watermark handle for this post: \`${normalizedHandle}\` (place stacked twice at the very bottom).`;
+}
+
+export function loadConsistencyVerdictPrompts(
+  forceReload = false
+): LoadedConsistencyVerdictPrompts {
+  if (cachedConsistencyVerdictPrompts && !forceReload) {
+    return cachedConsistencyVerdictPrompts;
+  }
+
+  const systemPrompt =
+    resolvePromptFile('consistency-verdict-system-prompt.md') ||
+    FALLBACK_CONSISTENCY_VERDICT_SYSTEM;
+  const skillGuide =
+    resolvePromptFile('consistency-verdict-skill.md') ||
+    FALLBACK_CONSISTENCY_VERDICT_SKILL;
+
+  cachedConsistencyVerdictPrompts = { systemPrompt, skillGuide };
+  return cachedConsistencyVerdictPrompts;
+}
+
+export function buildConsistencyVerdictSystemInstruction(): string {
+  const { systemPrompt, skillGuide } = loadConsistencyVerdictPrompts();
+  return `${systemPrompt}\n\n---\n\n${skillGuide}`;
 }
 
 export function normalizeWatermarkHandle(handle?: string): string {

@@ -178,6 +178,20 @@ Fabrizio Romano | 🎖
 *Best for: Manager press conferences, Fabrizio quotes, Jamie Carragher/pundit analysis.*
 - **Pattern**: Speaker line (`🗣️ ፋብሪዝዮ ሮማኖ፦` or `🎙 ጄሚ ካራገር፦`) → blank line → direct quote inside `«...»` preserving exact 1st/2nd person (`እኛ`, `እኔ`) broken cleanly by `\n\n` if multi-paragraph → watermark.
 
+### Archetype I — 2nd-Source Short Confirmation (`confirm_short` / `confirm_with_new_detail`)
+*Best for: When the Consistency Agent passes a directive that an earlier primary source (e.g., Fabrizio Romano) already broke the story and a 2nd trusted source (e.g., David Ornstein) just confirmed it.*
+- **Pattern (Exact/Similar Confirmation)**: Do **NOT** repeat the whole story description again! Write a punchy 1–2 line confirmation (`...ም አረጋግጦታል !!` / `ኦርኔስቴንም አረጋግጦታል !!`) + minimal source bracket + double watermark.
+- **Gold Benchmark (`confirm_short`)**:
+```text
+ዴቪድ ኦርንስታይንም የብርያን ኤምቤሞን የማንቸስተር ዩናይትድ ዝውውር አረጋግጦታል !!
+
+[ David Ornstein ]
+
+@united_editor
+@united_editor
+```
+- **Pattern (2nd Source + Distinct New Detail)**: Briefly confirm (`...ም አረጋግጦታል !!`) in line 1, then deliver ONLY the genuinely new figure/statement/condition cleanly without re-telling already-published context.
+
 ---
 
 ## 3. Anti-AI & Verification Checklist Before Returning `polishedText`

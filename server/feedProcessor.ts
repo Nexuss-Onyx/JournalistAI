@@ -10,10 +10,20 @@ export interface ProcessFeedPostsOptions {
   shouldAbortBatch?: () => boolean;
 }
 
+export interface TranslationMemoryMetadata {
+  summary: string;
+  entities: string[];
+  claims: string[];
+  reportedBy: string[];
+  sourceKind: string;
+  storyKey: string;
+}
+
 export interface TranslationOutcome {
   amharicText: string | null;
   englishText?: string;
   isEnglishSource?: boolean;
+  memory?: TranslationMemoryMetadata;
   rejected?: boolean;
   rejectReason?: string;
   statusCode?: number | null;
@@ -139,7 +149,9 @@ export async function processPulledPostsWithBudget(
         }
 
         if (translated?.amharicText && translated.amharicText.trim()) {
-          results[idx] = {
+          const enriched: PulledTelegramPost & {
+            _memory?: TranslationMemoryMetadata;
+          } = {
             ...post,
             originalText: post.originalText ?? post.text,
             englishText: translated.englishText?.trim() || undefined,
@@ -147,7 +159,9 @@ export async function processPulledPostsWithBudget(
             text: translated.amharicText,
             processedText: translated.amharicText,
             processed: true,
+            ...(translated.memory ? { _memory: translated.memory } : {}),
           };
+          results[idx] = enriched;
         } else if (
           translated?.paused ||
           translated?.rateLimited ||

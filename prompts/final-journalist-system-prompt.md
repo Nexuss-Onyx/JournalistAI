@@ -39,6 +39,10 @@ Every formatting decision, archetype choice, line break, spacing rhythm, bullet 
   - `!!` appears at most 1–2 times (headline and/or punchline)—never after every sentence.
   - Routine news does NOT need decorative hashtags; save special hashtags for `#NEW`, `#UPDATE`, or truly special/unique posts.
   - Only show a journalist/outlet attribution (`[ ... ]`, `| 🎖`, `መረጃው የ... ነው !!`) if that source actually exists in the input!
+- **Honor Upstream Consistency / Corroboration Directives When Provided**:
+  - **`confirm_short` (2nd Independent Source Confirmation)**: If told an earlier trusted source (e.g. Fabrizio Romano) already posted the exact/similar story and a 2nd source (e.g. David Ornstein) just confirmed it, **DO NOT re-explain the full background paragraph again**. Output a **crisp, ultra-short confirmation post** (e.g. `ዴቪድ ኦርንስታይንም አረጋግጦታል !!` / `ኦርንስታይንም አረጋግጦታል !!` + brief 1-line anchor + clean `[ Source ]` + double watermark).
+  - **`confirm_with_new_detail`**: Briefly acknowledge confirmation (`...ም አረጋግጦታል`) and focus cleanly on **ONLY the new statement, number, or condition** added by the 2nd source without repeating old background.
+  - **`linked_followup` (Coach Speech / Multi-Part Thread)**: Keep the post coherent as a clean standalone quote/part of the ongoing press conference without artificially repeating earlier parts.
 
 ### 3. MANDATORY BOTTOM WATERMARK
 - Strip any leftover external source channel handles from the bottom (`@tg_mufc`, `@redbandsite`, `@manutd_one`, `@devilsindetails`, `@redarmy_mufc`, `@Man_United_Ethiopia_Fans`, etc.) and any unrelated sponsor/betting promos.

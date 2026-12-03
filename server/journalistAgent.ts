@@ -11,6 +11,7 @@ import {
   normalizeWatermarkHandle,
   sanitizeProcessedAmharic,
 } from './prompts.js';
+import type { PolisherMode } from './consistencyAgent.js';
 
 export type JournalistArchetype =
   | 'breaking_short'
@@ -114,6 +115,8 @@ export async function runFinalJournalistAgent(params: {
   sourceText?: string;
   instruction?: string;
   watermarkHandle?: string;
+  polisherMode?: PolisherMode;
+  polisherDirective?: string;
 }): Promise<FinalJournalistResult> {
   const inputAmharic = sanitizeProcessedAmharic(params.amharicText || '');
   const sourceText = (params.sourceText || '').trim();
@@ -153,6 +156,16 @@ export async function runFinalJournalistAgent(params: {
     '3. Apply clean Enter / blank-line (\\n\\n) spacing between distinct beats or bullet points so it reads effortlessly on Telegram mobile.',
     '4. Use double exclamation (!!) minimally (max 1-2 places on headline or closer), hashtags ONLY when appropriate (#NEW, #UPDATE, or truly unique/special series/milestone posts), and bracketed/minimal source credit ONLY if a source exists in the input.',
     '5. Strip any old foreign channel handles at the bottom and finish cleanly with a blank line + double watermark.',
+    params.polisherMode && params.polisherMode !== 'standard' && params.polisherMode !== 'none'
+      ? `UPSTREAM CONSISTENCY AGENT DIRECTIVE (Mode: ${params.polisherMode}):\n${
+          params.polisherDirective?.trim() ||
+          (params.polisherMode === 'confirm_short'
+            ? '2nd independent source confirms an already-posted story. Output an ultra-short confirmation (e.g., "...ም አረጋግጦታል !!") instead of repeating the full background.'
+            : params.polisherMode === 'confirm_with_new_detail'
+              ? '2nd source confirms core story and adds new detail. Briefly confirm and highlight only the new statement/detail.'
+              : 'Coherent follow-up part of an ongoing coach speech or story thread.')
+        }`
+      : null,
     params.instruction?.trim()
       ? `Editor style preference:\n${params.instruction.trim()}`
       : null,

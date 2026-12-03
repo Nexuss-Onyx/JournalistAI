@@ -1181,9 +1181,10 @@ export default function App() {
       ].filter((p) => p.channelId === stillTracked.id);
 
       const isPausedPayload = Boolean(data.paused || data.aiWarning?.paused);
+      const effectiveFilteredCount = Math.max(0, (data.filteredCount ?? 0) - (data.rejectedCount ?? 0));
       const droppedForTranslationFailure =
         isPausedPayload ||
-        ((data.filteredCount ?? 0) > 0 && data.posts.length === 0);
+        (effectiveFilteredCount > 0 && data.posts.length === 0);
 
       const computedBaseline = !hasEstablishedBaseline
         ? !isPausedPayload &&

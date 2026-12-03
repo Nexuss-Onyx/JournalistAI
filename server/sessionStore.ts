@@ -8,6 +8,11 @@ import {
   mergeWorkspaceStates,
   type SharedWorkspaceState,
 } from '../src/utils/workspaceSync.js';
+import {
+  getCurrentWeekMemories,
+  normalizeStoryMemoryRecord,
+  type StoryMemoryRecord,
+} from './storyMemory.js';
 
 export const TELEGRAM_BACKUP_COOKIE_NAME = 'ja_tg_session';
 
@@ -24,6 +29,7 @@ export interface PersistedAppState {
   version: 1;
   telegramSession: PersistedTelegramSessionState;
   workspace: SharedWorkspaceState;
+  storyMemories?: StoryMemoryRecord[];
 }
 
 export function hashSessionString(session: string): string {
@@ -48,6 +54,7 @@ export function createEmptyPersistedAppState(): PersistedAppState {
     version: 1,
     telegramSession: createEmptyTelegramSessionState(),
     workspace: createEmptyWorkspaceState(),
+    storyMemories: [],
   };
 }
 
@@ -125,6 +132,13 @@ export function normalizePersistedAppState(raw: unknown): PersistedAppState {
         : emptyWs.deletedPostIds,
       updatedAt: typeof rawWs.updatedAt === 'number' ? rawWs.updatedAt : 0,
     };
+  }
+
+  if (Array.isArray(obj.storyMemories)) {
+    const normalizedMemories = obj.storyMemories
+      .map((item) => normalizeStoryMemoryRecord(item))
+      .filter((item): item is StoryMemoryRecord => item !== null);
+    base.storyMemories = getCurrentWeekMemories(normalizedMemories);
   }
 
   return base;
@@ -317,10 +331,16 @@ export class PersistentSessionStore {
               })
             : local.workspace;
 
+        const mergedMemories = getCurrentWeekMemories([
+          ...(remote.storyMemories ?? []),
+          ...(local.storyMemories ?? []),
+        ]);
+
         this.state = {
           version: 1,
           telegramSession: nextTg,
           workspace: mergedWs,
+          storyMemories: mergedMemories,
         };
         return true;
       } catch {
@@ -387,6 +407,15 @@ export class PersistentSessionStore {
     this.state = {
       ...current,
       workspace,
+    };
+    return this.scheduleDiskWrite();
+  }
+
+  updateStoryMemories(storyMemories: StoryMemoryRecord[]): Promise<void> {
+    const current = this.getState();
+    this.state = {
+      ...current,
+      storyMemories: getCurrentWeekMemories(storyMemories),
     };
     return this.scheduleDiskWrite();
   }

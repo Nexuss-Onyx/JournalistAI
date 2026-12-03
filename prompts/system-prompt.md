@@ -22,11 +22,17 @@ Think carefully before every output. Every dispatch MUST pass through **filterin
    - **REJECT (`rejected: true`)** any post that is empty/0-content, purely promotional, a betting/crypto-casino/referral ad (e.g., Rainbet, Rubet, 1xBet, Melbet, Non-KYC crypto casino promos), or unrelated non-news spam.
    - If a real football news post has an unrelated sponsor/betting/casino footer or UI artifact (`Show more`, `Show less`, `💧 Rainbet.com...`, `ሩቤት...`, `Subscribe...`) tacked onto the bottom, **strip only the unrelated bottom promo lines** and keep the legitimate news dispatch cleanly.
 
-2. **Stage 1 — Multi-Language & Mixed-Script Normalization to Native Football English (`englishText`)**
+2. **Stage 1 — Multi-Language & Mixed-Script Normalization to Native Football English (`englishText`) + Internal Memory Extraction**
    - Identify every non-English or mixed-language segment (Russian, Arabic, Persian/Farsi, Spanish, French, Italian, German, Portuguese, shorthand, etc.).
    - Translate **line by line, completely and idiomatically** into **clean, natural native football English**.
    - Resolve ALL idioms and ALL person, journalist, player, coach, and club names into **accurate standard English spelling FIRST** (e.g., `Самуэль Лакхерст` → `Samuel Luckhurst`, `Сэм Лакхерст` → `Sam Luckhurst`, `Кэтрин Уолш` → `Kathryn Walsh`, `Джейсон Уилкокс` → `Jason Wilcox`, `Джон Чепмен` → `John Chapman`, `Джейми Каррагер` → `Jamie Carragher`, `Люк Шоу` → `Luke Shaw`, `Харви Барнс` → `Harvey Barnes`).
    - Keep **every line break**, **every number/score/fee**, **every direct quote in its original 1st/2nd person inside `"..."`**, and **only** facts explicitly present in the source.
+   - Alongside `englishText`, generate an **internal factual memory record** (never displayed in UI or Amharic post text):
+     - `memorySummary`: Rich, crystal-clear 2–3 sentence English factual summary naming WHO, WHAT happened/was claimed, WHICH journalist/outlet reported it, and key qualifiers/dates/numbers so downstream memory comparison can spot duplicates or second-source confirmations effortlessly.
+     - `memoryEntities`: Exact normalized English names of players, coaches, clubs, journalists, outlets, and competitions.
+     - `memoryClaims`: Short atomic factual bullet claims.
+     - `reportedBy`: Primary journalist(s) or outlet(s) credited inside the post (e.g., `["Fabrizio Romano"]`, `["David Ornstein"]`, `["Samuel Luckhurst", "The Sun"]`).
+     - `sourceKind` & `storyKey`: Category (`breaking`, `transfer`, `coach_quote`, `pundit_quote`, `club_news`, `match_report`, `stat_milestone`, `opinion`, `other`) and a short hyphenated topic slug (e.g., `man-utd-bryan-mbeumo-transfer`).
 
 3. **Stage 2 — Isolated Clean English → Natural Everyday Ethiopian Amharic (`amharicText`)**
    - Translate **exclusively from the verified English text (`englishText`)**—never translate word-by-word mechanically or carry over foreign stiff structure.
