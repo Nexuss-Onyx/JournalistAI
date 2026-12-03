@@ -1884,7 +1884,33 @@ export async function fetchMtprotoOriginalMessages(
     });
   }
 
-  posts.sort((a, b) => b.messageId - a.messageId);
+  // Collapse consecutive posts with the same non-empty mediaGroupId into a single post with a combined media album
+  const mergedPosts: PulledTelegramPost[] = [];
+  for (const post of posts) {
+    const last = mergedPosts[mergedPosts.length - 1];
+    const firstMedia = post.mediaItems?.[0];
+    const lastMedia = last?.mediaItems?.[0];
+    const groupA = firstMedia?.mediaGroupId;
+    const groupB = lastMedia?.mediaGroupId;
+
+    if (groupA && groupB && groupA === groupB && Math.abs(post.messageId - last.messageId) <= 1) {
+      // Merge media items into last post and preserve longest non-empty text
+      const existingIds = new Set(last.mediaItems.map((m) => m.id));
+      const newItems = post.mediaItems.filter((m) => !existingIds.has(m.id));
+      last.mediaItems = [...last.mediaItems, ...newItems];
+      if (!last.text.trim() && post.text.trim()) {
+        last.text = post.text;
+      }
+      if (post.messageId > last.messageId) {
+        last.messageId = post.messageId;
+        last.id = post.id;
+      }
+    } else {
+      mergedPosts.push(post);
+    }
+  }
+
+  mergedPosts.sort((a, b) => b.messageId - a.messageId);
 
   return {
     ok: true,
@@ -1892,8 +1918,8 @@ export async function fetchMtprotoOriginalMessages(
     channelName: details.channelName,
     channelHandle: details.channelHandle,
     verified: details.verified,
-    posts,
-    latestMessageId: maxSeenMessageId ?? (posts.length > 0 ? posts[0].messageId : null),
+    posts: mergedPosts,
+    latestMessageId: maxSeenMessageId ?? (mergedPosts.length > 0 ? mergedPosts[0].messageId : null),
   };
   } finally {
     releaseSlot();
