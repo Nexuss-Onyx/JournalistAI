@@ -1,4 +1,8 @@
 import type { MediaItem, NewsPost, PulledTelegramPost, TelegramChannel } from '../types.js';
+import {
+  normalizeCustomEmojiText,
+  normalizeTelegramHtmlCustomEmojis,
+} from './emojiNormalizer.js';
 import { formatChannelTitle } from './feedLogic.js';
 
 export function getPollTargetUsernames(channels: TelegramChannel[]): string[] {
@@ -96,11 +100,12 @@ function extractDivInnerHtml(source: string, classSubstring: string): string | n
 }
 
 function htmlMessageTextToPlain(rawHtml: string): string {
-  const withBreaks = rawHtml
+  const withNormalizedCustomEmojis = normalizeTelegramHtmlCustomEmojis(rawHtml);
+  const withBreaks = withNormalizedCustomEmojis
     .replace(/<br\s*\/?>/gi, '\n')
     .replace(/<\/(p|blockquote|pre|li)>/gi, '\n');
   const stripped = withBreaks.replace(/<[^>]+>/g, '');
-  return decodeHtmlEntities(stripped).replace(/\n{3,}/g, '\n\n').trim();
+  return normalizeCustomEmojiText(decodeHtmlEntities(stripped));
 }
 
 function toProxiedTelegramMediaUrl(rawUrl: string): string {
@@ -133,9 +138,15 @@ export function parseTelegramChannelHtml(
     /<meta\s+property=["']og:title["']\s+content=["']([^"']+)["']/i
   )?.[1];
   const rawChannelTitle = headerTitleHtml
-    ? decodeHtmlEntities(headerTitleHtml.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' '))
+    ? normalizeCustomEmojiText(
+        decodeHtmlEntities(
+          normalizeTelegramHtmlCustomEmojis(headerTitleHtml)
+            .replace(/<[^>]+>/g, ' ')
+            .replace(/\s+/g, ' ')
+        )
+      )
     : ogTitle
-      ? decodeHtmlEntities(ogTitle)
+      ? normalizeCustomEmojiText(decodeHtmlEntities(ogTitle))
       : formatChannelTitle(cleanChannel);
 
   const verified =

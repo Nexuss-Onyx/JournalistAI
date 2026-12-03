@@ -192,3 +192,35 @@ test('publishToTelegramChannel hydrates external album URLs when Bot API CDN fet
     globalThis.fetch = originalFetch;
   }
 });
+
+test('publishToTelegramChannel normalizes Telegram custom emoji tags and removes unmappable glyphs before posting', async () => {
+  const originalFetch = globalThis.fetch;
+  let postedText = '';
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    if (url.endsWith('/sendMessage')) {
+      const body = JSON.parse(String(init?.body || '{}')) as { text?: string };
+      postedText = body.text || '';
+      return new Response(
+        JSON.stringify({ ok: true, result: { message_id: 909, chat: { id: 1 } } }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    throw new Error(`Unexpected Bot API call: ${url}`);
+  }) as typeof fetch;
+
+  try {
+    const res = await publishToTelegramChannel({
+      botToken: '123:test-token',
+      targetChannel: '@united_editor',
+      text: '<tg-emoji emoji-id="99"><img alt="🚨"></tg-emoji> \uFFFC\uE005 ማንቸስተር ዩናይትድ አሸነፈ 🔥\uFE0E\n\n@united_editor\n@united_editor',
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.messageId, 909);
+    assert.equal(postedText, '🚨 ማንቸስተር ዩናይትድ አሸነፈ 🔥\n\n@united_editor\n@united_editor');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+

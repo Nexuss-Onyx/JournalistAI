@@ -1,4 +1,5 @@
 import type { PulledTelegramPost } from '../src/types.js';
+import { normalizeCustomEmojiText } from '../src/utils/emojiNormalizer.js';
 import type { CoherenceAuditResult } from './coherenceAgent.js';
 import type { ConsistencyVerdictResult } from './consistencyAgent.js';
 import type { TranslationMemoryMetadata, TranslationOutcome } from './feedProcessor.js';
@@ -60,7 +61,7 @@ async function runWithTimeout<T>(
 export async function processUpcomingPostsPipeline(params: {
   rawPosts: PulledTelegramPost[];
   checkRedundancy: (post: PulledTelegramPost) => Promise<ConsistencyVerdictResult>;
-  translatePost: (rawOriginal: string) => Promise<TranslationOutcome>;
+  translatePost: (rawOriginal: string, post?: PulledTelegramPost) => Promise<TranslationOutcome>;
   auditCoherence: (input: {
     amharicText: string;
     sourceText: string;
@@ -123,15 +124,17 @@ export async function processUpcomingPostsPipeline(params: {
       break;
     }
 
-    const rawOriginal = post.text.trim();
+    const rawOriginal = normalizeCustomEmojiText(post.text).trim();
+    const normalizedPost: PulledTelegramPost =
+      rawOriginal === post.text ? post : { ...post, text: rawOriginal };
 
     // Captionless media-only posts have no text to translate/audit/polish
     if (!rawOriginal) {
-      if (post.mediaItems.length > 0) {
+      if (normalizedPost.mediaItems.length > 0) {
         acceptedPosts.push({
-          ...post,
+          ...normalizedPost,
           text: '',
-          originalText: post.originalText ?? '',
+          originalText: normalizedPost.originalText ?? '',
           processedText: '',
           processed: true,
         });
@@ -141,7 +144,7 @@ export async function processUpcomingPostsPipeline(params: {
       continue;
     }
 
-    if (opts.isPureAdOrEmptyFn?.(rawOriginal, post.mediaItems.length)) {
+    if (opts.isPureAdOrEmptyFn?.(rawOriginal, normalizedPost.mediaItems.length)) {
       adOrEmptyRejectedCount += 1;
       continue;
     }
@@ -167,7 +170,7 @@ export async function processUpcomingPostsPipeline(params: {
         | { status: 'halt' }
       > => {
         // 1. Redundancy / Consistency Verdict Agent on RAW SOURCE ORIGINAL first
-        const verdict = await params.checkRedundancy(post);
+        const verdict = await params.checkRedundancy(normalizedPost);
         if (!verdict.ok) {
           return { status: 'halt' };
         }
@@ -186,7 +189,7 @@ export async function processUpcomingPostsPipeline(params: {
         }
 
         // 2. Post Translate / Transliterate Agent
-        const translated = await params.translatePost(rawOriginal);
+        const translated = await params.translatePost(rawOriginal, normalizedPost);
         if (translated.rejected) {
           return { status: 'rejected_ad' };
         }
@@ -239,8 +242,11 @@ export async function processUpcomingPostsPipeline(params: {
 
         // 5. All gates passed -> build final JournalistAI feed post & record in memory
         const finalPost: PulledTelegramPost = {
-          ...post,
-          originalText: post.originalText ?? rawOriginal,
+          ...normalizedPost,
+          originalText:
+            (normalizedPost.originalText
+              ? normalizeCustomEmojiText(normalizedPost.originalText)
+              : '') || rawOriginal,
           englishText: translated.englishText?.trim() || undefined,
           isEnglishSource: translated.isEnglishSource,
           text: polished.polishedText,
@@ -252,7 +258,7 @@ export async function processUpcomingPostsPipeline(params: {
             ? { polisherDirective: verdict.polisherDirective }
             : {}),
           storyThreadId: verdict.storyThreadId,
-          memoryId: `mem-${post.id}`,
+          memoryId: `mem-${normalizedPost.id}`,
         };
 
         await params.onPostAccepted?.({

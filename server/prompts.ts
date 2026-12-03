@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { normalizeCustomEmojiText } from '../src/utils/emojiNormalizer.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -282,7 +283,9 @@ function isAdOrPromoLine(line: string): boolean {
  * while preserving legitimate news content and journalistic credits.
  */
 export function stripUnrelatedBottomAds(rawText: string): string {
-  const lines = rawText.replace(/\r\n/g, '\n').split('\n');
+  const normalized = normalizeCustomEmojiText(rawText);
+  if (!normalized) return '';
+  const lines = normalized.replace(/\r\n/g, '\n').split('\n');
 
   // Drop trailing UI artifacts or promo lines from the bottom up
   while (lines.length > 0) {
@@ -303,7 +306,7 @@ export function stripUnrelatedBottomAds(rawText: string): string {
  * Returns true if the post is empty (with no media) or purely promotional/non-news spam.
  */
 export function isPureAdOrEmptyPost(rawText: string, mediaCount = 0): boolean {
-  const trimmed = rawText.trim();
+  const trimmed = normalizeCustomEmojiText(rawText).trim();
   if (!trimmed) {
     return mediaCount <= 0;
   }
@@ -367,7 +370,7 @@ export function sanitizeProcessedAmharic(rawOutput: string): string {
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 
-  return cleaned;
+  return normalizeCustomEmojiText(cleaned);
 }
 
 export function normalizeTextCacheKey(text: string): string {

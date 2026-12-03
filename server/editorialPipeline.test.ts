@@ -387,3 +387,59 @@ test('processUpcomingPostsPipeline keeps captionless media-only posts while reje
   assert.equal(result.adOrEmptyRejectedCount, 1);
   assert.equal(result.haltedForPauseOrError, false);
 });
+
+test('processUpcomingPostsPipeline normalizes custom emoji artifacts before Redundancy/Translate and converts custom-glyph-only media captions cleanly', async () => {
+  let seenRedundancyText = '';
+  let seenTranslateText = '';
+
+  const textPost = makeRawPost({
+    id: 'msg-custom-1',
+    messageId: 501,
+    text: '<tg-emoji emoji-id="1"><img alt="🚨"></tg-emoji> \uFFFC\uE002 Bruno Fernandes scores twice! 🔥\uFE0E',
+  });
+  const unmappedMediaPost = makeRawPost({
+    id: 'msg-custom-media',
+    messageId: 502,
+    text: '\uFFFC\uE001',
+    mediaItems: [{ id: 'm-502', url: 'data:image/png;base64,iVBOR', type: 'image' }],
+  });
+
+  const result = await processUpcomingPostsPipeline({
+    rawPosts: [textPost, unmappedMediaPost],
+    checkRedundancy: async (post) => {
+      seenRedundancyText = post.text;
+      return makeApprovedVerdict();
+    },
+    translatePost: async (rawOriginal) => {
+      seenTranslateText = rawOriginal;
+      return {
+        amharicText: '🚨 ብሩኖ ፈርናንዴዝ ሁለት ጎሎችን አስቆጠረ! 🔥',
+        englishText: rawOriginal,
+        isEnglishSource: true,
+      };
+    },
+    auditCoherence: async ({ amharicText }) => ({
+      ok: true,
+      auditedAmharic: amharicText,
+      issuesFixed: [],
+      auditSummary: 'Clean',
+      usedFallback: false,
+    }),
+    polishFinal: async ({ amharicText }) => ({
+      ok: true,
+      polishedText: `${amharicText}\n\n@united_editor`,
+      archetype: 'breaking_short',
+      editSummary: 'Polished',
+      usedFallback: false,
+    }),
+  });
+
+  assert.equal(seenRedundancyText, '🚨 Bruno Fernandes scores twice! 🔥');
+  assert.equal(seenTranslateText, '🚨 Bruno Fernandes scores twice! 🔥');
+  assert.equal(result.posts.length, 2);
+  assert.equal(result.posts[0].id, 'msg-custom-media');
+  assert.equal(result.posts[0].processed, true);
+  assert.equal(result.posts[1].id, 'msg-custom-1');
+  assert.ok(result.posts[1].text.includes('🚨'));
+});
+

@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import type { MediaItem } from '../src/types.js';
+import { normalizeCustomEmojiText } from '../src/utils/emojiNormalizer.js';
 import { normalizeTargetChannelInput } from '../src/utils/publishingLogic.js';
 
 const TELEGRAM_BOT_API_BASE = 'https://api.telegram.org';
@@ -451,7 +452,7 @@ export async function publishToTelegramChannel(params: {
     return { ok: false, error: normalized.error };
   }
 
-  const trimmedText = params.text.trim();
+  const trimmedText = normalizeCustomEmojiText(params.text || '');
   const validMedia = Array.isArray(params.mediaItems)
     ? params.mediaItems.filter((item) => Boolean(item && typeof item.url === 'string' && item.url.trim()))
     : [];

@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { normalizeCustomEmojiText } from './src/utils/emojiNormalizer.js';
 import {
   decodeHtmlEntities,
   filterIncomingPostsSinceAdded,
@@ -195,15 +196,16 @@ const inFlightTranslations = new Map<string, Promise<EditorialTranslationResult>
 
 async function translatePostWithEditorialSkill(
   rawSource: string,
-  options?: { skipCoherenceAudit?: boolean }
+  options?: { skipCoherenceAudit?: boolean; hasMedia?: boolean }
 ): Promise<EditorialTranslationResult> {
   const skipCoherenceAudit = Boolean(options?.skipCoherenceAudit);
-  const trimmed = rawSource.trim();
+  const hasMedia = Boolean(options?.hasMedia);
+  const trimmed = normalizeCustomEmojiText(rawSource).trim();
   if (!trimmed) {
     return { amharicText: '', englishText: '', isEnglishSource: true };
   }
 
-  if (isPureAdOrEmptyPost(trimmed, 0)) {
+  if (isPureAdOrEmptyPost(trimmed, hasMedia ? 1 : 0)) {
     return {
       amharicText: null,
       rejected: true,
@@ -217,6 +219,16 @@ async function translatePostWithEditorialSkill(
       amharicText: null,
       rejected: true,
       rejectReason: 'Pure advertisement or non-news post ignored.',
+    };
+  }
+
+  // If post has attached media and a non-ad emoji/symbol-only caption (e.g. "🔥" or "👀"),
+  // keep the normalized emoji caption intact so media posts are never rejected as empty text.
+  if (hasMedia && isPureAdOrEmptyPost(cleanedSource, 0)) {
+    return {
+      amharicText: cleanedSource,
+      englishText: cleanedSource,
+      isEnglishSource: true,
     };
   }
 
@@ -2074,8 +2086,11 @@ async function fetchSingleChannelPoll(
           }
           return verdict;
         },
-        translatePost: async (rawOriginal) =>
-          translatePostWithEditorialSkill(rawOriginal, { skipCoherenceAudit: true }),
+        translatePost: async (rawOriginal, post) =>
+          translatePostWithEditorialSkill(rawOriginal, {
+            skipCoherenceAudit: true,
+            hasMedia: Boolean(post && post.mediaItems.length > 0),
+          }),
         auditCoherence: async ({ amharicText, sourceText, englishText }) => {
           const audited = await runCoherenceAuditAgent({
             pool,
@@ -2778,7 +2793,11 @@ app.post('/api/ai/resume', async (req, res) => {
 });
 
 app.post('/api/ai/translate', async (req, res) => {
-  const rawSource = typeof req.body?.sourceText === 'string' ? req.body.sourceText.trim() : '';
+  const rawSource =
+    typeof req.body?.sourceText === 'string'
+      ? normalizeCustomEmojiText(req.body.sourceText).trim()
+      : '';
+  const hasMedia = Boolean(req.body?.hasMedia);
   if (!rawSource) {
     res.status(400).json({ error: 'Source post text is required.' });
     return;
@@ -2802,7 +2821,7 @@ app.post('/api/ai/translate', async (req, res) => {
     rejectReason,
     error,
     statusCode,
-  } = await translatePostWithEditorialSkill(rawSource);
+  } = await translatePostWithEditorialSkill(rawSource, { hasMedia });
   const poolStatus = pool.getStatus();
   if (poolStatus.paused) {
     syncAiPauseToWorkspace(poolStatus);
@@ -2829,8 +2848,10 @@ app.post('/api/ai/translate', async (req, res) => {
 app.post('/api/ai/adjust', async (req, res) => {
   const { originalText, currentAmharic, instruction, history } = req.body ?? {};
 
-  const amharicDraft = typeof currentAmharic === 'string' ? currentAmharic.trim() : '';
-  const sourceText = typeof originalText === 'string' ? originalText.trim() : '';
+  const amharicDraft =
+    typeof currentAmharic === 'string' ? normalizeCustomEmojiText(currentAmharic).trim() : '';
+  const sourceText =
+    typeof originalText === 'string' ? normalizeCustomEmojiText(originalText).trim() : '';
   const effectiveText = amharicDraft || sourceText;
 
   if (!effectiveText) {

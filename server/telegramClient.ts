@@ -3,6 +3,12 @@ import { Api, TelegramClient, sessions } from 'telegram';
 import { Logger, LogLevel } from 'telegram/extensions/Logger.js';
 import { computeCheck } from 'telegram/Password.js';
 import type { MediaItem, PulledTelegramPost } from '../src/types.js';
+import {
+  extractStandardEmojiFromText,
+  normalizeCustomEmojiText,
+  replaceMtprotoCustomEmojiEntities,
+  type MtprotoCustomEmojiEntityInput,
+} from '../src/utils/emojiNormalizer.js';
 import { formatRelativeTimeLabel } from '../src/utils/telegramPollParser.js';
 import {
   isPermanentTelegramAuthError,
@@ -16,6 +22,91 @@ import {
 
 const { StringSession } = sessions;
 const IS_SERVERLESS = Boolean(process.env.VERCEL);
+
+const MAX_CUSTOM_EMOJI_CACHE = 1_000;
+const customEmojiAltCache = new Map<string, string>();
+
+function setCachedCustomEmojiAlt(docId: string, alt: string): void {
+  if (!docId) return;
+  if (customEmojiAltCache.has(docId)) {
+    customEmojiAltCache.delete(docId);
+  } else if (customEmojiAltCache.size >= MAX_CUSTOM_EMOJI_CACHE) {
+    const oldest = customEmojiAltCache.keys().next().value;
+    if (oldest !== undefined) customEmojiAltCache.delete(oldest);
+  }
+  customEmojiAltCache.set(docId, alt);
+}
+
+async function resolveMtprotoCustomEmojiAlts(
+  client: TelegramClient,
+  messages: Api.Message[]
+): Promise<void> {
+  const missingByKey = new Map<string, Api.MessageEntityCustomEmoji['documentId']>();
+  for (const msg of messages) {
+    if (!(msg instanceof Api.Message) || !Array.isArray(msg.entities)) continue;
+    const rawMsg = typeof msg.message === 'string' ? msg.message : '';
+    for (const ent of msg.entities) {
+      if (
+        !(ent instanceof Api.MessageEntityCustomEmoji) ||
+        typeof ent.offset !== 'number' ||
+        typeof ent.length !== 'number' ||
+        ent.documentId === undefined
+      ) {
+        continue;
+      }
+      const slice =
+        ent.offset >= 0 && ent.length > 0 && ent.offset + ent.length <= rawMsg.length
+          ? rawMsg.slice(ent.offset, ent.offset + ent.length)
+          : '';
+      // Skip RPC if message text already holds a valid standard Unicode emoji fallback
+      if (extractStandardEmojiFromText(slice)) continue;
+      const docKey = String(ent.documentId);
+      if (!customEmojiAltCache.has(docKey) && !missingByKey.has(docKey)) {
+        missingByKey.set(docKey, ent.documentId);
+      }
+    }
+  }
+
+  if (missingByKey.size === 0) return;
+
+  const missingIds = Array.from(missingByKey.entries());
+  const BATCH_SIZE = 50;
+  for (let i = 0; i < missingIds.length; i += BATCH_SIZE) {
+    const batch = missingIds.slice(i, i + BATCH_SIZE);
+    try {
+      const docs = await withTimeout(
+        client.invoke(
+          new Api.messages.GetCustomEmojiDocuments({
+            documentId: batch.map(([, id]) => id),
+          })
+        ),
+        2_500,
+        'getCustomEmojiDocuments'
+      );
+      const returnedDocs = Array.isArray(docs) ? docs : [];
+      for (const doc of returnedDocs) {
+        if (!(doc instanceof Api.Document)) continue;
+        const attrs = Array.isArray(doc.attributes) ? doc.attributes : [];
+        const customAttr = attrs.find(
+          (attr): attr is Api.DocumentAttributeCustomEmoji =>
+            attr instanceof Api.DocumentAttributeCustomEmoji
+        );
+        const docKey = String(doc.id);
+        const altEmoji = extractStandardEmojiFromText(customAttr?.alt) ?? '';
+        setCachedCustomEmojiAlt(docKey, altEmoji);
+      }
+      // Cache empty alt for any requested ID not returned so we don't keep retrying it
+      for (const [docKey] of batch) {
+        if (!customEmojiAltCache.has(docKey)) {
+          setCachedCustomEmojiAlt(docKey, '');
+        }
+      }
+    } catch {
+      // Safe fallback: if Telegram refuses or times out, placeholder stripping still handles it cleanly
+      break;
+    }
+  }
+}
 
 function extractErrorCodeOrMessage(err: unknown): string {
   if (!err || typeof err !== 'object') return String(err || '');
@@ -1684,6 +1775,9 @@ export async function fetchMtprotoOriginalMessages(
   let maxSeenMessageId: number | null = null;
   const fwdPeerCache = new Map<string, string>();
 
+  // Resolve any unmapped MTProto custom emoji documents cleanly into standard Unicode alts
+  await resolveMtprotoCustomEmojiAlts(client, messages);
+
   for (const msg of messages) {
     if (!(msg instanceof Api.Message)) continue;
     if (typeof msg.id === 'number' && Number.isFinite(msg.id)) {
@@ -1693,7 +1787,7 @@ export async function fetchMtprotoOriginalMessages(
     let forwardedFrom: string | undefined = undefined;
     if (msg.fwdFrom) {
       if (msg.fwdFrom.fromName?.trim()) {
-        forwardedFrom = msg.fwdFrom.fromName.trim();
+        forwardedFrom = normalizeCustomEmojiText(msg.fwdFrom.fromName);
       } else {
         const fwdPeer = msg.fwdFrom.fromId ?? msg.fwdFrom.savedFromPeer;
         if (fwdPeer) {
@@ -1715,13 +1809,15 @@ export async function fetchMtprotoOriginalMessages(
             ).catch(() => null);
             if (resolvedFwd instanceof Api.Channel || resolvedFwd instanceof Api.Chat) {
               forwardedFrom =
-                resolvedFwd.title ||
+                normalizeCustomEmojiText(resolvedFwd.title || '') ||
                 (resolvedFwd instanceof Api.Channel && resolvedFwd.username
                   ? `@${resolvedFwd.username}`
                   : undefined);
             } else if (resolvedFwd instanceof Api.User) {
               forwardedFrom =
-                [resolvedFwd.firstName, resolvedFwd.lastName].filter(Boolean).join(' ').trim() ||
+                normalizeCustomEmojiText(
+                  [resolvedFwd.firstName, resolvedFwd.lastName].filter(Boolean).join(' ').trim()
+                ) ||
                 (resolvedFwd.username ? `@${resolvedFwd.username}` : undefined);
             }
             if (peerKey && forwardedFrom) {
@@ -1735,14 +1831,26 @@ export async function fetchMtprotoOriginalMessages(
       }
     }
 
-    let text = (msg.message || '').trim();
-    if (Array.isArray(msg.entities)) {
-      for (const ent of msg.entities) {
-        if (ent instanceof Api.MessageEntityCustomEmoji && typeof ent.offset === 'number' && typeof ent.length === 'number') {
-          // If custom emoji document id is present or text is empty at offset, ensure safe character replacement or keep fallback text
-        }
-      }
-    }
+    const rawMessageText = typeof msg.message === 'string' ? msg.message : '';
+    const customEntities: MtprotoCustomEmojiEntityInput[] = Array.isArray(msg.entities)
+      ? msg.entities
+          .filter(
+            (ent): ent is Api.MessageEntityCustomEmoji =>
+              ent instanceof Api.MessageEntityCustomEmoji &&
+              typeof ent.offset === 'number' &&
+              typeof ent.length === 'number'
+          )
+          .map((ent) => ({
+            offset: ent.offset,
+            length: ent.length,
+            documentId: ent.documentId !== undefined ? String(ent.documentId) : undefined,
+          }))
+      : [];
+    let text = replaceMtprotoCustomEmojiEntities(
+      rawMessageText,
+      customEntities,
+      customEmojiAltCache
+    );
     const mediaGroupId = msg.groupedId ? String(msg.groupedId) : undefined;
     const mediaItems: MediaItem[] = [];
 

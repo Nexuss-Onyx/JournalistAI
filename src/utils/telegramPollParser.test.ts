@@ -699,3 +699,18 @@ test('normalizeIncomingPollCursor and filterIncomingPostsSinceAdded exclude skip
     [14, 11]
   );
 });
+
+test('parseTelegramChannelHtml normalizes <tg-emoji> img alt fallbacks and removes unmappable custom emoji placeholders', () => {
+  const html = `
+<div class="tgme_widget_message_wrap js-widget_message_wrap">
+  <div class="tgme_widget_message" data-post="mufc/91">
+    <div class="tgme_widget_message_text" dir="auto"><tg-emoji emoji-id="555"><picture><img src="a.webp" alt="🔴"></picture></tg-emoji> <tg-emoji emoji-id="777"><span>□</span></tg-emoji> Manchester\uFFFCUnited win 2-0 <tg-emoji emoji-id="888"><b>⚽</b></tg-emoji></div>
+    <time datetime="2026-12-03T08:00:00+00:00">08:00</time>
+  </div>
+</div>`;
+
+  const parsed = parseTelegramChannelHtml(html, 'mufc');
+  assert.equal(parsed.posts.length, 1);
+  assert.equal(parsed.posts[0].text, '🔴 Manchester United win 2-0 ⚽');
+});
+
