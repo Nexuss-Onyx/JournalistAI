@@ -7,6 +7,14 @@ export interface ProcessFeedPostsOptions {
   perPostTimeoutMs?: number;
   batchBudgetMs?: number;
   nowFn?: () => number;
+  shouldAbortBatch?: () => boolean;
+}
+
+export interface TranslationOutcome {
+  amharicText: string | null;
+  statusCode?: number | null;
+  paused?: boolean;
+  rateLimited?: boolean;
 }
 
 async function raceWithTimeout<T>(
@@ -33,21 +41,22 @@ async function raceWithTimeout<T>(
 }
 
 /**
- * Translates fetched Telegram posts into editorial Amharic with strict concurrency
- * and time budgets. Never drops a fetched Telegram post: if translation fails, hits
- * quota/429, or runs past the batch/per-post deadline, the raw original post is
- * preserved with `processed: false` so it appears immediately and can upgrade later.
+ * Translates fetched Telegram posts into editorial Amharic with strict concurrency,
+ * pacing, and time budgets. Unprocessed text posts NEVER land in the feed: if
+ * translation fails, times out, is paused, or hits rate limits/budget, the post is
+ * omitted rather than emitted as raw untranslated text.
  */
 export async function processPulledPostsWithBudget(
   rawPosts: PulledTelegramPost[],
-  translateFn: (text: string) => Promise<{ amharicText: string | null }>,
+  translateFn: (text: string) => Promise<TranslationOutcome>,
   options: ProcessFeedPostsOptions = {}
 ): Promise<PulledTelegramPost[]> {
   if (rawPosts.length === 0) return [];
+  if (options.shouldAbortBatch?.()) return [];
 
   const maxPosts = Math.max(1, options.maxPosts ?? 25);
-  const maxTranslateCount = Math.max(0, options.maxTranslateCount ?? 12);
-  const concurrency = Math.max(1, options.concurrency ?? 3);
+  const maxTranslateCount = Math.max(0, options.maxTranslateCount ?? 10);
+  const concurrency = Math.max(1, options.concurrency ?? 1);
   const perPostTimeoutMs = Math.max(200, options.perPostTimeoutMs ?? 8_000);
   const batchBudgetMs = Math.max(
     400,
@@ -56,18 +65,15 @@ export async function processPulledPostsWithBudget(
   const nowFn = options.nowFn ?? (() => Date.now());
 
   const candidates = rawPosts.slice(0, maxPosts);
-  const results: PulledTelegramPost[] = candidates.map((post) =>
-    !post.text.trim()
+  const results: Array<PulledTelegramPost | null> = candidates.map((post) =>
+    !post.text.trim() && post.mediaItems.length > 0
       ? {
           ...post,
           text: '',
           processedText: '',
           processed: true,
         }
-      : {
-          ...post,
-          processed: false,
-        }
+      : null
   );
 
   const translatableIndices: number[] = [];
@@ -81,14 +87,19 @@ export async function processPulledPostsWithBudget(
   }
 
   if (translatableIndices.length === 0) {
-    return results;
+    return results.filter((item): item is PulledTelegramPost => item !== null);
   }
 
   const deadlineAt = nowFn() + batchBudgetMs;
   let queuePos = 0;
+  let batchHalted = false;
 
   async function worker() {
-    while (queuePos < translatableIndices.length) {
+    while (!batchHalted && queuePos < translatableIndices.length) {
+      if (options.shouldAbortBatch?.()) {
+        batchHalted = true;
+        break;
+      }
       const myPos = queuePos;
       queuePos += 1;
       const idx = translatableIndices[myPos];
@@ -97,17 +108,26 @@ export async function processPulledPostsWithBudget(
 
       const remainingMs = deadlineAt - nowFn();
       if (remainingMs < 350) {
-        // Out of batch time budget — keep { ...post, processed: false } intact
-        continue;
+        batchHalted = true;
+        break;
       }
 
       const timeoutMs = Math.min(perPostTimeoutMs, remainingMs);
       try {
-        const translated = await raceWithTimeout(
-          translateFn(post.text).catch(() => ({ amharicText: null })),
+        const translated = await raceWithTimeout<TranslationOutcome>(
+          translateFn(post.text).catch((err) => {
+            const msg = err instanceof Error ? err.message : String(err ?? '');
+            const is429 = /\b429\b|RESOURCE_EXHAUSTED|rate[_\s-]*limit/i.test(msg);
+            return {
+              amharicText: null,
+              statusCode: is429 ? 429 : null,
+              rateLimited: is429,
+            };
+          }),
           timeoutMs,
           { amharicText: null }
         );
+
         if (translated?.amharicText && translated.amharicText.trim()) {
           results[idx] = {
             ...post,
@@ -115,9 +135,20 @@ export async function processPulledPostsWithBudget(
             processedText: translated.amharicText,
             processed: true,
           };
+        } else if (
+          translated?.paused ||
+          translated?.rateLimited ||
+          translated?.statusCode === 429 ||
+          options.shouldAbortBatch?.()
+        ) {
+          batchHalted = true;
+          break;
         }
       } catch {
-        // Keep raw fallback { ...post, processed: false }
+        if (options.shouldAbortBatch?.()) {
+          batchHalted = true;
+          break;
+        }
       }
     }
   }
@@ -129,5 +160,5 @@ export async function processPulledPostsWithBudget(
     )
   );
 
-  return results;
+  return results.filter((item): item is PulledTelegramPost => item !== null);
 }

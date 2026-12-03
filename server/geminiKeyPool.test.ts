@@ -2,9 +2,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   classifyGeminiError,
+  GEMINI_MODEL_LIMITS,
+  GEMINI_TEXT_MODEL,
   GeminiKeyPool,
   parseGeminiApiKeys,
 } from './geminiKeyPool';
+
+test('model constants lock strictly to gemini-3.5-flash-lite with 15 RPM, 250K TPM, 500 RPD limits', () => {
+  assert.equal(GEMINI_TEXT_MODEL, 'gemini-3.5-flash-lite');
+  assert.deepEqual(GEMINI_MODEL_LIMITS, {
+    model: 'gemini-3.5-flash-lite',
+    rpm: 15,
+    tpm: 250_000,
+    rpd: 500,
+  });
+});
 
 test('parseGeminiApiKeys splits comma-separated keys, trims whitespace, ignores blanks and placeholders, and deduplicates', () => {
   assert.deepEqual(
@@ -31,11 +43,12 @@ test('classifyGeminiError recognizes 429 RESOURCE_EXHAUSTED, auth errors, and tr
   assert.equal(classifyGeminiError(err503).isTransient, true);
 });
 
-test('GeminiKeyPool falls back to next key on 429 without flagging allKeysFailed', async () => {
+test('GeminiKeyPool falls back to next key on 429 without pausing operations', async () => {
   let fakeNow = 1_000_000;
   const pool = new GeminiKeyPool(['key-1', 'key-2', 'key-3'], {
     nowFn: () => fakeNow,
     rateLimitCooldownMs: 60_000,
+    maxRpmWaitMs: 0,
   });
 
   const triedKeys: string[] = [];
@@ -51,29 +64,31 @@ test('GeminiKeyPool falls back to next key on 429 without flagging allKeysFailed
   assert.equal(res.value, 'ok-from-key-2');
   assert.deepEqual(triedKeys, ['key-1', 'key-2']);
   assert.equal(res.status.allKeysFailed, false);
+  assert.equal(res.status.paused, false);
   assert.equal(res.status.totalKeys, 3);
   assert.equal(res.status.exhaustedKeys, 1);
 
-  // Subsequent request skips rate-limited key-1 during cooldown and uses key-2 immediately
+  // Subsequent request skips rate-limited key-1 during cooldown and uses key-3 (lowest RPM used = 0 vs key-2's 1)
   const triedSecond: string[] = [];
   const res2 = await pool.executeWithFallback(async (apiKey) => {
     triedSecond.push(apiKey);
     return `ok2-from-${apiKey}`;
   });
   assert.equal(res2.ok, true);
-  assert.deepEqual(triedSecond, ['key-2']);
+  assert.deepEqual(triedSecond, ['key-3']);
 
   // After cooldown passes, key-1 is eligible again
   fakeNow += 61_000;
   assert.equal(pool.getStatus().exhaustedKeys, 0);
 });
 
-test('GeminiKeyPool sets allKeysFailed warning only when every key fails, and clears on recovery', async () => {
+test('GeminiKeyPool auto-pauses when all keys fail with 429 and stays paused until explicitly resumed', async () => {
   let fakeNow = 2_000_000;
   const pool = new GeminiKeyPool(['key-a', 'key-b'], {
     nowFn: () => fakeNow,
     rateLimitCooldownMs: 30_000,
     allFailedShortCircuitMs: 10_000,
+    maxRpmWaitMs: 0,
   });
 
   const triedAll: string[] = [];
@@ -85,25 +100,110 @@ test('GeminiKeyPool sets allKeysFailed warning only when every key fails, and cl
   assert.equal(failRes.ok, false);
   assert.deepEqual(triedAll, ['key-a', 'key-b']);
   assert.equal(failRes.statusCode, 429);
+  assert.equal(failRes.paused, true);
+  assert.equal(failRes.status.paused, true);
+  assert.equal(failRes.status.pauseReason, 'rate_limit');
   assert.equal(failRes.status.allKeysFailed, true);
   assert.equal(failRes.status.exhaustedKeys, 2);
   assert.match(failRes.status.message ?? '', /All 2 Gemini API keys reached rate limit \(429\)/);
 
-  // Immediate follow-up within short-circuit window does not hammer keys unnecessarily
-  let calledDuringShortCircuit = false;
-  const shortRes = await pool.executeWithFallback(async () => {
-    calledDuringShortCircuit = true;
+  // Even after cooldown elapses, automatic calls remain blocked while auto-paused
+  fakeNow += 120_000;
+  let calledWhilePaused = false;
+  const blockedRes = await pool.executeWithFallback(async () => {
+    calledWhilePaused = true;
     return 'nope';
   });
-  assert.equal(shortRes.ok, false);
-  assert.equal(calledDuringShortCircuit, false);
-  assert.equal(shortRes.status.allKeysFailed, true);
+  assert.equal(blockedRes.ok, false);
+  assert.equal(blockedRes.paused, true);
+  assert.equal(calledWhilePaused, false);
 
-  // Once cooldown expires and a key succeeds, allKeysFailed clears automatically
-  fakeNow += 31_000;
+  // Resuming operations clears pause state and re-enables execution while retaining daily request counts
+  const resumedStatus = pool.resumeOperations();
+  assert.equal(resumedStatus.paused, false);
+  assert.equal(resumedStatus.pauseReason, null);
+  assert.equal(resumedStatus.dailyRequestsUsed, 2);
+
   const recoverRes = await pool.executeWithFallback(async (apiKey) => `recovered-${apiKey}`);
   assert.equal(recoverRes.ok, true);
   assert.equal(recoverRes.value, 'recovered-key-a');
   assert.equal(recoverRes.status.allKeysFailed, false);
+  assert.equal(recoverRes.status.paused, false);
   assert.equal(recoverRes.status.message, null);
 });
+
+test('GeminiKeyPool enforces per-key RPM cap, balances across keys, and enforces RPD daily exhaustion', async () => {
+  let fakeNow = Date.parse('2026-12-03T10:00:00.000Z');
+  const pool = new GeminiKeyPool(['key-1', 'key-2'], {
+    nowFn: () => fakeNow,
+    rpmLimit: 2,
+    rpdLimit: 3,
+    maxRpmWaitMs: 0,
+  });
+
+  // Across 2 keys with 2 RPM each -> capacity is 4 RPM before hitting local RPM ceiling
+  const usedOrder: string[] = [];
+  for (let i = 0; i < 4; i += 1) {
+    const res = await pool.executeWithFallback(async (apiKey) => {
+      usedOrder.push(apiKey);
+      return i;
+    });
+    assert.equal(res.ok, true);
+  }
+  // Balanced evenly: key-1 (0), key-2 (0), key-1 (1), key-2 (1)
+  assert.deepEqual(usedOrder, ['key-1', 'key-2', 'key-1', 'key-2']);
+  assert.equal(pool.getStatus().currentRpmUsed, 4);
+  assert.equal(pool.getStatus().currentRpmCapacity, 4);
+
+  // 5th call inside same 60s window hits RPM throttle WITHOUT auto-pausing (quota window just resets in <60s)
+  let hitUpstream = false;
+  const rpmBlocked = await pool.executeWithFallback(async () => {
+    hitUpstream = true;
+    return 'never';
+  });
+  assert.equal(rpmBlocked.ok, false);
+  assert.equal(rpmBlocked.rateLimited, true);
+  assert.equal(hitUpstream, false);
+  assert.equal(pool.isPaused(), false);
+
+  // Advance 61s -> RPM window resets cleanly, 1 slot left per key before hitting 3 RPD limit
+  fakeNow += 61_000;
+  assert.equal(pool.getStatus().currentRpmUsed, 0);
+
+  const r5 = await pool.executeWithFallback(async () => 'r5');
+  const r6 = await pool.executeWithFallback(async () => 'r6');
+  assert.equal(r5.ok, true);
+  assert.equal(r6.ok, true);
+  assert.equal(pool.getStatus().dailyRequestsUsed, 6);
+  assert.equal(pool.getStatus().dailyRequestsCapacity, 6);
+
+  // Next call sees all keys exhausted at 3 RPD -> auto-pauses operations
+  const rpdBlocked = await pool.executeWithFallback(async () => 'nope');
+  assert.equal(rpdBlocked.ok, false);
+  assert.equal(rpdBlocked.paused, true);
+  assert.equal(rpdBlocked.rateLimited, true);
+  assert.equal(pool.getStatus().pauseReason, 'rate_limit');
+});
+
+test('GeminiKeyPool manual pauseOperations and resumeOperations toggle state cleanly', async () => {
+  const pool = new GeminiKeyPool(['key-1'], { maxRpmWaitMs: 0 });
+  const paused = pool.pauseOperations('manual');
+  assert.equal(paused.paused, true);
+  assert.equal(paused.pauseReason, 'manual');
+
+  let executed = false;
+  const blocked = await pool.executeWithFallback(async () => {
+    executed = true;
+    return 'x';
+  });
+  assert.equal(blocked.ok, false);
+  assert.equal(blocked.paused, true);
+  assert.equal(executed, false);
+
+  const resumed = pool.resumeOperations();
+  assert.equal(resumed.paused, false);
+  const okRes = await pool.executeWithFallback(async () => 'running');
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.value, 'running');
+});
+

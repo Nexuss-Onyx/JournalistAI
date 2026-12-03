@@ -1,9 +1,31 @@
+export const GEMINI_TEXT_MODEL = 'gemini-3.5-flash-lite' as const;
+
+export const GEMINI_MODEL_LIMITS = {
+  model: GEMINI_TEXT_MODEL,
+  rpm: 15,
+  tpm: 250_000,
+  rpd: 500,
+} as const;
+
+export type GeminiPauseReason = 'manual' | 'rate_limit';
+
 export interface GeminiPoolStatus {
+  model: string;
   configured: boolean;
+  paused: boolean;
+  pauseReason: GeminiPauseReason | null;
+  pausedAt: number | null;
   allKeysFailed: boolean;
   totalKeys: number;
   activeKeys: number;
   exhaustedKeys: number;
+  rpmLimit: number;
+  rpdLimit: number;
+  tpmLimit: number;
+  currentRpmUsed: number;
+  currentRpmCapacity: number;
+  dailyRequestsUsed: number;
+  dailyRequestsCapacity: number;
   lastErrorCode: number | null;
   message: string | null;
   failedAt: number | null;
@@ -101,6 +123,8 @@ export interface ExecuteWithFallbackResult<T> {
   value?: T;
   error?: string;
   statusCode?: number | null;
+  paused?: boolean;
+  rateLimited?: boolean;
   usedKeyIndex?: number;
   status: GeminiPoolStatus;
 }
@@ -109,12 +133,24 @@ export interface GeminiKeyPoolOptions {
   rateLimitCooldownMs?: number;
   authErrorCooldownMs?: number;
   allFailedShortCircuitMs?: number;
+  rpmLimit?: number;
+  rpdLimit?: number;
+  tpmLimit?: number;
+  maxRpmWaitMs?: number;
   nowFn?: () => number;
 }
 
 export class GeminiKeyPool {
   private keys: string[] = [];
   private cooldownUntilByKey = new Map<string, number>();
+  private requestTimestampsByKey = new Map<string, number[]>();
+  private dailyCountByKey = new Map<string, { dayKey: string; count: number }>();
+
+  private paused = false;
+  private pauseReason: GeminiPauseReason | null = null;
+  private pausedAt: number | null = null;
+  private pauseMessage: string | null = null;
+
   private allKeysFailed = false;
   private lastErrorCode: number | null = null;
   private lastFailureMessage: string | null = null;
@@ -125,14 +161,71 @@ export class GeminiKeyPool {
   private readonly rateLimitCooldownMs: number;
   private readonly authErrorCooldownMs: number;
   private readonly allFailedShortCircuitMs: number;
+  private readonly rpmLimit: number;
+  private readonly rpdLimit: number;
+  private readonly tpmLimit: number;
+  private readonly maxRpmWaitMs: number;
   private readonly nowFn: () => number;
 
   constructor(initialKeys: string[] = [], options: GeminiKeyPoolOptions = {}) {
     this.rateLimitCooldownMs = options.rateLimitCooldownMs ?? 60_000;
     this.authErrorCooldownMs = options.authErrorCooldownMs ?? 5 * 60_000;
     this.allFailedShortCircuitMs = options.allFailedShortCircuitMs ?? 10_000;
+    this.rpmLimit = Math.max(1, Math.floor(options.rpmLimit ?? GEMINI_MODEL_LIMITS.rpm));
+    this.rpdLimit = Math.max(1, Math.floor(options.rpdLimit ?? GEMINI_MODEL_LIMITS.rpd));
+    this.tpmLimit = Math.max(1_000, Math.floor(options.tpmLimit ?? GEMINI_MODEL_LIMITS.tpm));
+    this.maxRpmWaitMs = Math.max(0, Math.floor(options.maxRpmWaitMs ?? 3_500));
     this.nowFn = options.nowFn ?? (() => Date.now());
     this.syncKeys(initialKeys);
+  }
+
+  private getUtcDayKey(now: number): string {
+    return new Date(now).toISOString().slice(0, 10);
+  }
+
+  private pruneRpmWindow(key: string, now: number): number[] {
+    const existing = this.requestTimestampsByKey.get(key);
+    if (!existing || existing.length === 0) return [];
+    const cutoff = now - 60_000;
+    const pruned = existing.filter((ts) => ts > cutoff && ts <= now + 1000);
+    if (pruned.length !== existing.length) {
+      this.requestTimestampsByKey.set(key, pruned);
+    }
+    return pruned;
+  }
+
+  private getKeyRpmUsed(key: string, now: number): number {
+    return this.pruneRpmWindow(key, now).length;
+  }
+
+  private getNextRpmSlotWaitMs(key: string, now: number): number {
+    const windowTs = this.pruneRpmWindow(key, now);
+    if (windowTs.length < this.rpmLimit) return 0;
+    const oldest = windowTs[0];
+    return Math.max(0, oldest + 60_000 - now);
+  }
+
+  private getKeyDailyCount(key: string, now: number): number {
+    const dayKey = this.getUtcDayKey(now);
+    const entry = this.dailyCountByKey.get(key);
+    if (!entry || entry.dayKey !== dayKey) {
+      return 0;
+    }
+    return entry.count;
+  }
+
+  private recordKeyRequest(key: string, now: number): void {
+    const pruned = this.pruneRpmWindow(key, now);
+    pruned.push(now);
+    this.requestTimestampsByKey.set(key, pruned);
+
+    const dayKey = this.getUtcDayKey(now);
+    const prev = this.dailyCountByKey.get(key);
+    if (!prev || prev.dayKey !== dayKey) {
+      this.dailyCountByKey.set(key, { dayKey, count: 1 });
+    } else {
+      this.dailyCountByKey.set(key, { dayKey, count: prev.count + 1 });
+    }
   }
 
   syncKeys(nextKeys: string[]): void {
@@ -149,32 +242,97 @@ export class GeminiKeyPool {
     this.lastFailureMessage = null;
     this.failedAt = null;
     this.lastProbeAt = null;
+
+    if (this.pauseReason === 'rate_limit') {
+      this.paused = false;
+      this.pauseReason = null;
+      this.pausedAt = null;
+      this.pauseMessage = null;
+    }
   }
 
   hasKeys(): boolean {
     return this.keys.length > 0;
   }
 
+  isPaused(): boolean {
+    return this.paused;
+  }
+
+  pauseOperations(reason: GeminiPauseReason = 'manual', message?: string): GeminiPoolStatus {
+    const now = this.nowFn();
+    this.paused = true;
+    this.pauseReason = reason;
+    this.pausedAt = now;
+    this.pauseMessage =
+      message?.trim() ||
+      (reason === 'manual'
+        ? 'Translations and channel polling are manually paused.'
+        : 'All Gemini API keys reached rate limit (429). Operations are paused until resumed.');
+    return this.getStatus();
+  }
+
+  resumeOperations(options: { resetCooldowns?: boolean } = {}): GeminiPoolStatus {
+    this.paused = false;
+    this.pauseReason = null;
+    this.pausedAt = null;
+    this.pauseMessage = null;
+
+    if (options.resetCooldowns !== false) {
+      this.cooldownUntilByKey.clear();
+      this.allKeysFailed = false;
+      this.lastErrorCode = null;
+      this.lastFailureMessage = null;
+      this.failedAt = null;
+      this.lastProbeAt = null;
+    }
+
+    return this.getStatus();
+  }
+
   getStatus(): GeminiPoolStatus {
     const now = this.nowFn();
     let exhaustedKeys = 0;
+    let currentRpmUsed = 0;
+    let dailyRequestsUsed = 0;
+
     for (const key of this.keys) {
       const until = this.cooldownUntilByKey.get(key) ?? 0;
-      if (until > now) {
+      const dailyUsed = this.getKeyDailyCount(key, now);
+      const rpmUsed = this.getKeyRpmUsed(key, now);
+      currentRpmUsed += rpmUsed;
+      dailyRequestsUsed += dailyUsed;
+
+      if (until > now || dailyUsed >= this.rpdLimit) {
         exhaustedKeys += 1;
       }
     }
+
     const totalKeys = this.keys.length;
     const activeKeys = Math.max(0, totalKeys - exhaustedKeys);
+    const effectiveMessage = this.paused
+      ? (this.pauseMessage ?? this.lastFailureMessage)
+      : this.lastFailureMessage;
 
     return {
+      model: GEMINI_TEXT_MODEL,
       configured: totalKeys > 0,
+      paused: this.paused,
+      pauseReason: this.pauseReason,
+      pausedAt: this.pausedAt,
       allKeysFailed: this.allKeysFailed,
       totalKeys,
       activeKeys,
       exhaustedKeys,
+      rpmLimit: this.rpmLimit,
+      rpdLimit: this.rpdLimit,
+      tpmLimit: this.tpmLimit,
+      currentRpmUsed,
+      currentRpmCapacity: totalKeys * this.rpmLimit,
+      dailyRequestsUsed,
+      dailyRequestsCapacity: totalKeys * this.rpdLimit,
       lastErrorCode: this.lastErrorCode,
-      message: this.lastFailureMessage,
+      message: effectiveMessage,
       failedAt: this.failedAt,
       lastSucceededAt: this.lastSucceededAt,
     };
@@ -196,29 +354,109 @@ export class GeminiKeyPool {
       };
     }
 
-    const ready: Array<{ key: string; index: number }> = [];
-    const cooling: Array<{ key: string; index: number; until: number }> = [];
+    if (this.paused && !options.allowProbe) {
+      const status = this.getStatus();
+      return {
+        ok: false,
+        paused: true,
+        rateLimited: this.pauseReason === 'rate_limit',
+        error:
+          status.message ||
+          (this.pauseReason === 'manual'
+            ? 'Translations and channel polling are manually paused.'
+            : 'Operations are paused because Gemini API keys reached rate limit (429).'),
+        statusCode: this.pauseReason === 'rate_limit' ? 429 : 503,
+        status,
+      };
+    }
 
-    this.keys.forEach((key, index) => {
-      const until = this.cooldownUntilByKey.get(key) ?? 0;
-      if (until <= now) {
-        ready.push({ key, index });
-      } else {
-        cooling.push({ key, index, until });
+    const classifyCandidates = (currentNow: number) => {
+      const ready: Array<{ key: string; index: number; rpmUsed: number }> = [];
+      const rpmFull: Array<{ key: string; index: number; waitMs: number }> = [];
+      const cooling: Array<{ key: string; index: number; until: number }> = [];
+      const dailyExhausted: Array<{ key: string; index: number }> = [];
+
+      this.keys.forEach((key, index) => {
+        if (this.getKeyDailyCount(key, currentNow) >= this.rpdLimit) {
+          dailyExhausted.push({ key, index });
+          return;
+        }
+        const until = this.cooldownUntilByKey.get(key) ?? 0;
+        if (until > currentNow) {
+          cooling.push({ key, index, until });
+          return;
+        }
+        const rpmUsed = this.getKeyRpmUsed(key, currentNow);
+        if (rpmUsed >= this.rpmLimit) {
+          rpmFull.push({
+            key,
+            index,
+            waitMs: this.getNextRpmSlotWaitMs(key, currentNow),
+          });
+          return;
+        }
+        ready.push({ key, index, rpmUsed });
+      });
+
+      // Prefer keys with lowest recent RPM usage to balance load across keys evenly
+      ready.sort((a, b) => a.rpmUsed - b.rpmUsed || a.index - b.index);
+      rpmFull.sort((a, b) => a.waitMs - b.waitMs || a.index - b.index);
+      cooling.sort((a, b) => a.until - b.until || a.index - b.index);
+
+      return { ready, rpmFull, cooling, dailyExhausted };
+    };
+
+    let partition = classifyCandidates(now);
+
+    if (partition.ready.length === 0 && partition.rpmFull.length > 0 && this.maxRpmWaitMs > 0) {
+      const shortestWait = partition.rpmFull[0].waitMs;
+      if (shortestWait > 0 && shortestWait <= this.maxRpmWaitMs) {
+        await new Promise((resolve) => setTimeout(resolve, shortestWait + 25));
+        partition = classifyCandidates(this.nowFn());
       }
-    });
+    }
 
-    cooling.sort((a, b) => a.until - b.until);
+    const currentNow = this.nowFn();
+    const { ready, rpmFull, cooling, dailyExhausted } = partition;
+
+    if (dailyExhausted.length === this.keys.length) {
+      const rpdMsg = `All ${this.keys.length} Gemini ${
+        this.keys.length === 1 ? 'key reached' : 'keys reached'
+      } the daily limit (${this.rpdLimit} RPD) for ${GEMINI_TEXT_MODEL}. Operations are paused until tomorrow UTC or new keys are added.`;
+      this.allKeysFailed = true;
+      this.lastErrorCode = 429;
+      this.lastFailureMessage = rpdMsg;
+      this.failedAt = currentNow;
+      this.pauseOperations('rate_limit', rpdMsg);
+      return {
+        ok: false,
+        paused: true,
+        rateLimited: true,
+        error: rpdMsg,
+        statusCode: 429,
+        status: this.getStatus(),
+      };
+    }
+
+    if (ready.length === 0 && rpmFull.length > 0) {
+      const waitSeconds = Math.max(1, Math.ceil(rpmFull[0].waitMs / 1000));
+      return {
+        ok: false,
+        rateLimited: true,
+        error: `RPM limit (${this.rpmLimit} req/min per key) reached for ${GEMINI_TEXT_MODEL}; pacing requests cleanly (${waitSeconds}s).`,
+        statusCode: 429,
+        status: this.getStatus(),
+      };
+    }
 
     let candidates: Array<{ key: string; index: number }>;
     if (ready.length > 0) {
-      // Try healthy keys first, then cooling keys if every healthy key fails in this call
-      candidates = [...ready, ...cooling.map(({ key, index }) => ({ key, index }))];
+      candidates = ready.map(({ key, index }) => ({ key, index }));
     } else if (
       this.allKeysFailed &&
       !options.allowProbe &&
       this.lastProbeAt !== null &&
-      now - this.lastProbeAt < this.allFailedShortCircuitMs
+      currentNow - this.lastProbeAt < this.allFailedShortCircuitMs
     ) {
       return {
         ok: false,
@@ -229,20 +467,42 @@ export class GeminiKeyPool {
         status: this.getStatus(),
       };
     } else {
-      // Every key is in cooldown; probe keys in order of earliest recovery
-      this.lastProbeAt = now;
+      // Every remaining non-daily-exhausted key is in cooldown; probe earliest recovery only when eligible
+      this.lastProbeAt = currentNow;
       candidates = cooling.map(({ key, index }) => ({ key, index }));
+    }
+
+    if (candidates.length === 0) {
+      return {
+        ok: false,
+        paused: this.paused,
+        rateLimited: true,
+        error:
+          this.lastFailureMessage ||
+          `No eligible Gemini API keys available within ${GEMINI_TEXT_MODEL} RPM/RPD limits.`,
+        statusCode: 429,
+        status: this.getStatus(),
+      };
     }
 
     let lastClassification: GeminiErrorClassification | null = null;
     let sawRateLimit = false;
-    const attemptedIndices = new Set<number>();
 
     for (const candidate of candidates) {
-      attemptedIndices.add(candidate.index);
       const maxAttemptsForKey = 2;
 
       for (let attempt = 0; attempt < maxAttemptsForKey; attempt += 1) {
+        const attemptNow = this.nowFn();
+        if (this.getKeyDailyCount(candidate.key, attemptNow) >= this.rpdLimit) {
+          sawRateLimit = true;
+          break;
+        }
+        if (this.getKeyRpmUsed(candidate.key, attemptNow) >= this.rpmLimit) {
+          break;
+        }
+
+        this.recordKeyRequest(candidate.key, attemptNow);
+
         try {
           const value = await operation(candidate.key, candidate.index);
           this.cooldownUntilByKey.delete(candidate.key);
@@ -250,6 +510,10 @@ export class GeminiKeyPool {
           this.lastErrorCode = null;
           this.lastFailureMessage = null;
           this.failedAt = null;
+          this.paused = false;
+          this.pauseReason = null;
+          this.pausedAt = null;
+          this.pauseMessage = null;
           this.lastSucceededAt = this.nowFn();
           return {
             ok: true,
@@ -292,11 +556,25 @@ export class GeminiKeyPool {
     }
 
     const total = this.keys.length;
+    const afterAttempt = classifyCandidates(this.nowFn());
+    const anyHealthyReady = afterAttempt.ready.length > 0;
+
+    // If any key simply hit local RPM while another wasn't tried yet, keep active without auto-pause
+    if (!sawRateLimit && afterAttempt.rpmFull.length > 0 && afterAttempt.cooling.length < total) {
+      return {
+        ok: false,
+        rateLimited: true,
+        error: `RPM limit (${this.rpmLimit} req/min per key) reached for ${GEMINI_TEXT_MODEL}.`,
+        statusCode: 429,
+        status: this.getStatus(),
+      };
+    }
+
     const finalStatusCode = sawRateLimit ? 429 : (lastClassification?.statusCode ?? 502);
     const summaryMessage = sawRateLimit
       ? total === 1
-        ? 'Gemini API key reached rate limit (429). Translations are paused until quota resets.'
-        : `All ${total} Gemini API keys reached rate limit (429) or failed. Translations are paused until quota resets.`
+        ? `Gemini API key reached rate limit (429) on ${GEMINI_TEXT_MODEL}. Operations are paused until resumed.`
+        : `All ${total} Gemini API keys reached rate limit (429) or failed on ${GEMINI_TEXT_MODEL}. Operations are paused until resumed.`
       : total === 1
         ? `Gemini API key failed${lastClassification?.message ? `: ${lastClassification.message}` : '.'}`
         : `All ${total} Gemini API keys failed${lastClassification?.message ? `: ${lastClassification.message}` : '.'}`;
@@ -307,8 +585,17 @@ export class GeminiKeyPool {
     this.failedAt = this.nowFn();
     this.lastProbeAt = this.failedAt;
 
+    if (sawRateLimit && !anyHealthyReady) {
+      this.paused = true;
+      this.pauseReason = 'rate_limit';
+      this.pausedAt = this.failedAt;
+      this.pauseMessage = summaryMessage;
+    }
+
     return {
       ok: false,
+      paused: this.paused,
+      rateLimited: sawRateLimit,
       error: summaryMessage,
       statusCode: finalStatusCode,
       status: this.getStatus(),

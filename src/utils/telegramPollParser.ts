@@ -494,6 +494,15 @@ export function applyPolledMessages(params: {
     if (deletedSet.has(item.id)) {
       continue;
     }
+
+    const isProcessedIncoming = Boolean(
+      item.processed || item.processedText?.trim() || (!item.text.trim() && item.mediaItems.length > 0)
+    );
+    // Strict invariant: unprocessed posts must NEVER land in the feed.
+    if (!isProcessedIncoming) {
+      continue;
+    }
+
     const existing = existingById.get(item.id);
     const pending = pendingById.get(item.id);
 
@@ -509,14 +518,14 @@ export function applyPolledMessages(params: {
       continue;
     }
 
-    const isProcessedIncoming = Boolean(item.processed || item.processedText?.trim());
-    const nextProcessedBody = isProcessedIncoming
+    const hasProcessedText = Boolean(item.processed || item.processedText?.trim());
+    const nextProcessedBody = hasProcessedText
       ? (item.processedText ?? item.text).trim()
       : '';
 
     const needsUpgradeFromRaw =
-      isProcessedIncoming && (Boolean(base.rawPulled) || !base.amharicText.trim());
-    const rawTextChanged = !isProcessedIncoming && base.originalText !== item.text;
+      hasProcessedText && (Boolean(base.rawPulled) || !base.amharicText.trim());
+    const rawTextChanged = !hasProcessedText && base.originalText !== item.text;
     const mediaChanged = !areMediaListsEqual(base.mediaItems, item.mediaItems);
 
     if (needsUpgradeFromRaw || rawTextChanged || mediaChanged) {
@@ -525,9 +534,9 @@ export function applyPolledMessages(params: {
         sourceName: item.channelName,
         verified: item.verified,
         forwardedFrom: item.forwardedFrom ?? base.forwardedFrom,
-        amharicText: isProcessedIncoming ? nextProcessedBody : base.amharicText,
-        originalText: isProcessedIncoming ? '' : item.text,
-        rawPulled: isProcessedIncoming ? false : base.rawPulled,
+        amharicText: hasProcessedText ? nextProcessedBody : base.amharicText,
+        originalText: hasProcessedText ? '' : item.text,
+        rawPulled: hasProcessedText ? false : base.rawPulled,
         mediaItems: item.mediaItems.length > 0 ? item.mediaItems : base.mediaItems,
         timestamp: item.postedAtMs
           ? formatRelativeTimeLabel(item.postedAtMs, now)
@@ -669,13 +678,11 @@ export function computeNextChannelBaseline(params: {
 }
 
 /**
- * Computes the initial baselineMessageId when a channel is first added so up to
- * `backfillCount` recent posts are fetched right away (while subsequent polls only
- * pick up newer messages above the advanced baseline).
+ * Computes the initial baselineMessageId when a channel is first added so it
+ * listens strictly for NEW messages posted after the channel was added (no historical backfill).
  */
 export function computeInitialChannelBaseline(
-  latestMessageId: number | null | undefined,
-  backfillCount = 5
+  latestMessageId: number | null | undefined
 ): number | null {
   if (
     typeof latestMessageId !== 'number' ||
@@ -684,10 +691,7 @@ export function computeInitialChannelBaseline(
   ) {
     return null;
   }
-  const cleanLatest = Math.floor(latestMessageId);
-  if (cleanLatest === 0) return 0;
-  const cleanBackfill = Math.max(0, Math.floor(backfillCount));
-  return Math.max(0, cleanLatest - cleanBackfill);
+  return Math.floor(latestMessageId);
 }
 
 export function hasDeletedPostsForChannel(
@@ -702,16 +706,14 @@ export function hasDeletedPostsForChannel(
 }
 
 /**
- * Computes the cursor to use during polling or an explicit Refresh action. If a tracked channel
- * currently has zero posts in the feed and no deleted-post tombstones, widens the cursor window
- * (`afterMessageId: 0` with `backfillLimit`) so the newest readable posts are recovered even when
- * recent message IDs contain gaps, service messages, or unreadable media posts.
+ * Computes the cursor to use during polling or an explicit Refresh action.
+ * Strictly preserves the channel's baselineMessageId and addedAt timestamp so
+ * tracked channels listen only for new posts without backfilling old history.
  */
 export function computeManualRefreshCursor(params: {
   channel: Pick<TelegramChannel, 'id' | 'handle' | 'baselineMessageId' | 'addedAt'>;
-  channelPostsCount: number;
-  deletedPostIds: string[];
-  backfillCount?: number;
+  channelPostsCount?: number;
+  deletedPostIds?: string[];
 }): IncomingPostCursor {
   const baseline =
     typeof params.channel.baselineMessageId === 'number' &&
@@ -725,20 +727,6 @@ export function computeManualRefreshCursor(params: {
     params.channel.addedAt > 0
       ? Math.floor(params.channel.addedAt)
       : null;
-
-  const hasDeletedForChannel = hasDeletedPostsForChannel(
-    params.channel.handle,
-    params.deletedPostIds
-  );
-
-  if (params.channelPostsCount === 0 && !hasDeletedForChannel) {
-    const backfill = Math.max(1, Math.floor(params.backfillCount ?? 5));
-    return {
-      afterMessageId: 0,
-      sinceMs,
-      backfillLimit: backfill,
-    };
-  }
 
   return {
     afterMessageId: baseline,

@@ -6,6 +6,8 @@ import {
   Check,
   Loader2,
   Lock,
+  Pause,
+  Play,
   Plus,
   Radio,
   Send,
@@ -51,7 +53,11 @@ interface ChannelsViewProps {
   };
   publisherConfig: PublisherConfig;
   botStatus: BotStatusInfo;
+  operationsPaused?: boolean;
+  pauseReason?: 'manual' | 'rate_limit' | null;
+  pauseTogglePending?: boolean;
   readOnly?: boolean;
+  onToggleOperationsPause?: () => void;
   onToggleChannel: (channelId: string) => void;
   onUnfollowChannel: (channelId: string) => void;
   onAddChannel: (channel: {
@@ -74,7 +80,11 @@ export function ChannelsView({
   telegramStatus,
   publisherConfig,
   botStatus,
+  operationsPaused = false,
+  pauseReason = null,
+  pauseTogglePending = false,
   readOnly = false,
+  onToggleOperationsPause,
   onToggleChannel,
   onUnfollowChannel,
   onAddChannel,
@@ -294,7 +304,7 @@ export function ChannelsView({
       handle: candidate.handle,
       verified: candidate.verified,
       addedAt: candidate.checkedAt ?? Date.now(),
-      baselineMessageId: computeInitialChannelBaseline(candidate.latestMessageId, 5),
+      baselineMessageId: computeInitialChannelBaseline(candidate.latestMessageId),
     });
 
     if (!result.added) {
@@ -372,7 +382,7 @@ export function ChannelsView({
         handle: data.handle,
         verified: data.verified,
         addedAt: typeof data.checkedAt === 'number' ? data.checkedAt : Date.now(),
-        baselineMessageId: computeInitialChannelBaseline(data.latestMessageId, 5),
+        baselineMessageId: computeInitialChannelBaseline(data.latestMessageId),
       });
 
       if (!result.added) {
@@ -550,30 +560,60 @@ export function ChannelsView({
             <Send className="w-4 h-4" />
           </div>
           <div className="flex-1 min-w-0">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
               <h2 className="text-sm font-semibold text-neutral-950 dark:text-white">
                 Telegram Channel Poller
               </h2>
-              <span
-                data-testid={readOnly ? 'channels-readonly-label' : undefined}
-                className="flex items-center gap-1 text-[11px] font-mono text-neutral-500"
-              >
-                <Lock className="w-3 h-3" />
-                <span>
-                  {readOnly
-                    ? 'Read-only'
-                    : telegramStatus.connected
-                      ? 'MTProto Live'
-                      : 'Public Polling'}
+              <div className="flex items-center gap-2">
+                {!readOnly && onToggleOperationsPause && (
+                  <button
+                    type="button"
+                    onClick={onToggleOperationsPause}
+                    disabled={pauseTogglePending}
+                    data-testid="channels-pause-toggle-btn"
+                    className={`h-7 px-2.5 rounded-full text-[11px] font-medium flex items-center gap-1 transition-colors cursor-pointer disabled:opacity-45 ${
+                      operationsPaused
+                        ? 'bg-neutral-950 text-white dark:bg-white dark:text-black'
+                        : 'border border-neutral-300 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-200/70 dark:hover:bg-neutral-900'
+                    }`}
+                  >
+                    {operationsPaused ? (
+                      <Play className="w-3 h-3" />
+                    ) : (
+                      <Pause className="w-3 h-3" />
+                    )}
+                    <span>{operationsPaused ? 'Resume' : 'Pause'}</span>
+                  </button>
+                )}
+                <span
+                  data-testid={readOnly ? 'channels-readonly-label' : undefined}
+                  className="flex items-center gap-1 text-[11px] font-mono text-neutral-500"
+                >
+                  <Lock className="w-3 h-3" />
+                  <span>
+                    {readOnly
+                      ? 'Read-only'
+                      : operationsPaused
+                        ? pauseReason === 'rate_limit'
+                          ? 'Auto-Paused (429)'
+                          : 'Paused'
+                        : telegramStatus.connected
+                          ? 'MTProto Live'
+                          : 'Public Polling'}
+                  </span>
                 </span>
-              </span>
+              </div>
             </div>
             <p className="text-xs text-neutral-500 mt-1 leading-relaxed">
               {readOnly
                 ? 'Read-only permission active. You can view channels and filter posts, while adding or modifying channels is disabled.'
-                : telegramStatus.connected
-                  ? 'Monitoring every 20s and streaming live updates from added Telegram channels.'
-                  : 'Add public Telegram channels below (or connect MTProto in Profile for private channels) to fetch recent posts and monitor new updates every 20s.'}
+                : operationsPaused
+                  ? pauseReason === 'rate_limit'
+                    ? 'Auto-paused because Gemini API keys hit rate limits (429). Unprocessed posts are blocked; resume once quota resets.'
+                    : 'Operations paused. Channel listening and Gemini translations are stopped until you resume.'
+                  : telegramStatus.connected
+                    ? 'Listening strictly for new posts every 20s and translating them cleanly before presenting.'
+                    : 'Add public Telegram channels below (or connect MTProto in Profile for private channels) to listen strictly for new posts every 20s.'}
             </p>
           </div>
         </div>

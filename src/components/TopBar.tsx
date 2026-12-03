@@ -1,5 +1,5 @@
 import React from 'react';
-import { Compass, Moon, RefreshCw, Sun } from 'lucide-react';
+import { Compass, Moon, Pause, Play, RefreshCw, Sun } from 'lucide-react';
 import type { NavTab } from '../types';
 import { BrandMark } from './BrandMark';
 
@@ -12,6 +12,10 @@ interface TopBarProps {
   onOpenExplore: () => void;
   refreshing: boolean;
   onRefresh: () => void;
+  operationsPaused?: boolean;
+  pauseTogglePending?: boolean;
+  canControlOperations?: boolean;
+  onTogglePauseOperations?: () => void;
 }
 
 const TAB_TITLES: Record<NavTab, string> = {
@@ -31,6 +35,10 @@ export function TopBar({
   onOpenExplore,
   refreshing,
   onRefresh,
+  operationsPaused = false,
+  pauseTogglePending = false,
+  canControlOperations = true,
+  onTogglePauseOperations,
 }: TopBarProps) {
   const title = TAB_TITLES[activeTab] ?? 'Home';
 
@@ -72,15 +80,52 @@ export function TopBar({
           <Compass className="w-[18px] h-[18px]" strokeWidth={exploreActive ? 2.25 : 1.75} />
         </button>
 
+        {canControlOperations && onTogglePauseOperations && (
+          <button
+            type="button"
+            onClick={onTogglePauseOperations}
+            disabled={pauseTogglePending}
+            aria-label={
+              operationsPaused
+                ? 'Resume translation and channel polling'
+                : 'Pause translation and channel polling'
+            }
+            aria-pressed={operationsPaused}
+            data-testid="topbar-pause-toggle-btn"
+            title={
+              operationsPaused
+                ? 'Paused — click to resume operations'
+                : 'Pause translations & polling'
+            }
+            className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors cursor-pointer disabled:opacity-50 ${
+              operationsPaused
+                ? 'bg-neutral-950 text-white dark:bg-white dark:text-black'
+                : 'text-neutral-600 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-white/10 hover:text-neutral-950 dark:hover:text-white'
+            }`}
+          >
+            {operationsPaused ? (
+              <Play className="w-[16px] h-[16px] ml-0.5" strokeWidth={2} />
+            ) : (
+              <Pause className="w-[16px] h-[16px]" strokeWidth={1.85} />
+            )}
+          </button>
+        )}
+
         <button
           type="button"
           onClick={onRefresh}
-          disabled={refreshing}
-          aria-label={refreshing ? 'Refreshing Telegram channels' : 'Refresh Telegram channels'}
+          disabled={refreshing || operationsPaused}
+          aria-label={
+            operationsPaused
+              ? 'Operations paused — resume to refresh Telegram channels'
+              : refreshing
+                ? 'Refreshing Telegram channels'
+                : 'Refresh Telegram channels'
+          }
           aria-busy={refreshing}
           data-testid="topbar-refresh-btn"
-          title="Refresh messages"
-          className="w-9 h-9 rounded-full flex items-center justify-center text-neutral-600 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-white/10 hover:text-neutral-950 dark:hover:text-white disabled:opacity-50 transition-colors cursor-pointer"
+          title={operationsPaused ? 'Paused — resume first to refresh' : 'Refresh messages'}
+          className="w-9 h-9 rounded-full flex items-center justify-center text-neutral-600 dark:text-neutral-400 hover:bg-neutral-100 dark:hover:bg-white/10 hover:text-neutral-950 dark:hover:text-white disabled:opacity-40 transition-colors cursor-pointer"
         >
           <RefreshCw className={`w-[17px] h-[17px] ${refreshing ? 'animate-spin' : ''}`} strokeWidth={1.85} />
         </button>

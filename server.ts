@@ -40,8 +40,10 @@ import {
   sanitizeProcessedAmharic,
 } from './server/prompts.js';
 import {
+  GEMINI_TEXT_MODEL,
   GeminiKeyPool,
   parseGeminiApiKeys,
+  type GeminiPauseReason,
   type GeminiPoolStatus,
 } from './server/geminiKeyPool.js';
 import {
@@ -92,9 +94,35 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number.parseInt(process.env.PORT || '3000', 10);
-const GEMINI_TEXT_MODEL = 'gemini-3.5-flash-lite';
 
 const geminiKeyPool = new GeminiKeyPool(parseGeminiApiKeys(process.env.GEMINI_API_KEY));
+let lastPoolPauseControlAt = 0;
+
+function syncAiPauseToWorkspace(status: GeminiPoolStatus): void {
+  const nextPaused = Boolean(status.paused);
+  const current = sharedWorkspaceState.aiOperationsPaused;
+  if (
+    current &&
+    current.paused === nextPaused &&
+    current.reason === (status.pauseReason ?? null) &&
+    current.pausedAt === (status.pausedAt ?? null)
+  ) {
+    return;
+  }
+  const now = Date.now();
+  lastPoolPauseControlAt = now;
+  sharedWorkspaceState = {
+    ...sharedWorkspaceState,
+    aiOperationsPaused: {
+      paused: nextPaused,
+      reason: status.pauseReason ?? null,
+      pausedAt: status.pausedAt ?? null,
+      message: status.message ?? null,
+    },
+    updatedAt: Math.max(sharedWorkspaceState.updatedAt, now),
+  };
+  persistWorkspaceState();
+}
 
 function getSyncedGeminiPool(): GeminiKeyPool {
   geminiKeyPool.syncKeys(parseGeminiApiKeys(process.env.GEMINI_API_KEY));
@@ -115,12 +143,22 @@ function createAiClientForKey(apiKey: string): GoogleGenAI {
 const processedPostCache = createBoundedTranslationCache(500);
 const inFlightTranslations = new Map<
   string,
-  Promise<{ amharicText: string | null; error?: string; statusCode?: number | null }>
+  Promise<{
+    amharicText: string | null;
+    error?: string;
+    statusCode?: number | null;
+    paused?: boolean;
+    rateLimited?: boolean;
+  }>
 >();
 
-async function translatePostWithEditorialSkill(
-  rawSource: string
-): Promise<{ amharicText: string | null; error?: string; statusCode?: number | null }> {
+async function translatePostWithEditorialSkill(rawSource: string): Promise<{
+  amharicText: string | null;
+  error?: string;
+  statusCode?: number | null;
+  paused?: boolean;
+  rateLimited?: boolean;
+}> {
   const trimmed = rawSource.trim();
   if (!trimmed) {
     return { amharicText: '' };
@@ -138,6 +176,18 @@ async function translatePostWithEditorialSkill(
       statusCode: 503,
       error:
         'GEMINI_API_KEY is not configured in Secrets yet. Add your key in Settings > Secrets to process posts.',
+    };
+  }
+  if (pool.isPaused()) {
+    const status = pool.getStatus();
+    return {
+      amharicText: null,
+      statusCode: status.pauseReason === 'rate_limit' ? 429 : 503,
+      paused: true,
+      rateLimited: status.pauseReason === 'rate_limit',
+      error:
+        status.message ||
+        'Operations are paused. Resume to continue translating posts.',
     };
   }
 
@@ -160,6 +210,8 @@ async function translatePostWithEditorialSkill(
     amharicText: string | null;
     error?: string;
     statusCode?: number | null;
+    paused?: boolean;
+    rateLimited?: boolean;
   }> => {
     const result = await pool.executeWithFallback(async (apiKey) => {
       const ai = createAiClientForKey(apiKey);
@@ -204,10 +256,16 @@ async function translatePostWithEditorialSkill(
       return { amharicText: result.value };
     }
 
+    if (result.paused) {
+      syncAiPauseToWorkspace(result.status);
+    }
+
     return {
       amharicText: null,
       error: result.error || 'Translation failed.',
       statusCode: result.statusCode ?? 502,
+      paused: Boolean(result.paused),
+      rateLimited: Boolean(result.rateLimited),
     };
   })();
 
@@ -228,10 +286,11 @@ async function processPulledPostsForFeed(
     (text) => translatePostWithEditorialSkill(text),
     {
       maxPosts: 25,
-      maxTranslateCount: 12,
-      concurrency: 3,
+      maxTranslateCount: 10,
+      concurrency: 1,
       perPostTimeoutMs: 6_000,
       batchBudgetMs: options?.batchBudgetMs ?? (process.env.VERCEL ? 8_000 : 18_000),
+      shouldAbortBatch: () => getSyncedGeminiPool().isPaused(),
     }
   );
 }
@@ -264,7 +323,7 @@ function recordChannelSignature(channel: string, signature: string) {
 }
 
 async function runWatcherTick() {
-  if (watcherBusy || watchedChannels.size === 0) return;
+  if (watcherBusy || watchedChannels.size === 0 || getSyncedGeminiPool().isPaused()) return;
   watcherBusy = true;
   try {
     const channels = Array.from(watchedChannels.keys());
@@ -532,6 +591,20 @@ async function syncSharedStateFromRemote(
     });
     if (sharedWorkspaceState.admins.length > 0) {
       syncRegisteredInvitesFromAdmins(sharedWorkspaceState.admins);
+    }
+    const remotePause = sharedWorkspaceState.aiOperationsPaused;
+    if (
+      remotePause &&
+      (remotePause.pausedAt ?? 0) >= lastPoolPauseControlAt
+    ) {
+      if (remotePause.paused && !geminiKeyPool.isPaused()) {
+        geminiKeyPool.pauseOperations(
+          (remotePause.reason as GeminiPauseReason) || 'manual',
+          remotePause.message || undefined
+        );
+      } else if (!remotePause.paused && geminiKeyPool.isPaused()) {
+        geminiKeyPool.resumeOperations({ resetCooldowns: true });
+      }
     }
   }
   if (req && res) {
@@ -1339,6 +1412,7 @@ app.get('/api/telegram/stream', async (req, res) => {
 type ChannelPollResult = {
   ok: boolean;
   available: boolean;
+  paused?: boolean;
   reason?: string;
   source: string;
   channel: string;
@@ -1397,6 +1471,26 @@ async function fetchSingleChannelPoll(
   options?: { bypassCache?: boolean; batchBudgetMs?: number }
 ): Promise<ChannelPollResult> {
   const pool = getSyncedGeminiPool();
+  if (pool.isPaused()) {
+    return {
+      ok: true,
+      available: true,
+      paused: true,
+      reason: 'operations_paused',
+      source: 'paused',
+      channel: cleanChannel,
+      channelName: formatDisplayFromUsername(cleanChannel),
+      channelHandle: `@${cleanChannel}`,
+      verified: false,
+      posts: [],
+      latestMessageId: null,
+      checkedCount: 0,
+      filteredCount: 0,
+      fetchedAt: Date.now(),
+      aiWarning: pool.getStatus(),
+    };
+  }
+
   const rawResult = await fetchRawChannelPoll(cleanChannel, {
     bypassCache: options?.bypassCache,
   });
@@ -1456,16 +1550,27 @@ async function fetchSingleChannelPoll(
         })
       : [];
 
-  const combinedPosts = [...reusedPosts, ...newlyProcessed].sort(
-    (a, b) => b.messageId - a.messageId
-  );
+  // Strict guarantee: unprocessed posts must NEVER land in returned results.
+  const combinedPosts = [...reusedPosts, ...newlyProcessed]
+    .filter((p) =>
+      p.text.trim() === ''
+        ? Boolean(p.processed && p.mediaItems.length > 0)
+        : Boolean(p.processed && p.processedText?.trim())
+    )
+    .sort((a, b) => b.messageId - a.messageId);
+
+  const nextStatus = pool.getStatus();
+  if (nextStatus.paused) {
+    syncAiPauseToWorkspace(nextStatus);
+  }
 
   return {
     ...rawResult,
+    paused: nextStatus.paused,
     posts: combinedPosts,
     checkedCount,
     filteredCount: filteredPosts.length,
-    aiWarning: pool.getStatus(),
+    aiWarning: nextStatus,
   };
 }
 
@@ -1621,10 +1726,44 @@ function parseChannelCursorList(rawCursors: unknown): Map<string, IncomingPostCu
   return cursorMap;
 }
 
+async function pollTargetsSequentiallyOrBounded(
+  targets: string[],
+  cursorMap: Map<string, IncomingPostCursor>,
+  sharedBatchBudgetMs: number
+): Promise<ChannelPollResult[]> {
+  const pool = getSyncedGeminiPool();
+  if (pool.isPaused() || targets.length === 0) {
+    return [];
+  }
+  const results: ChannelPollResult[] = [];
+  const startedAt = Date.now();
+  // Process in small batches so Telegram upstream stays fast while respecting Gemini RPM/auto-pause
+  const chunkSize = 3;
+  for (let i = 0; i < targets.length; i += chunkSize) {
+    if (pool.isPaused()) break;
+    const remainingBudget = sharedBatchBudgetMs - (Date.now() - startedAt);
+    if (remainingBudget < 500) break;
+
+    const chunk = targets.slice(i, i + chunkSize);
+    const chunkResults = await Promise.all(
+      chunk.map((channel) =>
+        fetchSingleChannelPoll(channel, cursorMap.get(channel), {
+          bypassCache: true,
+          batchBudgetMs: remainingBudget,
+        })
+      )
+    );
+    results.push(...chunkResults);
+    if (pool.isPaused()) break;
+  }
+  return results;
+}
+
 const handleCronRefresh: express.RequestHandler = async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
     await syncSharedStateFromRemote(req, res);
+    const pool = getSyncedGeminiPool();
     const rawBodyChannels: string[] = Array.isArray(req.body?.channels)
       ? req.body.channels.filter((item: unknown): item is string => typeof item === 'string')
       : [];
@@ -1644,15 +1783,8 @@ const handleCronRefresh: express.RequestHandler = async (req, res) => {
 
     const sharedBatchBudgetMs = process.env.VERCEL ? 7_500 : 16_000;
     const results =
-      targets.length > 0
-        ? await Promise.all(
-            targets.map((channel) =>
-              fetchSingleChannelPoll(channel, cursorMap.get(channel), {
-                bypassCache: true,
-                batchBudgetMs: sharedBatchBudgetMs,
-              })
-            )
-          )
+      targets.length > 0 && !pool.isPaused()
+        ? await pollTargetsSequentiallyOrBounded(targets, cursorMap, sharedBatchBudgetMs)
         : undefined;
 
     const status =
@@ -1666,12 +1798,14 @@ const handleCronRefresh: express.RequestHandler = async (req, res) => {
 
     res.json({
       ok: true,
+      paused: pool.isPaused(),
       cronAt: Date.now(),
       connected: status.connected,
       apiConfigured: status.apiIdConfigured && status.apiHashConfigured,
       sessionConfigured: status.sessionConfigured,
       error: status.error,
       lastSyncedAt,
+      aiWarning: pool.getStatus(),
       ...(results ? { results } : {}),
     });
   } finally {
@@ -1687,6 +1821,7 @@ app.post('/api/telegram/refresh', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
     await syncSharedStateFromRemote(req, res);
+    const pool = getSyncedGeminiPool();
     const rawChannels: string[] = Array.isArray(req.body?.channels)
       ? req.body.channels.filter((item: unknown): item is string => typeof item === 'string')
       : [];
@@ -1698,15 +1833,8 @@ app.post('/api/telegram/refresh', async (req, res) => {
 
     const sharedBatchBudgetMs = process.env.VERCEL ? 7_500 : 18_000;
     const results =
-      targets.length > 0
-        ? await Promise.all(
-            targets.map((channel) =>
-              fetchSingleChannelPoll(channel, cursorMap.get(channel), {
-                bypassCache: true,
-                batchBudgetMs: sharedBatchBudgetMs,
-              })
-            )
-          )
+      targets.length > 0 && !pool.isPaused()
+        ? await pollTargetsSequentiallyOrBounded(targets, cursorMap, sharedBatchBudgetMs)
         : [];
 
     const status =
@@ -1718,13 +1846,14 @@ app.post('/api/telegram/refresh', async (req, res) => {
 
     res.json({
       ok: true,
+      paused: pool.isPaused(),
       refreshedAt: Date.now(),
       lastSyncedAt,
       connected: status.connected,
       apiConfigured: status.apiIdConfigured && status.apiHashConfigured,
       sessionConfigured: status.sessionConfigured,
       error: status.error,
-      aiWarning: getSyncedGeminiPool().getStatus(),
+      aiWarning: pool.getStatus(),
       results,
     });
   } finally {
@@ -2000,13 +2129,54 @@ app.post('/api/telegram/check-batch', async (req, res) => {
   }
 });
 
-app.get('/api/ai/status', (req, res) => {
+app.get('/api/ai/status', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  if (!requireOwnerInvite(req, res)) return;
+  await syncSharedStateFromRemote(req, res);
+  const caller = verifyWorkspaceCaller(req);
+  if (!caller.ok) {
+    res.status(caller.statusCode).json({ ok: false, error: caller.error });
+    return;
+  }
   res.json({
     ok: true,
     status: getSyncedGeminiPool().getStatus(),
   });
+});
+
+app.post('/api/ai/pause', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  await syncSharedStateFromRemote(req, res);
+  const caller = verifyWorkspaceCaller(req);
+  if (!caller.ok) {
+    res.status(caller.statusCode).json({ ok: false, error: caller.error });
+    return;
+  }
+  if (caller.role === 'admin' && caller.muted) {
+    res.status(403).json({ ok: false, error: 'Read-only admin cannot pause operations.' });
+    return;
+  }
+  const pool = getSyncedGeminiPool();
+  const status = pool.pauseOperations('manual');
+  syncAiPauseToWorkspace(status);
+  res.json({ ok: true, status });
+});
+
+app.post('/api/ai/resume', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  await syncSharedStateFromRemote(req, res);
+  const caller = verifyWorkspaceCaller(req);
+  if (!caller.ok) {
+    res.status(caller.statusCode).json({ ok: false, error: caller.error });
+    return;
+  }
+  if (caller.role === 'admin' && caller.muted) {
+    res.status(403).json({ ok: false, error: 'Read-only admin cannot resume operations.' });
+    return;
+  }
+  const pool = getSyncedGeminiPool();
+  const status = pool.resumeOperations({ resetCooldowns: true });
+  syncAiPauseToWorkspace(status);
+  res.json({ ok: true, status });
 });
 
 app.post('/api/ai/translate', async (req, res) => {
@@ -2028,8 +2198,11 @@ app.post('/api/ai/translate', async (req, res) => {
 
   const { amharicText, error, statusCode } = await translatePostWithEditorialSkill(rawSource);
   const poolStatus = pool.getStatus();
+  if (poolStatus.paused) {
+    syncAiPauseToWorkspace(poolStatus);
+  }
   if (!amharicText) {
-    res.status(statusCode === 429 ? 429 : 502).json({
+    res.status(statusCode === 429 ? 429 : statusCode === 503 ? 503 : 502).json({
       error: error || 'Translation response was empty.',
       aiWarning: poolStatus,
     });
@@ -2135,6 +2308,10 @@ app.post('/api/ai/adjust', async (req, res) => {
     };
   });
 
+  if (result.paused) {
+    syncAiPauseToWorkspace(result.status);
+  }
+
   if (result.ok && result.value) {
     res.json({
       revisedAmharic: result.value.revisedAmharic,
@@ -2144,7 +2321,7 @@ app.post('/api/ai/adjust', async (req, res) => {
     return;
   }
 
-  res.status(result.statusCode === 429 ? 429 : 502).json({
+  res.status(result.statusCode === 429 ? 429 : result.statusCode === 503 ? 503 : 502).json({
     error: result.error || 'AI adjustment failed.',
     aiWarning: result.status,
   });
@@ -2396,6 +2573,10 @@ app.post('/api/ai/agent', async (req, res) => {
     pendingDraftsCount: sharedWorkspaceState.drafts.filter((d) => d.status !== 'published').length,
     defaultGapMinutes: sharedWorkspaceState.publisherConfig.defaultGapMinutes || 120,
   });
+
+  if (decision.aiWarning?.paused) {
+    syncAiPauseToWorkspace(decision.aiWarning);
+  }
 
   if (!decision.ok) {
     res.status(400).json({

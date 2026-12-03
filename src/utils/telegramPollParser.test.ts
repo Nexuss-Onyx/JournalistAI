@@ -61,9 +61,15 @@ test('parseTelegramChannelHtml extracts original and forwarded posts while exclu
   assert.equal(parsed.posts[2].text, 'This forwarded post should be excluded.');
 });
 
-test('applyPolledMessages puts new/updated posts at top when at top, and queues pending banner count when scrolled down', () => {
+test('applyPolledMessages puts processed posts at top when at top, queues pending banner when scrolled down, and rejects unprocessed posts', () => {
   const now = Date.parse('2026-11-29T18:02:00+00:00');
   const parsed = parseTelegramChannelHtml(SAMPLE_CHANNEL_HTML, 'trustedpay1', now);
+  const processedPosts = parsed.posts.map((p) => ({
+    ...p,
+    processed: true,
+    processedText: `አማርኛ: ${p.text}`,
+    text: `አማርኛ: ${p.text}`,
+  }));
 
   const seedExisting: NewsPost[] = [
     {
@@ -86,42 +92,58 @@ test('applyPolledMessages puts new/updated posts at top when at top, and queues 
     },
   ];
 
-  // Poll 1 while at top -> new posts come straight to the top
-  const res1 = applyPolledMessages({
+  // Raw unprocessed text posts MUST be rejected completely
+  const rawRejected = applyPolledMessages({
     existingPosts: seedExisting,
     pendingPosts: [],
     incoming: parsed.posts,
     isScrolledDown: false,
     now,
   });
+  assert.equal(rawRejected.addedCount, 0);
+  assert.equal(rawRejected.posts.length, 1);
+  assert.equal(rawRejected.posts[0].id, 'post-seed');
+
+  // Poll 1 while at top -> processed new posts come straight to the top
+  const res1 = applyPolledMessages({
+    existingPosts: seedExisting,
+    pendingPosts: [],
+    incoming: processedPosts,
+    isScrolledDown: false,
+    now,
+  });
   assert.equal(res1.addedCount, 3);
   assert.equal(res1.pendingPosts.length, 0);
   assert.equal(res1.posts[0].id, 'tg-trustedpay1-12');
-  assert.equal(res1.posts[0].rawPulled, true);
+  assert.equal(res1.posts[0].rawPulled, false);
   assert.equal(res1.posts[3].id, 'post-seed');
 
   // Repeat same poll -> 0 duplicates added
   const resDup = applyPolledMessages({
     existingPosts: res1.posts,
     pendingPosts: res1.pendingPosts,
-    incoming: parsed.posts,
+    incoming: processedPosts,
     isScrolledDown: true,
     now,
   });
   assert.equal(resDup.addedCount, 0);
   assert.equal(resDup.pendingPosts.length, 0);
 
-  // Poll 2 while scrolled down with 1 new message + 1 edited existing raw message
+  // Poll 2 while scrolled down with 1 new message + already-translated post stays locked
   const poll2 = [
     {
-      ...parsed.posts[0],
+      ...processedPosts[0],
       id: 'tg-trustedpay1-13',
       messageId: 13,
-      text: 'Brand new breaking update',
+      text: 'አዲስ ሰበር ዜና',
+      processedText: 'አዲስ ሰበር ዜና',
+      processed: true,
     },
     {
-      ...parsed.posts[1],
+      ...processedPosts[1],
       text: 'Original release note (edited)',
+      processedText: 'Original release note (edited)',
+      processed: true,
     },
   ];
   const res2 = applyPolledMessages({
@@ -135,20 +157,12 @@ test('applyPolledMessages puts new/updated posts at top when at top, and queues 
   assert.equal(res2.pendingPosts.length, 1);
   assert.equal(res2.pendingPosts[0].id, 'tg-trustedpay1-13');
   assert.equal(res2.posts[0].id, 'tg-trustedpay1-12'); // stays anchored while scrolled down
-  assert.equal(
-    res2.posts.find((p) => p.id === 'tg-trustedpay1-11')?.originalText,
-    'Original release note (edited)'
-  );
 
-  // User clicks "↑ 1 new message" -> flushes new post to top; edited post stays in-place
+  // User clicks "↑ 1 new message" -> flushes new post to top
   const flushed = flushPendingPosts(res2.posts, res2.pendingPosts);
   assert.equal(flushed.pendingPosts.length, 0);
   assert.equal(flushed.posts[0].id, 'tg-trustedpay1-13');
   assert.equal(flushed.posts[1].id, 'tg-trustedpay1-12');
-  assert.equal(
-    flushed.posts.find((p) => p.id === 'tg-trustedpay1-11')?.originalText,
-    'Original release note (edited)'
-  );
 });
 
 import {
@@ -189,10 +203,16 @@ test('normalizeChannelHandles sanitizes links, deduplicates, and filters invalid
 test('applyPolledMessages refreshes relative timestamps on unchanged posts without flagging them as new', () => {
   const initialNow = Date.parse('2026-11-29T18:02:00+00:00');
   const parsed = parseTelegramChannelHtml(SAMPLE_CHANNEL_HTML, 'trustedpay1', initialNow);
+  const processedPosts = parsed.posts.map((p) => ({
+    ...p,
+    processed: true,
+    processedText: `AMH: ${p.text}`,
+    text: `AMH: ${p.text}`,
+  }));
   const firstPass = applyPolledMessages({
     existingPosts: [],
     pendingPosts: [],
-    incoming: parsed.posts,
+    incoming: processedPosts,
     isScrolledDown: false,
     now: initialNow,
   });
@@ -202,7 +222,7 @@ test('applyPolledMessages refreshes relative timestamps on unchanged posts witho
   const secondPass = applyPolledMessages({
     existingPosts: firstPass.posts,
     pendingPosts: [],
-    incoming: parsed.posts,
+    incoming: processedPosts,
     isScrolledDown: false,
     now: tenMinutesLater,
   });
@@ -370,17 +390,23 @@ test('normalizeIncomingPollCursor parses query/body values safely', () => {
 
 test('applyPolledMessages skips posts present in deletedPostIds', () => {
   const parsed = parseTelegramChannelHtml(SAMPLE_CHANNEL_HTML, 'trustedpay1', Date.now());
-  const firstId = parsed.posts[0].id;
+  const processedPosts = parsed.posts.map((p) => ({
+    ...p,
+    processed: true,
+    processedText: `AMH: ${p.text}`,
+    text: `AMH: ${p.text}`,
+  }));
+  const firstId = processedPosts[0].id;
   const res = applyPolledMessages({
     existingPosts: [],
     pendingPosts: [],
-    incoming: parsed.posts,
+    incoming: processedPosts,
     isScrolledDown: false,
     deletedPostIds: [firstId],
   });
 
   assert.equal(res.posts.some((p) => p.id === firstId), false);
-  assert.equal(res.posts.length, parsed.posts.length - 1);
+  assert.equal(res.posts.length, processedPosts.length - 1);
 });
 
 test('computeNextChannelBaseline advances past translated posts while keeping rawPulled posts retryable', () => {
@@ -501,54 +527,42 @@ test('parseTelegramChannelHtml skips reply quote text in favor of js-message_tex
   assert.equal(parsed.posts[2].text, 'Reply discussing service_message behavior');
 });
 
-test('computeInitialChannelBaseline and computeManualRefreshCursor backfill empty channels safely across ID gaps', () => {
-  assert.equal(computeInitialChannelBaseline(100, 5), 95);
-  assert.equal(computeInitialChannelBaseline(3, 5), 0);
-  assert.equal(computeInitialChannelBaseline(0, 5), 0);
-  assert.equal(computeInitialChannelBaseline(null, 5), null);
+test('computeInitialChannelBaseline and computeManualRefreshCursor listen strictly for new posts without historical backfill', () => {
+  assert.equal(computeInitialChannelBaseline(100), 100);
+  assert.equal(computeInitialChannelBaseline(3), 3);
+  assert.equal(computeInitialChannelBaseline(0), 0);
+  assert.equal(computeInitialChannelBaseline(null), null);
 
   assert.deepEqual(
     computeManualRefreshCursor({
       channel: { id: 'ch-durov', handle: '@durov', baselineMessageId: 580, addedAt: 1000 },
       channelPostsCount: 0,
       deletedPostIds: [],
-      backfillCount: 5,
     }),
-    { afterMessageId: 0, sinceMs: 1000, backfillLimit: 5 }
+    { afterMessageId: 580, sinceMs: 1000 }
   );
 
-  // Even when baseline is far above newest readable post (e.g. baseline 11, readable [6, 5, 4, 2]),
-  // filterIncomingPostsSinceAdded recovers the newest readable posts capped by backfillLimit.
-  const nicereadsCursor = computeManualRefreshCursor({
-    channel: { id: 'ch-nicereads', handle: '@nicereads', baselineMessageId: 11, addedAt: 1000 },
-    channelPostsCount: 0,
-    deletedPostIds: [],
-    backfillCount: 5,
-  });
-  const samplePosts = [6, 5, 4, 2, 1].map((id) => ({
-    id: `tg-nicereads-${id}`,
+  // Even when a channel currently has 0 posts, manual refresh preserves its baseline and never backfills old messages
+  const samplePosts = [582, 581, 580, 579, 578].map((id) => ({
+    id: `tg-durov-${id}`,
     messageId: id,
-    channelId: 'ch-nicereads',
-    channelName: 'Nice Reads',
-    channelHandle: '@nicereads',
-    verified: false,
+    channelId: 'ch-durov',
+    channelName: 'Pavel Durov',
+    channelHandle: '@durov',
+    verified: true,
     text: `Post ${id}`,
     mediaItems: [],
     postedAtMs: id * 1000,
     timestamp: 'now',
   }));
-  assert.deepEqual(
-    filterIncomingPostsSinceAdded(samplePosts, nicereadsCursor).map((p) => p.messageId),
-    [6, 5, 4, 2, 1]
-  );
-
-  const limitedPosts = filterIncomingPostsSinceAdded(samplePosts, {
-    ...nicereadsCursor,
-    backfillLimit: 3,
+  const durovCursor = computeManualRefreshCursor({
+    channel: { id: 'ch-durov', handle: '@durov', baselineMessageId: 580, addedAt: 1000 },
+    channelPostsCount: 0,
+    deletedPostIds: [],
   });
   assert.deepEqual(
-    limitedPosts.map((p) => p.messageId),
-    [6, 5, 4]
+    filterIncomingPostsSinceAdded(samplePosts, durovCursor).map((p) => p.messageId),
+    [582, 581]
   );
 
   assert.deepEqual(normalizeIncomingPollCursor('0', '1000', '5'), {
@@ -557,23 +571,11 @@ test('computeInitialChannelBaseline and computeManualRefreshCursor backfill empt
     backfillLimit: 5,
   });
 
-  // If user already has posts or deleted a post from this channel, keep normal cursor
   assert.deepEqual(
     computeManualRefreshCursor({
       channel: { id: 'ch-durov', handle: '@durov', baselineMessageId: 580, addedAt: 1000 },
       channelPostsCount: 2,
       deletedPostIds: [],
-      backfillCount: 5,
-    }),
-    { afterMessageId: 580, sinceMs: 1000 }
-  );
-
-  assert.deepEqual(
-    computeManualRefreshCursor({
-      channel: { id: 'ch-durov', handle: '@durov', baselineMessageId: 580, addedAt: 1000 },
-      channelPostsCount: 0,
-      deletedPostIds: ['tg-durov-580'],
-      backfillCount: 5,
     }),
     { afterMessageId: 580, sinceMs: 1000 }
   );
@@ -583,9 +585,8 @@ test('computeInitialChannelBaseline and computeManualRefreshCursor backfill empt
       channel: { id: 'ch-durov', handle: '@durov', baselineMessageId: null, addedAt: 1000 },
       channelPostsCount: 0,
       deletedPostIds: [],
-      backfillCount: 5,
     }),
-    { afterMessageId: 0, sinceMs: 1000, backfillLimit: 5 }
+    { afterMessageId: null, sinceMs: 1000 }
   );
 });
 

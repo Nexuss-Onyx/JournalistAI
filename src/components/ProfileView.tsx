@@ -646,7 +646,9 @@ export function ProfileView({
               className={`px-4 py-3.5 ${
                 geminiWarning.allKeysFailed
                   ? 'bg-red-50/90 dark:bg-red-950/35'
-                  : ''
+                  : geminiWarning.paused
+                    ? 'bg-neutral-100/80 dark:bg-neutral-900/60'
+                    : ''
               }`}
             >
               <span
@@ -656,7 +658,7 @@ export function ProfileView({
                     : 'text-neutral-500'
                 }`}
               >
-                Gemini AI Engine
+                Gemini AI Engine{geminiWarning.model ? ` · ${geminiWarning.model}` : ''}
               </span>
               {geminiWarning.allKeysFailed ? (
                 <div className="mt-1 flex items-start gap-2 text-xs text-red-700 dark:text-red-200">
@@ -665,6 +667,7 @@ export function ProfileView({
                     <p className="font-semibold text-red-800 dark:text-red-200">
                       All Gemini API keys failed
                       {geminiWarning.lastErrorCode ? ` (${geminiWarning.lastErrorCode})` : ''}
+                      {geminiWarning.paused ? ' · Operations Auto-Paused' : ''}
                     </p>
                     <p className="mt-0.5 leading-relaxed text-red-700/90 dark:text-red-200/90">
                       {geminiWarning.message ||
@@ -673,13 +676,22 @@ export function ProfileView({
                   </div>
                 </div>
               ) : (
-                <p className="mt-0.5 text-sm font-medium text-neutral-950 dark:text-white">
-                  {geminiWarning.totalKeys > 0
-                    ? `${geminiWarning.activeKeys} of ${geminiWarning.totalKeys} Gemini ${
-                        geminiWarning.totalKeys === 1 ? 'key' : 'keys'
-                      } active`
-                    : 'No Gemini API keys configured'}
-                </p>
+                <div className="mt-0.5 flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <p className="text-sm font-medium text-neutral-950 dark:text-white">
+                    {geminiWarning.paused
+                      ? 'Operations Paused (Manual)'
+                      : geminiWarning.totalKeys > 0
+                        ? `${geminiWarning.activeKeys} of ${geminiWarning.totalKeys} Gemini ${
+                            geminiWarning.totalKeys === 1 ? 'key' : 'keys'
+                          } active`
+                        : 'No Gemini API keys configured'}
+                  </p>
+                  {geminiWarning.totalKeys > 0 && (
+                    <span className="text-[11px] font-mono text-neutral-500">
+                      RPM {geminiWarning.currentRpmUsed ?? 0}/{geminiWarning.currentRpmCapacity ?? geminiWarning.totalKeys * 15} · RPD {geminiWarning.dailyRequestsUsed ?? 0}/{geminiWarning.dailyRequestsCapacity ?? geminiWarning.totalKeys * 500}
+                    </span>
+                  )}
+                </div>
               )}
             </div>
           )}

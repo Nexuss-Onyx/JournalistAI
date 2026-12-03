@@ -23,6 +23,12 @@ export interface SharedWorkspaceState {
   messagesByAdmin: Record<string, DirectMessage[]>;
   pinnedByAdmin: Record<string, PinnedMessageInfo | null>;
   deletedPostIds?: string[];
+  aiOperationsPaused?: {
+    paused: boolean;
+    reason: 'manual' | 'rate_limit' | null;
+    pausedAt: number | null;
+    message?: string | null;
+  };
   updatedAt: number;
 }
 
@@ -178,7 +184,11 @@ export function mergeWorkspaceStates(
       ? mergePostsById(incoming.posts, base.posts)
       : mergePostsById(base.posts, incoming.posts)
     : base.posts
-  ).filter((post) => !deletedPostSet.has(post.id));
+  ).filter(
+    (post) =>
+      !deletedPostSet.has(post.id) &&
+      !(post.rawPulled && !post.amharicText.trim())
+  );
 
   const nextDrafts = Array.isArray(incoming.drafts)
     ? preferIncoming
@@ -227,6 +237,11 @@ export function mergeWorkspaceStates(
       ? { ...base.pinnedByAdmin, ...incoming.pinnedByAdmin }
       : base.pinnedByAdmin;
 
+  const nextAiPause =
+    incoming.aiOperationsPaused !== undefined
+      ? incoming.aiOperationsPaused
+      : base.aiOperationsPaused;
+
   return {
     admins: nextAdmins,
     channels: nextChannels,
@@ -238,6 +253,7 @@ export function mergeWorkspaceStates(
     messagesByAdmin: nextMessagesByAdmin,
     pinnedByAdmin: nextPinnedByAdmin,
     deletedPostIds: nextDeletedPostIds,
+    ...(nextAiPause !== undefined ? { aiOperationsPaused: nextAiPause } : {}),
     updatedAt: Math.max(base.updatedAt, incoming.updatedAt ?? Date.now()),
   };
 }

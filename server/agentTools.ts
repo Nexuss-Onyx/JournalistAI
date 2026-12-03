@@ -1,5 +1,9 @@
 import { GoogleGenAI, Type, type FunctionDeclaration } from '@google/genai';
-import type { GeminiKeyPool, GeminiPoolStatus } from './geminiKeyPool.js';
+import {
+  GEMINI_TEXT_MODEL,
+  type GeminiKeyPool,
+  type GeminiPoolStatus,
+} from './geminiKeyPool.js';
 import { guardAgentToolExecution, parseScheduleInstruction } from '../src/utils/publishingLogic.js';
 
 export type AgentToolName = 'draft_post' | 'schedule_draft' | 'publish_post';
@@ -130,11 +134,11 @@ export async function runPublisherAgent(params: {
     };
   }
 
-  if (!params.pool.hasKeys()) {
-    // Deterministic fallback if no Gemini key is configured yet
+  if (!params.pool.hasKeys() || params.pool.isPaused()) {
+    // Deterministic fallback if no Gemini key is configured or AI operations are paused
     const fallbackTool: AgentToolName = params.instruction.trim()
       ? 'schedule_draft'
-      : params.autonomousPostEnabled && params.hasTargetChannel
+      : params.autonomousPostEnabled && params.hasTargetChannel && !params.pool.isPaused()
         ? 'publish_post'
         : 'draft_post';
     const guarded = guardAgentToolExecution({
@@ -149,11 +153,12 @@ export async function runPublisherAgent(params: {
       amharicText: effectiveText,
       gapMinutes: parsedHint.gapMinutes,
       prioritizeByViews: parsedHint.prioritizeByViews,
-      reason:
-        guarded.reason ||
-        (guarded.effectiveTool === 'schedule_draft'
-          ? `Scheduled in logical queue (${parsedHint.gapMinutes}m gap).`
-          : 'Kept in Drafts for admin review.'),
+      reason: params.pool.isPaused()
+        ? 'Saved in Drafts because AI operations are paused.'
+        : guarded.reason ||
+          (guarded.effectiveTool === 'schedule_draft'
+            ? `Scheduled in logical queue (${parsedHint.gapMinutes}m gap).`
+            : 'Kept in Drafts for admin review.'),
       aiWarning: params.pool.getStatus(),
     };
   }
@@ -188,7 +193,7 @@ export async function runPublisherAgent(params: {
   const result = await params.pool.executeWithFallback(async (apiKey) => {
     const ai = createAiClient(apiKey);
     const response = await ai.models.generateContent({
-      model: 'gemini-3.5-flash-lite',
+      model: GEMINI_TEXT_MODEL,
       contents: prompt,
       config: {
         systemInstruction,

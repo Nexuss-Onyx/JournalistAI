@@ -18,7 +18,7 @@ function makePost(idNum: number, text = `Post ${idNum}`): PulledTelegramPost {
   };
 }
 
-test('processPulledPostsWithBudget preserves all fetched posts as raw fallback when translation fails or returns null', async () => {
+test('processPulledPostsWithBudget NEVER emits raw posts when translation fails or returns null', async () => {
   const input = [makePost(101, 'Breaking news one'), makePost(102, 'Breaking news two')];
 
   const out = await processPulledPostsWithBudget(
@@ -29,19 +29,34 @@ test('processPulledPostsWithBudget preserves all fetched posts as raw fallback w
       }
       return { amharicText: null };
     },
-    { concurrency: 2, perPostTimeoutMs: 1000, batchBudgetMs: 3000 }
+    { concurrency: 1, perPostTimeoutMs: 1000, batchBudgetMs: 3000 }
   );
 
-  assert.equal(out.length, 2);
-  assert.equal(out[0].id, 'tg-durov-101');
-  assert.equal(out[0].processed, false);
-  assert.equal(out[0].text, 'Breaking news one');
-  assert.equal(out[1].id, 'tg-durov-102');
-  assert.equal(out[1].processed, false);
-  assert.equal(out[1].text, 'Breaking news two');
+  assert.equal(out.length, 0);
 });
 
-test('processPulledPostsWithBudget enforces per-post and batch deadlines without dropping slow posts', async () => {
+test('processPulledPostsWithBudget halts immediately when rate-limited or paused without touching queued posts', async () => {
+  const input = [
+    makePost(151, 'First rate limited post'),
+    makePost(152, 'Should never run after 429'),
+    makePost(153, 'Also skipped'),
+  ];
+  const called: string[] = [];
+
+  const out = await processPulledPostsWithBudget(
+    input,
+    async (text) => {
+      called.push(text);
+      return { amharicText: null, paused: true, rateLimited: true, statusCode: 429 };
+    },
+    { concurrency: 1 }
+  );
+
+  assert.deepEqual(called, ['First rate limited post']);
+  assert.equal(out.length, 0);
+});
+
+test('processPulledPostsWithBudget drops slow/timed-out/budget-exceeded posts instead of emitting raw text', async () => {
   const input = [
     makePost(201, 'Fast post'),
     makePost(202, 'Hung post'),
@@ -54,7 +69,6 @@ test('processPulledPostsWithBudget enforces per-post and batch deadlines without
       if (text === 'Fast post') {
         return { amharicText: 'ፈጣን ዜና' };
       }
-      // Simulate slow/stalled Gemini request
       await new Promise((resolve) => setTimeout(resolve, 1500));
       return { amharicText: 'Should timeout' };
     },
@@ -65,16 +79,13 @@ test('processPulledPostsWithBudget enforces per-post and batch deadlines without
     }
   );
 
-  assert.equal(out.length, 3);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].id, 'tg-durov-201');
   assert.equal(out[0].processed, true);
   assert.equal(out[0].text, 'ፈጣን ዜና');
-  assert.equal(out[1].processed, false);
-  assert.equal(out[1].text, 'Hung post');
-  assert.equal(out[2].processed, false);
-  assert.equal(out[2].text, 'Post beyond budget');
 });
 
-test('processPulledPostsWithBudget passes through captionless media posts and excess posts beyond maxTranslateCount', async () => {
+test('processPulledPostsWithBudget passes captionless media posts and omits excess posts beyond maxTranslateCount', async () => {
   const mediaOnly: PulledTelegramPost = {
     ...makePost(301, ''),
     mediaItems: [{ id: 'm1', url: '/api/telegram/avatar?url=https%3A%2F%2Ft.me%2Fimg.jpg', type: 'image' }],
@@ -87,11 +98,12 @@ test('processPulledPostsWithBudget passes through captionless media posts and ex
     { maxPosts: 5, maxTranslateCount: 1, concurrency: 2 }
   );
 
-  assert.equal(out.length, 3);
+  assert.equal(out.length, 2);
+  assert.equal(out[0].id, 'tg-durov-301');
   assert.equal(out[0].processed, true);
   assert.equal(out[0].text, '');
+  assert.equal(out[1].id, 'tg-durov-302');
   assert.equal(out[1].processed, true);
   assert.equal(out[1].text, 'AMH:Translate me');
-  assert.equal(out[2].processed, false);
-  assert.equal(out[2].text, 'Overflow raw');
 });
+

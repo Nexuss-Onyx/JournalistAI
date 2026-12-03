@@ -64,11 +64,22 @@ export interface PulledTelegramPost {
 }
 
 export interface GeminiWarningStatus {
+  model?: string;
   configured: boolean;
+  paused?: boolean;
+  pauseReason?: 'manual' | 'rate_limit' | null;
+  pausedAt?: number | null;
   allKeysFailed: boolean;
   totalKeys: number;
   activeKeys: number;
   exhaustedKeys: number;
+  rpmLimit?: number;
+  rpdLimit?: number;
+  tpmLimit?: number;
+  currentRpmUsed?: number;
+  currentRpmCapacity?: number;
+  dailyRequestsUsed?: number;
+  dailyRequestsCapacity?: number;
   lastErrorCode: number | null;
   message: string | null;
   failedAt: number | null;
@@ -78,6 +89,7 @@ export interface GeminiWarningStatus {
 export interface TelegramPollResponse {
   ok: boolean;
   available: boolean;
+  paused?: boolean;
   reason?: string;
   source?: string;
   channel: string;
@@ -94,6 +106,7 @@ export interface TelegramPollResponse {
 
 export interface TelegramRefreshResponse {
   ok: boolean;
+  paused?: boolean;
   refreshedAt: number;
   lastSyncedAt: string | null;
   connected: boolean;

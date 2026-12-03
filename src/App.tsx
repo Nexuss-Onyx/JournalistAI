@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ArrowUp, Plus, X, Layers } from 'lucide-react';
+import { AlertTriangle, ArrowUp, Pause, Play, Plus, X, Layers } from 'lucide-react';
 import {
   EMPTY_OWNER_PROFILE,
   INITIAL_ADMINS,
@@ -72,9 +72,7 @@ import {
   filterIncomingPostsSinceAdded,
   flushPendingPosts,
   getPollTargetUsernames,
-  hasDeletedPostsForChannel,
   type IncomingPostCursor,
-  QUICK_POLL_DELAYS_MS,
   shouldTriggerImmediatePoll,
 } from './utils/telegramPollParser';
 import { TopBar } from './components/TopBar';
@@ -145,7 +143,9 @@ function loadInitialPosts(): NewsPost[] {
     const raw = localStorage.getItem(STORAGE_KEY_POSTS);
     if (!raw) return INITIAL_POSTS;
     const parsed = JSON.parse(raw) as NewsPost[];
-    return Array.isArray(parsed) ? parsed : INITIAL_POSTS;
+    return Array.isArray(parsed)
+      ? parsed.filter((p) => !(p.rawPulled && !p.amharicText?.trim()))
+      : INITIAL_POSTS;
   } catch {
     return INITIAL_POSTS;
   }
@@ -352,6 +352,7 @@ export default function App() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [geminiWarning, setGeminiWarning] = useState<GeminiWarningStatus | null>(null);
   const [dismissedGeminiWarningAt, setDismissedGeminiWarningAt] = useState<number | null>(null);
+  const [pauseTogglePending, setPauseTogglePending] = useState(false);
   const [channelToast, setChannelToast] = useState<string | null>(null);
   const [telegramStatus, setTelegramStatus] = useState<{
     connected: boolean;
@@ -391,6 +392,10 @@ export default function App() {
   const lastPushedUpdatedAtRef = useRef<number>(0);
   const channelToastTimerRef = useRef<number | null>(null);
   const quickPollTimersRef = useRef<number[]>([]);
+  const isOperationsPaused = Boolean(geminiWarning?.paused);
+  const operationsPausedRef = useRef<boolean>(isOperationsPaused);
+  const aiControlEpochRef = useRef<number>(0);
+  operationsPausedRef.current = isOperationsPaused;
 
   postsRef.current = posts;
   deletedPostIdsRef.current = deletedPostIds;
@@ -697,8 +702,11 @@ export default function App() {
             setDeletedPostIds(nextDeletedIds);
           }
           if (merged.posts.length > 0 || nextDeletedIds.length > 0) {
-            postsRef.current = merged.posts;
-            setPosts(merged.posts);
+            const sanitizedPosts = merged.posts.filter(
+              (p) => !(p.rawPulled && !p.amharicText?.trim())
+            );
+            postsRef.current = sanitizedPosts;
+            setPosts(sanitizedPosts);
           }
           if (merged.drafts.length > 0) {
             setDrafts(merged.drafts);
@@ -952,16 +960,24 @@ export default function App() {
   const handleGeminiStatusUpdate = useCallback(
     (nextStatus: GeminiWarningStatus | null | undefined) => {
       if (!nextStatus) return;
+      aiControlEpochRef.current += 1;
       setGeminiWarning(nextStatus);
       if (!nextStatus.allKeysFailed) {
         setDismissedGeminiWarningAt(null);
+      }
+      if (nextStatus.paused) {
+        for (const id of quickPollTimersRef.current) {
+          window.clearTimeout(id);
+        }
+        quickPollTimersRef.current = [];
       }
     },
     []
   );
 
   const fetchOwnerAiStatus = useCallback(async () => {
-    if (!isOwnerSession || !inviteSession?.code) return;
+    if (!inviteSession?.code) return;
+    const startEpoch = aiControlEpochRef.current;
     try {
       const res = await fetch('/api/ai/status', {
         cache: 'no-store',
@@ -972,16 +988,19 @@ export default function App() {
         ok?: boolean;
         status?: GeminiWarningStatus;
       };
+      if (aiControlEpochRef.current !== startEpoch) {
+        return;
+      }
       if (data.ok && data.status) {
         handleGeminiStatusUpdate(data.status);
       }
     } catch {
       // Ignore transient AI status check errors
     }
-  }, [isOwnerSession, inviteSession?.code, handleGeminiStatusUpdate]);
+  }, [inviteSession?.code, handleGeminiStatusUpdate]);
 
   useEffect(() => {
-    if (!isOwnerSession || !inviteSession?.code) {
+    if (!inviteSession?.code) {
       setGeminiWarning(null);
       setDismissedGeminiWarningAt(null);
       return;
@@ -992,7 +1011,7 @@ export default function App() {
       void fetchOwnerAiStatus();
     }, 20_000);
     return () => window.clearInterval(timer);
-  }, [isOwnerSession, inviteSession?.code, fetchOwnerAiStatus]);
+  }, [inviteSession?.code, fetchOwnerAiStatus]);
 
   useEffect(() => {
     if (!inviteSession?.code) return;
@@ -1079,29 +1098,17 @@ export default function App() {
       }
 
       let addedCount = 0;
+      const hasEstablishedBaseline =
+        typeof stillTracked.baselineMessageId === 'number' &&
+        Number.isFinite(stillTracked.baselineMessageId) &&
+        stillTracked.baselineMessageId >= 0;
 
-      if (data.posts.length > 0) {
-        const existingChannelPostsCount =
-          postsRef.current.filter((p) => p.channelId === stillTracked.id).length +
-          pendingPostsRef.current.filter((p) => p.channelId === stillTracked.id).length;
-        const hasDeletedForChannel = hasDeletedPostsForChannel(
-          stillTracked.handle,
-          deletedPostIdsRef.current
-        );
+      if (data.posts.length > 0 && !data.paused && !data.aiWarning?.paused) {
         const skipIds = getChannelSkipMessageIds(stillTracked.id, stillTracked.handle);
-        const baseCursor: IncomingPostCursor =
-          options?.cursorOverride ??
-          (existingChannelPostsCount === 0 && !hasDeletedForChannel
-            ? computeManualRefreshCursor({
-                channel: stillTracked,
-                channelPostsCount: 0,
-                deletedPostIds: deletedPostIdsRef.current,
-                backfillCount: 5,
-              })
-            : {
-                afterMessageId: stillTracked.baselineMessageId,
-                sinceMs: stillTracked.addedAt,
-              });
+        const baseCursor: IncomingPostCursor = options?.cursorOverride ?? {
+          afterMessageId: stillTracked.baselineMessageId,
+          sinceMs: stillTracked.addedAt,
+        };
         const effectiveCursor: IncomingPostCursor =
           skipIds.length > 0
             ? {
@@ -1111,18 +1118,11 @@ export default function App() {
                 ).slice(0, 80),
               }
             : baseCursor;
-        let scopedIncoming = filterIncomingPostsSinceAdded(data.posts, effectiveCursor);
-        if (
-          scopedIncoming.length === 0 &&
-          existingChannelPostsCount === 0 &&
-          !hasDeletedForChannel
-        ) {
-          const skipSet = new Set(effectiveCursor.skipMessageIds ?? []);
-          scopedIncoming = [...data.posts]
-            .filter((p) => !skipSet.has(p.messageId))
-            .sort((a, b) => b.messageId - a.messageId)
-            .slice(0, 5);
-        }
+
+        // If baselineMessageId was not yet set on this channel, snap baseline first without emitting old posts
+        const scopedIncoming = hasEstablishedBaseline
+          ? filterIncomingPostsSinceAdded(data.posts, effectiveCursor)
+          : [];
 
         if (scopedIncoming.length > 0) {
           const merged = applyPolledMessages({
@@ -1169,12 +1169,26 @@ export default function App() {
         ...pendingPostsRef.current,
       ].filter((p) => p.channelId === stillTracked.id);
 
-      const computedBaseline = computeNextChannelBaseline({
-        currentBaseline: stillTracked.baselineMessageId,
-        latestMessageId: data.latestMessageId,
-        channelPosts: channelPostsAfterMerge,
-        fetchedPostsCount: data.posts.length,
-      });
+      const isPausedPayload = Boolean(data.paused || data.aiWarning?.paused);
+      const droppedForTranslationFailure =
+        isPausedPayload ||
+        ((data.filteredCount ?? 0) > 0 && data.posts.length === 0);
+
+      const computedBaseline = !hasEstablishedBaseline
+        ? !isPausedPayload &&
+          typeof data.latestMessageId === 'number' &&
+          Number.isFinite(data.latestMessageId) &&
+          data.latestMessageId >= 0
+          ? Math.floor(data.latestMessageId)
+          : stillTracked.baselineMessageId
+        : droppedForTranslationFailure
+          ? stillTracked.baselineMessageId
+          : computeNextChannelBaseline({
+              currentBaseline: stillTracked.baselineMessageId,
+              latestMessageId: data.latestMessageId,
+              channelPosts: channelPostsAfterMerge,
+              fetchedPostsCount: data.posts.length,
+            });
       const nextBaseline =
         typeof stillTracked.baselineMessageId === 'number' &&
         typeof computedBaseline === 'number'
@@ -1213,6 +1227,9 @@ export default function App() {
       channelUsername: string,
       options?: { refresh?: boolean; cursorOverride?: IncomingPostCursor }
     ): Promise<{ ok: boolean; available: boolean; addedCount: number; reason?: string } | void> => {
+      if (operationsPausedRef.current) {
+        return { ok: true, available: true, addedCount: 0, reason: 'operations_paused' };
+      }
       const clean = channelUsername.replace(/^@+/, '').trim().toLowerCase();
       if (!clean) return;
 
@@ -1230,10 +1247,6 @@ export default function App() {
           ch.id === `ch-${clean}` ||
           ch.handle.replace(/^@+/, '').trim().toLowerCase() === clean
       );
-      const channelPostsCount = targetChannel
-        ? postsRef.current.filter((p) => p.channelId === targetChannel.id).length +
-          pendingPostsRef.current.filter((p) => p.channelId === targetChannel.id).length
-        : 0;
       const skipIds = targetChannel
         ? getChannelSkipMessageIds(targetChannel.id, targetChannel.handle)
         : [];
@@ -1243,9 +1256,6 @@ export default function App() {
           : targetChannel
             ? computeManualRefreshCursor({
                 channel: targetChannel,
-                channelPostsCount,
-                deletedPostIds: deletedPostIdsRef.current,
-                backfillCount: 5,
               })
             : undefined;
       const effectiveCursor: IncomingPostCursor | undefined = baseCursor
@@ -1262,7 +1272,6 @@ export default function App() {
           : undefined;
       const afterMessageIdVal = effectiveCursor?.afterMessageId;
       const sinceMsVal = effectiveCursor?.sinceMs;
-      const backfillLimitVal = effectiveCursor?.backfillLimit;
       const skipMessageIdsVal = effectiveCursor?.skipMessageIds;
 
       const queryParams = new URLSearchParams({ channel: clean });
@@ -1279,13 +1288,6 @@ export default function App() {
         sinceMsVal > 0
       ) {
         queryParams.set('sinceMs', String(sinceMsVal));
-      }
-      if (
-        typeof backfillLimitVal === 'number' &&
-        Number.isFinite(backfillLimitVal) &&
-        backfillLimitVal > 0
-      ) {
-        queryParams.set('backfillLimit', String(backfillLimitVal));
       }
       if (Array.isArray(skipMessageIdsVal) && skipMessageIdsVal.length > 0) {
         queryParams.set('skipMessageIds', skipMessageIdsVal.join(','));
@@ -1343,30 +1345,90 @@ export default function App() {
 
   const canAccessApp = Boolean(inviteSession) && !sessionChecking;
 
-  // 20s polling engine + live SSE trigger + visibility/focus catch-up
+  // 20s polling engine + live SSE trigger + visibility/focus catch-up (auto-stops when operations paused)
   useEffect(() => {
-    if (!canAccessApp) return;
+    if (!canAccessApp || isOperationsPaused) return;
 
     let cancelled = false;
 
     async function pollAllActiveChannels(options?: { refresh?: boolean }) {
+      if (operationsPausedRef.current || cancelled) return;
       const targets = getPollTargetUsernames(channelsRef.current);
       if (targets.length === 0) return;
 
       lastPollAtRef.current = Date.now();
-      await Promise.all(
-        targets.map(async (target) => {
-          if (cancelled) return;
-          await pollTelegramChannel(target, options);
-        })
+      const channelCursors = targets.map((target) => {
+        const matched = channelsRef.current.find(
+          (ch) =>
+            ch.id === `ch-${target}` ||
+            ch.handle.replace(/^@+/, '').trim().toLowerCase() === target
+        );
+        if (!matched) {
+          return {
+            channel: target,
+            afterMessageId: null,
+            sinceMs: null,
+            skipMessageIds: null,
+          };
+        }
+        const cursor = computeManualRefreshCursor({ channel: matched });
+        const skipMessageIds = getChannelSkipMessageIds(matched.id, matched.handle);
+        return {
+          channel: target,
+          afterMessageId: cursor.afterMessageId ?? null,
+          sinceMs: cursor.sinceMs ?? null,
+          skipMessageIds: skipMessageIds.length > 0 ? skipMessageIds : null,
+        };
+      });
+      const cursorByChannel = new Map<string, IncomingPostCursor>(
+        channelCursors.map((entry) => [
+          entry.channel,
+          {
+            afterMessageId: entry.afterMessageId,
+            sinceMs: entry.sinceMs,
+            skipMessageIds: entry.skipMessageIds,
+          },
+        ])
       );
-      if (!cancelled) {
-        setLastSyncedAt(new Date().toISOString());
+
+      try {
+        const res = await fetch('/api/telegram/refresh', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          cache: 'no-store',
+          body: JSON.stringify({ channels: targets, channelCursors }),
+        });
+        if (res.ok && !cancelled) {
+          const data = (await res.json()) as TelegramRefreshResponse;
+          if (data.aiWarning) {
+            handleGeminiStatusUpdate(data.aiWarning);
+          }
+          if (Array.isArray(data.results)) {
+            for (const item of data.results) {
+              const override = cursorByChannel.get(item.channel);
+              applyPollPayload(
+                item,
+                override ? { cursorOverride: override } : undefined
+              );
+            }
+          }
+          setLastSyncedAt(data.lastSyncedAt || new Date().toISOString());
+          return;
+        }
+      } catch {
+        // Fallback below only if refresh endpoint fails and not paused
+      }
+
+      if (!cancelled && !operationsPausedRef.current && targets.length === 1) {
+        await pollTelegramChannel(targets[0], options);
+        if (!cancelled) {
+          setLastSyncedAt(new Date().toISOString());
+        }
       }
     }
 
     function handleWakeSync() {
-      if (cancelled) return;
+      if (cancelled || operationsPausedRef.current) return;
       if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
         return;
       }
@@ -1392,7 +1454,7 @@ export default function App() {
         `/api/telegram/stream?channels=${encodeURIComponent(activeChannelKeys)}`
       );
       eventSource.addEventListener('connected', (evt) => {
-        if (cancelled) return;
+        if (cancelled || operationsPausedRef.current) return;
         try {
           const payload = JSON.parse((evt as MessageEvent<string>).data) as {
             serverless?: boolean;
@@ -1410,7 +1472,7 @@ export default function App() {
         }
       });
       eventSource.addEventListener('telegram_update', (evt) => {
-        if (cancelled) return;
+        if (cancelled || operationsPausedRef.current) return;
         const activeTargets = getPollTargetUsernames(channelsRef.current);
         if (activeTargets.length === 0) return;
 
@@ -1452,7 +1514,15 @@ export default function App() {
       window.removeEventListener('pageshow', handleWakeSync);
       eventSource?.close();
     };
-  }, [canAccessApp, activeChannelKeys, pollTelegramChannel]);
+  }, [
+    canAccessApp,
+    isOperationsPaused,
+    activeChannelKeys,
+    pollTelegramChannel,
+    applyPollPayload,
+    getChannelSkipMessageIds,
+    handleGeminiStatusUpdate,
+  ]);
 
   const exploreCounts = useMemo(() => computeExploreCounts(posts), [posts]);
 
@@ -1924,7 +1994,7 @@ export default function App() {
   }
 
   async function routeIncomingPostWithAgent(incomingPost: NewsPost) {
-    if (!canWrite || !inviteSession?.code) return;
+    if (!canWrite || !inviteSession?.code || operationsPausedRef.current) return;
     const cfg = publisherConfigRef.current;
     const alreadyQueued = draftsRef.current.some((d) => d.sourcePostId === incomingPost.id);
     if (alreadyQueued) return;
@@ -2064,7 +2134,7 @@ export default function App() {
     );
     channelsRef.current = nextChannels;
     setChannels(nextChannels);
-    if (toggled && !toggled.active) {
+    if (toggled && !toggled.active && !operationsPausedRef.current) {
       void pollTelegramChannel(toggled.handle, { refresh: true });
     }
   }
@@ -2104,7 +2174,9 @@ export default function App() {
       lastLocalMutationAtRef.current = Date.now();
       channelsRef.current = outcome.channels;
       setChannels(outcome.channels);
-      void pollTelegramChannel(nextChannel.handle, { refresh: true });
+      if (!operationsPausedRef.current) {
+        void pollTelegramChannel(nextChannel.handle, { refresh: true });
+      }
     }
     return { added: outcome.added, error: outcome.error };
   }
@@ -2439,8 +2511,58 @@ export default function App() {
     };
   }, []);
 
+  const handleToggleOperationsPause = useCallback(async () => {
+    if (!inviteSession?.code || pauseTogglePending) return;
+    aiControlEpochRef.current += 1;
+    setPauseTogglePending(true);
+    try {
+      const endpoint = isOperationsPaused ? '/api/ai/resume' : '/api/ai/pause';
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-invite-code': inviteSession.code,
+        },
+        cache: 'no-store',
+      });
+      const data = (await response.json()) as {
+        ok?: boolean;
+        status?: GeminiWarningStatus;
+        error?: string;
+      };
+      if (data.status) {
+        handleGeminiStatusUpdate(data.status);
+      }
+      if (response.ok && data.ok) {
+        showTransientChannelNotice(
+          data.status?.paused
+            ? 'Operations paused — translations and polling stopped'
+            : 'Operations resumed — listening for new posts'
+        );
+      } else {
+        showTransientChannelNotice(data.error || 'Could not update operations state.');
+      }
+    } catch {
+      showTransientChannelNotice('Network error updating pause state.');
+    } finally {
+      setPauseTogglePending(false);
+    }
+  }, [
+    inviteSession?.code,
+    pauseTogglePending,
+    isOperationsPaused,
+    handleGeminiStatusUpdate,
+    showTransientChannelNotice,
+  ]);
+
   const handleManualRefresh = useCallback(async () => {
     if (isRefreshing) return;
+    if (operationsPausedRef.current) {
+      showTransientChannelNotice(
+        'Operations paused — resume first to fetch and translate new posts.'
+      );
+      return;
+    }
     setIsRefreshing(true);
 
     for (const id of quickPollTimersRef.current) {
@@ -2460,25 +2582,17 @@ export default function App() {
           channel: target,
           afterMessageId: null,
           sinceMs: null,
-          backfillLimit: null,
           skipMessageIds: null,
         };
       }
-      const channelPostsCount =
-        postsRef.current.filter((p) => p.channelId === matched.id).length +
-        pendingPostsRef.current.filter((p) => p.channelId === matched.id).length;
       const cursor = computeManualRefreshCursor({
         channel: matched,
-        channelPostsCount,
-        deletedPostIds: deletedPostIdsRef.current,
-        backfillCount: 5,
       });
       const skipMessageIds = getChannelSkipMessageIds(matched.id, matched.handle);
       return {
         channel: target,
         afterMessageId: cursor.afterMessageId ?? null,
         sinceMs: cursor.sinceMs ?? null,
-        backfillLimit: cursor.backfillLimit ?? null,
         skipMessageIds: skipMessageIds.length > 0 ? skipMessageIds : null,
       };
     });
@@ -2488,7 +2602,6 @@ export default function App() {
         {
           afterMessageId: entry.afterMessageId,
           sinceMs: entry.sinceMs,
-          backfillLimit: entry.backfillLimit,
           skipMessageIds: entry.skipMessageIds,
         },
       ])
@@ -2504,6 +2617,7 @@ export default function App() {
     let addedTotal = 0;
     let availableCount = 0;
     let unavailableCount = 0;
+    let pausedDuringRefresh = false;
 
     try {
       const response = await fetch('/api/telegram/refresh', {
@@ -2519,6 +2633,9 @@ export default function App() {
         lastPollAtRef.current = Date.now();
         if (data.aiWarning) {
           handleGeminiStatusUpdate(data.aiWarning);
+        }
+        if (data.paused || data.aiWarning?.paused) {
+          pausedDuringRefresh = true;
         }
         if (Array.isArray(data.results)) {
           for (const item of data.results) {
@@ -2557,12 +2674,12 @@ export default function App() {
         }
       }
     } catch {
-      // Fall back to regular single-channel polls below
+      // Fall back to regular single-channel polls below if needed
     } finally {
       if (timeoutId !== null) window.clearTimeout(timeoutId);
     }
 
-    if (!handledViaRefreshEndpoint && targets.length > 0) {
+    if (!handledViaRefreshEndpoint && targets.length > 0 && !operationsPausedRef.current) {
       const fallbackOutcomes = await Promise.all(
         targets.map((target) =>
           pollTelegramChannel(target, {
@@ -2582,7 +2699,11 @@ export default function App() {
     }
 
     if (targets.length === 0) {
-      showTransientChannelNotice('Add a Telegram channel first to fetch posts.');
+      showTransientChannelNotice('Add a Telegram channel first to listen for posts.');
+    } else if (pausedDuringRefresh || operationsPausedRef.current) {
+      showTransientChannelNotice(
+        'Operations auto-paused because Gemini keys reached rate limit (429).'
+      );
     } else if (addedTotal > 0) {
       showTransientChannelNotice(
         addedTotal === 1 ? 'Fetched 1 new post' : `Fetched ${addedTotal} new posts`
@@ -2596,28 +2717,12 @@ export default function App() {
     } else {
       showTransientChannelNotice(
         targets.length === 1
-          ? 'Channel checked · up to date'
-          : `${targets.length} channels checked · up to date`
+          ? 'Channel checked · listening for new posts'
+          : `${targets.length} channels checked · listening for new posts`
       );
     }
 
     setIsRefreshing(false);
-
-    // Trigger short quick-poll burst (5s, 10s, 15s) right after manual refresh
-    if (targets.length > 0) {
-      quickPollTimersRef.current = QUICK_POLL_DELAYS_MS.map((delayMs) =>
-        window.setTimeout(() => {
-          const activeTargets = getPollTargetUsernames(channelsRef.current);
-          if (activeTargets.length === 0) return;
-          lastPollAtRef.current = Date.now();
-          void Promise.all(
-            activeTargets.map((t) => pollTelegramChannel(t, { refresh: true }))
-          ).then(() => {
-            setLastSyncedAt(new Date().toISOString());
-          });
-        }, delayMs)
-      );
-    }
   }, [
     isRefreshing,
     telegramStatus.connected,
@@ -2764,6 +2869,10 @@ export default function App() {
             onOpenExplore={() => handleSelectTab('explore')}
             refreshing={isRefreshing}
             onRefresh={() => void handleManualRefresh()}
+            operationsPaused={isOperationsPaused}
+            pauseTogglePending={pauseTogglePending}
+            canControlOperations={canWrite}
+            onTogglePauseOperations={() => void handleToggleOperationsPause()}
           />
 
           {/* Owner-only Red Warning Banner when ALL configured Gemini API keys failed */}
@@ -2782,6 +2891,7 @@ export default function App() {
                     <p className="font-semibold text-red-900 dark:text-red-100">
                       Gemini API Warning — All keys failed
                       {geminiWarning.lastErrorCode ? ` (${geminiWarning.lastErrorCode})` : ''}
+                      {geminiWarning.paused ? ' · Operations Auto-Paused' : ''}
                     </p>
                     <p className="mt-0.5 text-red-800/90 dark:text-red-200/90 leading-relaxed">
                       {geminiWarning.message ||
@@ -2790,10 +2900,22 @@ export default function App() {
                   </div>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
+                  {geminiWarning.paused && canWrite && (
+                    <button
+                      type="button"
+                      disabled={pauseTogglePending}
+                      data-testid="banner-resume-operations-btn"
+                      onClick={() => void handleToggleOperationsPause()}
+                      className="h-7 px-2.5 rounded-full bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold transition-colors cursor-pointer flex items-center gap-1 disabled:opacity-50"
+                    >
+                      <Play className="w-3 h-3" />
+                      <span>Resume</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => void fetchOwnerAiStatus()}
-                    className="h-7 px-2.5 rounded-full bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold transition-colors cursor-pointer"
+                    className="h-7 px-2.5 rounded-full border border-red-500/50 hover:bg-red-500/15 text-red-800 dark:text-red-100 text-[11px] font-semibold transition-colors cursor-pointer"
                   >
                     Recheck
                   </button>
@@ -2808,6 +2930,37 @@ export default function App() {
                     <X className="w-3.5 h-3.5" />
                   </button>
                 </div>
+              </div>
+            )}
+
+          {/* Monochrome Paused Operations Banner (manual pause or non-owner auto-pause notice) */}
+          {isOperationsPaused &&
+            !(isOwnerSession && geminiWarning?.allKeysFailed && (!dismissedGeminiWarningAt || (geminiWarning.failedAt ?? 0) > dismissedGeminiWarningAt)) && (
+              <div
+                role="status"
+                data-testid="operations-paused-banner"
+                className="px-4 sm:px-6 py-2.5 bg-neutral-100 dark:bg-neutral-900 border-b border-neutral-200 dark:border-neutral-800 text-neutral-900 dark:text-neutral-100 flex flex-wrap items-center justify-between gap-2.5"
+              >
+                <div className="flex items-center gap-2 min-w-0 text-xs">
+                  <Pause className="w-3.5 h-3.5 text-neutral-600 dark:text-neutral-400 shrink-0" />
+                  <span className="truncate">
+                    {geminiWarning?.pauseReason === 'rate_limit'
+                      ? 'Operations auto-paused (Gemini 429 / quota limit reached). Polling and translations stopped.'
+                      : 'Operations paused — background channel listening and Gemini translations are stopped.'}
+                  </span>
+                </div>
+                {canWrite && (
+                  <button
+                    type="button"
+                    disabled={pauseTogglePending}
+                    data-testid="paused-banner-resume-btn"
+                    onClick={() => void handleToggleOperationsPause()}
+                    className="h-7 px-3 rounded-full bg-neutral-950 text-white dark:bg-white dark:text-black text-[11px] font-semibold hover:opacity-90 transition-opacity cursor-pointer flex items-center gap-1 disabled:opacity-50 shrink-0"
+                  >
+                    <Play className="w-3 h-3" />
+                    <span>Resume</span>
+                  </button>
+                )}
               </div>
             )}
 
@@ -2911,7 +3064,11 @@ export default function App() {
               telegramStatus={telegramStatus}
               publisherConfig={publisherConfig}
               botStatus={botStatus}
+              operationsPaused={isOperationsPaused}
+              pauseReason={geminiWarning?.pauseReason ?? null}
+              pauseTogglePending={pauseTogglePending}
               readOnly={isReadOnly}
+              onToggleOperationsPause={canWrite ? () => void handleToggleOperationsPause() : undefined}
               onToggleChannel={handleToggleChannel}
               onUnfollowChannel={handleUnfollowChannel}
               onAddChannel={handleAddChannel}
@@ -3072,8 +3229,8 @@ export default function App() {
                       : channels.length === 0
                         ? isReadOnly
                           ? 'Read-only permission active. Waiting for an editor to add Telegram channels.'
-                          : 'Add a Telegram channel to fetch recent posts and monitor updates every 20s.'
-                        : 'Click Refresh channels to fetch recent posts or wait for new updates from your active targets.'}
+                          : 'Add a Telegram channel to listen for new posts and translate them every 20s.'
+                        : 'Listening for newly posted messages every 20s. Only translated new posts appear here.'}
                   </p>
                   {searchQuery || selectedChannelId ? (
                     <button
