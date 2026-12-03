@@ -12,6 +12,7 @@ import {
   Send,
   Sparkles,
   Trash2,
+  Wand2,
 } from 'lucide-react';
 import type { DraftPost, PublisherConfig } from '../types';
 import { formatScheduledTimeLabel } from '../utils/publishingLogic';
@@ -25,6 +26,7 @@ interface DraftsViewProps {
   onDeleteDraft: (draftId: string) => void;
   onNewDraft: () => void;
   onSendDraftNow: (draftId: string) => Promise<{ ok: boolean; error?: string }>;
+  onPolishDraft?: (draftId: string) => Promise<{ ok: boolean; editSummary?: string; error?: string }>;
   onApplyScheduleInstruction: (instruction: string) => { summary: string };
   onScheduleSingleDraft: (draftId: string) => void;
   onToggleAutonomousPost: (enabled: boolean) => void;
@@ -51,6 +53,7 @@ export function DraftsView({
   onDeleteDraft,
   onNewDraft,
   onSendDraftNow,
+  onPolishDraft,
   onApplyScheduleInstruction,
   onScheduleSingleDraft,
   onToggleAutonomousPost,
@@ -58,6 +61,7 @@ export function DraftsView({
 }: DraftsViewProps) {
   const [instructionInput, setInstructionInput] = useState(publisherConfig.scheduleInstruction);
   const [sendingDraftId, setSendingDraftId] = useState<string | null>(null);
+  const [polishingDraftId, setPolishingDraftId] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
@@ -104,6 +108,28 @@ export function DraftsView({
       }
     } finally {
       setSendingDraftId(null);
+    }
+  }
+
+  async function handlePolishItem(draftId: string) {
+    if (readOnly || polishingDraftId || !onPolishDraft) return;
+    setPolishingDraftId(draftId);
+    setBanner(null);
+    try {
+      const res = await onPolishDraft(draftId);
+      if (res.ok) {
+        setBanner({
+          ok: true,
+          text: res.editSummary || `Polished into human format for ${publisherConfig.targetChannel || '@united_editor'}.`,
+        });
+      } else {
+        setBanner({
+          ok: false,
+          text: res.error || 'Could not polish draft.',
+        });
+      }
+    } finally {
+      setPolishingDraftId(null);
     }
   }
 
@@ -297,6 +323,7 @@ export function DraftsView({
               typeof draft.scheduledFor === 'number' &&
               Number.isFinite(draft.scheduledFor);
             const isSending = sendingDraftId === draft.id;
+            const isPolishing = polishingDraftId === draft.id;
 
             return (
               <div
@@ -368,6 +395,25 @@ export function DraftsView({
                   <div className="flex items-center gap-1.5 shrink-0 self-end sm:self-center">
                     {!isPublished && (
                       <>
+                        {onPolishDraft && (
+                          <button
+                            type="button"
+                            disabled={isPolishing || isSending}
+                            onClick={() => void handlePolishItem(draft.id)}
+                            aria-label={`Polish draft: ${previewText.slice(0, 32)}`}
+                            data-testid={`polish-draft-${draft.id}`}
+                            title={`Final Journalist AI · Humanize for ${publisherConfig.targetChannel || '@united_editor'}`}
+                            className="h-8 px-2.5 rounded-full border border-neutral-200 dark:border-neutral-800 text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-900 flex items-center gap-1 disabled:opacity-45 transition-colors cursor-pointer"
+                          >
+                            {isPolishing ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Wand2 className="w-3.5 h-3.5" />
+                            )}
+                            <span>{isPolishing ? 'Polishing' : 'Polish'}</span>
+                          </button>
+                        )}
+
                         <button
                           type="button"
                           onClick={() => onScheduleSingleDraft(draft.id)}

@@ -1,13 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  applyBottomWatermark,
   buildAdjustmentSystemInstruction,
+  buildFinalJournalistSystemInstruction,
   buildStage2AmharicSystemInstruction,
   buildTranslationSystemInstruction,
   computeLengthGuidance,
   createBoundedTranslationCache,
   isPureAdOrEmptyPost,
   loadEditorialPrompts,
+  loadFinalJournalistPrompts,
   sanitizeProcessedAmharic,
   stripUnrelatedBottomAds,
 } from './prompts';
@@ -34,6 +37,49 @@ test('loadEditorialPrompts reads system-prompt.md and translation-transliteratio
 
   const adjustPrompt = buildAdjustmentSystemInstruction();
   assert.match(adjustPrompt, /Editorial Revision Mode/);
+});
+
+test('loadFinalJournalistPrompts reads final-journalist-system-prompt.md and final-journalist-skill.md', () => {
+  const prompts = loadFinalJournalistPrompts(true);
+  assert.match(prompts.systemPrompt, /@united_editor/);
+  assert.match(prompts.systemPrompt, /ZERO MEANING DRIFT/);
+  assert.match(prompts.skillGuide, /#ጥሩ_እይታ_ከቻናላችን_ተከታታይ/);
+  assert.match(prompts.skillGuide, /#NEW/);
+  assert.match(prompts.skillGuide, /#UPDATE/);
+  assert.match(prompts.skillGuide, /Sky sport/);
+  assert.match(prompts.skillGuide, /Fabrizio Romano/);
+
+  const combined = buildFinalJournalistSystemInstruction('@united_editor');
+  assert.ok(combined.includes(prompts.systemPrompt));
+  assert.ok(combined.includes(prompts.skillGuide));
+});
+
+test('applyBottomWatermark strips foreign footer handles and appends clean double @united_editor watermark', () => {
+  const input = [
+    '#NEW',
+    '',
+    'አንድሬ ኦናና በዚህ ክረምት በውሰት ማንቸስተር ዩናይትድን ይለቃል ተብሎ ይጠበቃል !!',
+    '',
+    '[ Sky sport ]',
+    '',
+    '@Man_United_Ethiopia_Fans',
+    '@Man_United_Ethiopia_Fans',
+  ].join('\n');
+
+  const result = applyBottomWatermark(input, '@united_editor');
+  assert.equal(
+    result,
+    [
+      '#NEW',
+      '',
+      'አንድሬ ኦናና በዚህ ክረምት በውሰት ማንቸስተር ዩናይትድን ይለቃል ተብሎ ይጠበቃል !!',
+      '',
+      '[ Sky sport ]',
+      '',
+      '@united_editor',
+      '@united_editor',
+    ].join('\n')
+  );
 });
 
 test('computeLengthGuidance scales tier and preserves line count guidance', () => {

@@ -57,6 +57,7 @@ import {
   type TelegramBotProfile,
 } from './server/telegramPublisher.js';
 import { runPublisherAgent } from './server/agentTools.js';
+import { runFinalJournalistAgent } from './server/journalistAgent.js';
 import { processPulledPostsWithBudget } from './server/feedProcessor.js';
 import {
   cancelTelegramAuthFlow,
@@ -2603,6 +2604,182 @@ app.post('/api/ai/adjust', async (req, res) => {
   });
 });
 
+app.post('/api/ai/journalist-polish', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const caller = verifyWorkspaceCaller(req);
+  if (!caller.ok) {
+    res.status(caller.statusCode).json({ ok: false, error: caller.error });
+    return;
+  }
+  if (caller.role === 'admin' && caller.muted) {
+    res.status(403).json({
+      ok: false,
+      error: 'Read-only admin cannot polish or publish posts.',
+    });
+    return;
+  }
+
+  const amharicText = typeof req.body?.amharicText === 'string' ? req.body.amharicText : '';
+  const sourceText = typeof req.body?.sourceText === 'string' ? req.body.sourceText : '';
+  const instruction = typeof req.body?.instruction === 'string' ? req.body.instruction : '';
+  const publishNow = Boolean(req.body?.publishNow);
+  const targetChannel =
+    (typeof req.body?.targetChannel === 'string' && req.body.targetChannel.trim()) ||
+    sharedWorkspaceState.publisherConfig.targetChannel.trim() ||
+    DEFAULT_TARGET_CHANNEL;
+  const watermarkHandle =
+    (typeof req.body?.watermarkHandle === 'string' && req.body.watermarkHandle.trim()) ||
+    DEFAULT_TARGET_CHANNEL;
+  const mediaItems: MediaItem[] = Array.isArray(req.body?.mediaItems) ? req.body.mediaItems : [];
+  const postId = typeof req.body?.postId === 'string' ? req.body.postId : null;
+  const draftId = typeof req.body?.draftId === 'string' ? req.body.draftId : null;
+
+  const pool = getSyncedGeminiPool();
+  const polished = await runFinalJournalistAgent({
+    pool,
+    amharicText,
+    sourceText,
+    instruction,
+    watermarkHandle,
+  });
+
+  if (polished.aiWarning?.paused) {
+    syncAiPauseToWorkspace(polished.aiWarning);
+  }
+
+  if (!polished.ok || !polished.polishedText) {
+    res.status(400).json({
+      ok: false,
+      error: polished.error || 'Could not polish post.',
+      aiWarning: polished.aiWarning,
+    });
+    return;
+  }
+
+  if (postId) {
+    const now = Date.now();
+    sharedWorkspaceState = {
+      ...sharedWorkspaceState,
+      posts: sharedWorkspaceState.posts.map((p) =>
+        p.id === postId
+          ? {
+              ...p,
+              amharicText: polished.polishedText,
+              adjusted: true,
+            }
+          : p
+      ),
+      updatedAt: now,
+    };
+    persistWorkspaceState();
+  }
+
+  if (!publishNow) {
+    res.json({
+      ok: true,
+      polishedText: polished.polishedText,
+      archetype: polished.archetype,
+      editSummary: polished.editSummary,
+      usedFallback: Boolean(polished.usedFallback),
+      published: false,
+      aiWarning: polished.aiWarning,
+    });
+    return;
+  }
+
+  const token = getEffectiveBotToken();
+  if (!token) {
+    res.status(503).json({
+      ok: false,
+      polishedText: polished.polishedText,
+      archetype: polished.archetype,
+      editSummary: polished.editSummary,
+      usedFallback: Boolean(polished.usedFallback),
+      published: false,
+      error: 'Polished human post ready, but TELEGRAM_BOT_TOKEN is not configured on the server.',
+      aiWarning: polished.aiWarning,
+    });
+    return;
+  }
+
+  const pubResult = await publishToTelegramChannel({
+    botToken: token,
+    targetChannel,
+    text: polished.polishedText,
+    mediaItems,
+    downloadMtprotoMediaFn: downloadMtprotoMessageMedia,
+  });
+
+  if (!pubResult.ok) {
+    res.status(400).json({
+      ok: false,
+      polishedText: polished.polishedText,
+      archetype: polished.archetype,
+      editSummary: polished.editSummary,
+      usedFallback: Boolean(polished.usedFallback),
+      published: false,
+      error: pubResult.error || 'Polished successfully, but sending to channel failed.',
+      aiWarning: polished.aiWarning,
+    });
+    return;
+  }
+
+  const publishedAt = Date.now();
+  const resolvedChatId = pubResult.chatId ?? targetChannel;
+  sharedWorkspaceState = {
+    ...sharedWorkspaceState,
+    posts: postId
+      ? sharedWorkspaceState.posts.map((p) =>
+          p.id === postId
+            ? {
+                ...p,
+                amharicText: polished.polishedText,
+                adjusted: true,
+                publishedToChannelAt: publishedAt,
+                publishedChannelHandle: resolvedChatId,
+                publishedTelegramMessageId: pubResult.messageId ?? null,
+              }
+            : p
+        )
+      : sharedWorkspaceState.posts,
+    drafts: draftId
+      ? sharedWorkspaceState.drafts.map((d) =>
+          d.id === draftId
+            ? {
+                ...d,
+                amharicText: polished.polishedText,
+                status: 'published',
+                publishedAt,
+                telegramMessageId: pubResult.messageId ?? null,
+              }
+            : d
+        )
+      : sharedWorkspaceState.drafts,
+    publisherConfig: {
+      ...sharedWorkspaceState.publisherConfig,
+      targetChannel: resolvedChatId,
+      channelVerified: true,
+      botIsAdmin: true,
+      lastPublishedAt: publishedAt,
+    },
+    updatedAt: publishedAt,
+  };
+  persistWorkspaceState();
+
+  res.json({
+    ok: true,
+    polishedText: polished.polishedText,
+    archetype: polished.archetype,
+    editSummary: polished.editSummary,
+    usedFallback: Boolean(polished.usedFallback),
+    published: true,
+    messageId: pubResult.messageId ?? null,
+    chatId: resolvedChatId,
+    publishedAt,
+    aiWarning: polished.aiWarning,
+  });
+});
+
 app.get('/api/telegram/bot/status', async (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const info = await resolveCachedBotProfile();
@@ -2889,11 +3066,21 @@ app.post('/api/ai/agent', async (req, res) => {
 
   // Execute autonomous channel publish ONLY when autonomousPostEnabled === true
   if (decision.tool === 'publish_post' && autonomousPostEnabled && targetChannel) {
+    const polished = await runFinalJournalistAgent({
+      pool,
+      amharicText: decision.amharicText,
+      sourceText,
+      watermarkHandle: DEFAULT_TARGET_CHANNEL,
+    });
+    if (polished.aiWarning?.paused) {
+      syncAiPauseToWorkspace(polished.aiWarning);
+    }
+    const finalText = polished.ok && polished.polishedText ? polished.polishedText : decision.amharicText;
     const token = getEffectiveBotToken();
     const pubResult = await publishToTelegramChannel({
       botToken: token,
       targetChannel,
-      text: decision.amharicText,
+      text: finalText,
       mediaItems,
       downloadMtprotoMediaFn: downloadMtprotoMessageMedia,
     });
@@ -2916,9 +3103,9 @@ app.post('/api/ai/agent', async (req, res) => {
         messageId: pubResult.messageId ?? null,
         chatId: pubResult.chatId ?? targetChannel,
         publishedAt,
-        amharicText: decision.amharicText,
+        amharicText: finalText,
         reason: decision.reason,
-        aiWarning: decision.aiWarning,
+        aiWarning: polished.aiWarning ?? decision.aiWarning,
       });
       return;
     }

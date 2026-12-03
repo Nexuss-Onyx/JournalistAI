@@ -13,6 +13,7 @@ import {
   MoreHorizontal,
   Send,
   Sparkles,
+  Wand2,
 } from 'lucide-react';
 import type { NewsPost } from '../types';
 import {
@@ -29,6 +30,7 @@ interface PostCardProps {
   post: NewsPost;
   readOnly?: boolean;
   sendingToChannel?: boolean;
+  polishingPost?: boolean;
   targetChannelLabel?: string;
   onVote: (postId: string, direction: 'up' | 'down') => void;
   onOpenComments: (postId: string) => void;
@@ -39,12 +41,15 @@ interface PostCardProps {
   onDeletePost?: (postId: string) => void;
   onSendPostToDraft?: (post: NewsPost) => void;
   onSendPostToChannel?: (post: NewsPost) => void;
+  onPolishPost?: (post: NewsPost) => void;
+  onPolishAndSendPost?: (post: NewsPost) => void;
 }
 
 export function PostCard({
   post,
   readOnly = false,
   sendingToChannel = false,
+  polishingPost = false,
   targetChannelLabel = '@united_editor',
   onVote,
   onOpenComments,
@@ -55,6 +60,8 @@ export function PostCard({
   onDeletePost,
   onSendPostToDraft,
   onSendPostToChannel,
+  onPolishPost,
+  onPolishAndSendPost,
 }: PostCardProps) {
   const [expanded, setExpanded] = useState(false);
   const [displayLanguage, setDisplayLanguage] = useState<PostDisplayLanguage>('amharic');
@@ -196,6 +203,24 @@ export function PostCard({
             </div>
 
             <div className="flex items-center gap-0.5 shrink-0 relative">
+              {!readOnly && onPolishPost && (
+                <button
+                  type="button"
+                  disabled={polishingPost}
+                  data-testid={`post-polish-${post.id}`}
+                  onClick={() => onPolishPost(post)}
+                  aria-label="Polish into human Telegram post"
+                  title={`Final Journalist AI · Humanize for ${targetChannelLabel}`}
+                  className="w-8 h-8 rounded-full flex items-center justify-center text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-900 hover:text-neutral-900 dark:hover:text-neutral-100 transition-colors cursor-pointer disabled:opacity-50"
+                >
+                  {polishingPost ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Wand2 className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              )}
+
               {canSwitchLanguage && (
                 <button
                   type="button"
@@ -474,6 +499,7 @@ export function PostCard({
         canInstructAi={!readOnly}
         canSendToDraft={!readOnly && Boolean(onSendPostToDraft)}
         canSendToChannel={!readOnly && Boolean(onSendPostToChannel)}
+        canPolishPost={!readOnly && Boolean(onPolishPost)}
         sendToChannelLabel={
           post.publishedToChannelAt
             ? `Re-send to ${post.publishedChannelHandle || targetChannelLabel}`
@@ -486,6 +512,8 @@ export function PostCard({
         onInstructAi={() => onOpenComments(post.id)}
         onSendToDraft={onSendPostToDraft ? () => onSendPostToDraft(post) : undefined}
         onSendToChannel={onSendPostToChannel ? () => onSendPostToChannel(post) : undefined}
+        onPolishPost={onPolishPost ? () => onPolishPost(post) : undefined}
+        onPolishAndSendPost={onPolishAndSendPost ? () => onPolishAndSendPost(post) : undefined}
         onToggleOriginal={handleCycleLanguage}
       />
     </article>

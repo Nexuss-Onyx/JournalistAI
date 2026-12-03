@@ -8,6 +8,7 @@ import {
   Send,
   Sparkles,
   Trash2,
+  Wand2,
 } from 'lucide-react';
 import type { GroupMessageReaction } from '../types';
 
@@ -44,6 +45,7 @@ interface PostContextMenuProps {
   canInstructAi: boolean;
   canSendToDraft: boolean;
   canSendToChannel: boolean;
+  canPolishPost?: boolean;
   sendToChannelLabel?: string;
   onClose: () => void;
   onSelectReaction: (emoji: string) => void;
@@ -52,6 +54,8 @@ interface PostContextMenuProps {
   onInstructAi?: () => void;
   onSendToDraft?: () => void;
   onSendToChannel?: () => void;
+  onPolishPost?: () => void;
+  onPolishAndSendPost?: () => void;
   onToggleOriginal?: () => void;
 }
 
@@ -64,6 +68,7 @@ export function PostContextMenu({
   canInstructAi,
   canSendToDraft,
   canSendToChannel,
+  canPolishPost = false,
   sendToChannelLabel,
   onClose,
   onSelectReaction,
@@ -72,6 +77,8 @@ export function PostContextMenu({
   onInstructAi,
   onSendToDraft,
   onSendToChannel,
+  onPolishPost,
+  onPolishAndSendPost,
   onToggleOriginal,
 }: PostContextMenuProps) {
   const [showAllEmojis, setShowAllEmojis] = useState(false);
@@ -96,6 +103,8 @@ export function PostContextMenu({
   const menuWidth = 264;
   const secondaryCount =
     (canInstructAi ? 1 : 0) +
+    (canPolishPost ? 1 : 0) +
+    (canPolishPost && onPolishAndSendPost ? 1 : 0) +
     (canSendToDraft ? 1 : 0) +
     (canSendToChannel ? 1 : 0) +
     (hasOriginalSource ? 1 : 0);
@@ -120,7 +129,7 @@ export function PostContextMenu({
   );
 
   const hasSecondaryActions =
-    canInstructAi || canSendToDraft || canSendToChannel || hasOriginalSource;
+    canInstructAi || canPolishPost || canSendToDraft || canSendToChannel || hasOriginalSource;
 
   return (
     <div
@@ -267,6 +276,38 @@ export function PostContextMenu({
                 >
                   <Sparkles className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
                   <span>Instruct AI editor</span>
+                </button>
+              )}
+
+              {canPolishPost && onPolishPost && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="post-ctx-polish"
+                  onClick={() => {
+                    onPolishPost();
+                    onClose();
+                  }}
+                  className="w-full px-3 py-2 rounded-xl flex items-center gap-3 text-left text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-900 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Wand2 className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
+                  <span>Polish to human post</span>
+                </button>
+              )}
+
+              {canPolishPost && onPolishAndSendPost && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="post-ctx-polish-send"
+                  onClick={() => {
+                    onPolishAndSendPost();
+                    onClose();
+                  }}
+                  className="w-full px-3 py-2 rounded-xl flex items-center gap-3 text-left text-xs font-semibold text-neutral-950 dark:text-white hover:bg-neutral-100 dark:hover:bg-neutral-900 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <Send className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
+                  <span>Polish &amp; Post to channel</span>
                 </button>
               )}
 

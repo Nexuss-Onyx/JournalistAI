@@ -17,6 +17,7 @@ import {
   Send,
   Sparkles,
   Trash2,
+  Wand2,
   X,
 } from 'lucide-react';
 import type { ComposerSessionDraft, GeminiWarningStatus, MediaItem } from '../types';
@@ -33,6 +34,17 @@ interface ComposeModalProps {
   onSaveDraft: (draft: ComposerSessionDraft) => void;
   onPublishPost: (draft: ComposerSessionDraft) => void;
   onSendToChannel?: (draft: ComposerSessionDraft) => Promise<{ ok: boolean; error?: string }>;
+  onJournalistPolish?: (
+    draft: ComposerSessionDraft,
+    publishNow?: boolean
+  ) => Promise<{
+    ok: boolean;
+    polishedText?: string;
+    archetype?: string;
+    editSummary?: string;
+    published?: boolean;
+    error?: string;
+  }>;
   onRunAgent?: (
     draft: ComposerSessionDraft,
     instruction?: string
@@ -111,11 +123,13 @@ export function ComposeModal({
   onSaveDraft,
   onPublishPost,
   onSendToChannel,
+  onJournalistPolish,
   onRunAgent,
   onAiStatusUpdate,
 }: ComposeModalProps) {
   const [translating, setTranslating] = useState(false);
   const [adjusting, setAdjusting] = useState(false);
+  const [polishingJournalist, setPolishingJournalist] = useState(false);
   const [sendingChannel, setSendingChannel] = useState(false);
   const [runningAgent, setRunningAgent] = useState(false);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
@@ -401,14 +415,85 @@ export function ComposeModal({
                 />
               </div>
 
-              {/* Pre-publish AI Quick Polish & Instruction */}
+              {/* Pre-publish AI Quick Polish & Final Journalist Agent */}
               <div className="space-y-2">
                 <div className="flex items-center gap-1.5 overflow-x-auto">
+                  {onJournalistPolish && (
+                    <button
+                      type="button"
+                      disabled={
+                        (!draft.amharicText.trim() && !draft.sourceText.trim()) ||
+                        polishingJournalist ||
+                        adjusting
+                      }
+                      onClick={async () => {
+                        if (polishingJournalist) return;
+                        setPolishingJournalist(true);
+                        setError(null);
+                        setStatusNotice(null);
+                        try {
+                          const res = await onJournalistPolish(draft, false);
+                          if (!res.ok) {
+                            setError(res.error || 'Could not polish draft.');
+                          } else {
+                            setStatusNotice(
+                              res.editSummary ||
+                                `Polished into human Telegram style (${targetChannel?.trim() || '@united_editor'}).`
+                            );
+                          }
+                        } finally {
+                          setPolishingJournalist(false);
+                        }
+                      }}
+                      data-testid="compose-journalist-polish-btn"
+                      title={`Transform AI draft into polished human post for ${targetChannel?.trim() || '@united_editor'} without changing meaning`}
+                      className="h-8 px-3 rounded-lg bg-neutral-950 text-white dark:bg-white dark:text-black text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 hover:opacity-90 transition-opacity cursor-pointer disabled:opacity-45"
+                    >
+                      {polishingJournalist ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      ) : (
+                        <Wand2 className="w-3.5 h-3.5 shrink-0" />
+                      )}
+                      <span>{polishingJournalist ? 'Polishing...' : 'Human Journalist'}</span>
+                    </button>
+                  )}
+
+                  {onJournalistPolish && onSendToChannel && (
+                    <button
+                      type="button"
+                      disabled={
+                        (!draft.amharicText.trim() && !draft.sourceText.trim()) ||
+                        polishingJournalist ||
+                        sendingChannel
+                      }
+                      onClick={async () => {
+                        if (polishingJournalist || sendingChannel) return;
+                        setPolishingJournalist(true);
+                        setError(null);
+                        setStatusNotice(null);
+                        try {
+                          const res = await onJournalistPolish(draft, true);
+                          if (!res.ok) {
+                            setError(res.error || 'Could not polish and send post.');
+                          }
+                        } finally {
+                          setPolishingJournalist(false);
+                        }
+                      }}
+                      data-testid="compose-polish-and-post-btn"
+                      title={`Polish into human post and send immediately to ${targetChannel?.trim() || '@united_editor'}`}
+                      className="h-8 px-3 rounded-lg border border-neutral-950 dark:border-white text-neutral-950 dark:text-white hover:bg-neutral-100 dark:hover:bg-neutral-900 text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:opacity-45"
+                    >
+                      <Send className="w-3 h-3 shrink-0" />
+                      <span>Polish &amp; Post</span>
+                    </button>
+                  )}
+
                   {QUICK_AI_PROMPTS.map(({ id, label, prompt, Icon }) => (
                     <button
                       key={id}
                       type="button"
-                      disabled={adjusting}
+                      disabled={adjusting || polishingJournalist}
                       onClick={() => void handleQuickAiAdjust(prompt)}
                       className="h-8 px-3 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900 hover:bg-neutral-200 dark:hover:bg-neutral-800 text-xs font-medium text-neutral-800 dark:text-neutral-200 flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer disabled:opacity-45"
                     >

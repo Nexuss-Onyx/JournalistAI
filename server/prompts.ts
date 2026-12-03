@@ -10,13 +10,25 @@ export interface LoadedEditorialPrompts {
   translationSkill: string;
 }
 
+export interface LoadedFinalJournalistPrompts {
+  systemPrompt: string;
+  skillGuide: string;
+}
+
 const FALLBACK_SYSTEM_PROMPT =
   'You are a strict bilingual Ethiopian sports translator-journalist. First reject pure ads or empty noise and strip unrelated bottom sponsor lines. Stage 1: translate completely and line by line into natural native football English (resolving all names and idioms accurately in English first). Stage 2: translate ONLY from that clean English into very natural, everyday conversational Ethiopian Amharic—casual simple singular he/she verbs (e.g. ቢያደርገውም / ብታደርገውም, ጽፏል, አለ), NEVER stiff honorific plurals like ቢያደርጉትም—preserving exact meaning, line breaks, and direct 1st/2nd person inside quotes. Always put spaces between first and last names (e.g. ማውሪሲዮ ፖቼቲኖ, ፋብሪዝዮ ሮማኖ, ሳሙኤል ላክኸርስት), never chop or stutter words, and output pure Ethiopic script with zero foreign glyphs.';
 
 const FALLBACK_TRANSLATION_SKILL =
   'Always transliterate Champions League as ቻምፕየንስ ሊግ (never የአሸናፊዎች ውድድር), Premier League as ፕሪምየር ሊግ, Ballon d Or as ባሎን ዶር, Penalty as ፔናልቲ, Hat-trick as ሃት-ትሪክ, Clean sheet as ክሊን ሺት, Offside as ኦፍሳይድ, VAR as ቫር, and Head coach/Manager as አሰልጣኝ (never አሰልቺ or ሰልጣኝ). Use casual singular he/she verbs instead of formal ቢያደርጉትም honorifics, preserve line-by-line structure, exact direct quotes, and proper spaces between names.';
 
+const FALLBACK_FINAL_JOURNALIST_SYSTEM =
+  'You are the Final Senior Ethiopian Sports Journalist & Telegram Channel Editor for @united_editor. Accept an AI-drafted Amharic football post and transform its structure, Enter spacing, hierarchy, minimal double exclamation (!!), clean bracketed attribution, and purposeful hashtag/emoji usage into an authentic human Ethiopian Telegram football post with ZERO meaning change. Always end with a blank line followed by @united_editor\\n@united_editor.';
+
+const FALLBACK_FINAL_JOURNALIST_SKILL =
+  'Use clean \\n\\n blank lines between 1-2 sentence beats so mobile readers never face a wall of text. Pick the right archetype (#NEW minimal, top 1-line summary + !!, #UPDATE + | 🎖, - or ◍ bullet list, #ጥሩ_እይታ analytical hierarchy ONLY for unique posts, dynamic human emoji + minimal hashtag, or airy match report). Never invent or omit facts. End with @united_editor on two stacked lines.';
+
 let cachedPrompts: LoadedEditorialPrompts | null = null;
+let cachedFinalJournalistPrompts: LoadedFinalJournalistPrompts | null = null;
 
 function resolvePromptFile(fileName: string): string | null {
   const candidates = [
@@ -87,6 +99,66 @@ export function buildStage2AmharicSystemInstruction(): string {
 export function buildAdjustmentSystemInstruction(): string {
   const base = buildTranslationSystemInstruction();
   return `${base}\n\n---\n\n## Editorial Revision Mode\n\nWhen revising an existing Amharic post (or translating an un-translated dispatch on request), strictly preserve verified facts, names (properly spaced), numbers, line-by-line structure, and direct-speech person inside quotes unless the editor explicitly asks to change them. Apply ONLY the editor's exact instruction in very natural everyday conversational Amharic (using casual singular he/she instead of stiff honorifics like ቢያደርጉትም) without adding inferences, and return a brief 1-sentence editorNote confirming the edit.`;
+}
+
+export function loadFinalJournalistPrompts(forceReload = false): LoadedFinalJournalistPrompts {
+  if (cachedFinalJournalistPrompts && !forceReload) {
+    return cachedFinalJournalistPrompts;
+  }
+
+  const systemPrompt =
+    resolvePromptFile('final-journalist-system-prompt.md') || FALLBACK_FINAL_JOURNALIST_SYSTEM;
+  const skillGuide =
+    resolvePromptFile('final-journalist-skill.md') || FALLBACK_FINAL_JOURNALIST_SKILL;
+
+  cachedFinalJournalistPrompts = { systemPrompt, skillGuide };
+  return cachedFinalJournalistPrompts;
+}
+
+export function buildFinalJournalistSystemInstruction(watermarkHandle = '@united_editor'): string {
+  const { systemPrompt, skillGuide } = loadFinalJournalistPrompts();
+  const normalizedHandle = normalizeWatermarkHandle(watermarkHandle);
+  const base = `${systemPrompt}\n\n---\n\n${skillGuide}`;
+  if (normalizedHandle === '@united_editor') {
+    return base;
+  }
+  return `${base}\n\n---\n\nActive destination watermark handle for this post: \`${normalizedHandle}\` (place stacked twice at the very bottom).`;
+}
+
+export function normalizeWatermarkHandle(handle?: string): string {
+  const trimmed = (handle || '').trim();
+  if (!trimmed) return '@united_editor';
+  if (/^-?\d{6,20}$/.test(trimmed)) return '@united_editor';
+  const clean = trimmed.replace(/^@+/, '').replace(/^https?:\/\/(?:t\.me|telegram\.me)\//i, '').replace(/\/+$/, '');
+  if (!clean) return '@united_editor';
+  return `@${clean}`;
+}
+
+export function applyBottomWatermark(
+  rawText: string,
+  watermarkHandle = '@united_editor'
+): string {
+  const cleaned = sanitizeProcessedAmharic(rawText);
+  if (!cleaned) return '';
+
+  const handle = normalizeWatermarkHandle(watermarkHandle);
+  const lines = cleaned.split('\n');
+
+  // Remove trailing standalone @channel handles (old source channel watermarks or duplicate footer handles)
+  while (lines.length > 0) {
+    const last = lines[lines.length - 1].trim();
+    if (!last || /^(?:@[a-zA-Z0-9_]{3,64}\s*)+$/.test(last)) {
+      lines.pop();
+      continue;
+    }
+    break;
+  }
+
+  let body = lines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+  // Also strip trailing inline @channel_handle watermarks appended after sentence punctuation/space
+  body = body.replace(/(?:\s+@[a-zA-Z0-9_]{3,64})+\s*$/, '').trim();
+  if (!body) return `${handle}\n${handle}`;
+  return `${body}\n\n${handle}\n${handle}`;
 }
 
 const AD_LINE_PATTERNS: RegExp[] = [

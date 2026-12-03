@@ -359,6 +359,7 @@ export default function App() {
   const [dismissedGeminiWarningAt, setDismissedGeminiWarningAt] = useState<number | null>(null);
   const [pauseTogglePending, setPauseTogglePending] = useState(false);
   const [sendingPostIds, setSendingPostIds] = useState<Set<string>>(() => new Set());
+  const [polishingPostIds, setPolishingPostIds] = useState<Set<string>>(() => new Set());
   const [channelToast, setChannelToast] = useState<string | null>(null);
   const [telegramStatus, setTelegramStatus] = useState<{
     connected: boolean;
@@ -2190,6 +2191,291 @@ export default function App() {
     }
   }
 
+  async function handlePolishPost(
+    post: NewsPost,
+    options: { publishNow?: boolean } = {}
+  ) {
+    if (!canWrite || !inviteSession?.code || polishingPostIds.has(post.id)) return;
+    const amharic = post.amharicText.trim();
+    const source = post.originalText.trim();
+    if (!amharic && !source) {
+      showTransientChannelNotice('Post has no text to polish.');
+      return;
+    }
+
+    setPolishingPostIds((prev) => {
+      const next = new Set(prev);
+      next.add(post.id);
+      return next;
+    });
+
+    const targetChannel =
+      publisherConfigRef.current.targetChannel.trim() || DEFAULT_TARGET_CHANNEL;
+
+    try {
+      const response = await fetch('/api/ai/journalist-polish', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-invite-code': inviteSession.code,
+        },
+        body: JSON.stringify({
+          amharicText: amharic,
+          sourceText: source,
+          targetChannel,
+          watermarkHandle: targetChannel,
+          mediaItems: post.mediaItems ?? [],
+          postId: post.id,
+          publishNow: Boolean(options.publishNow),
+        }),
+      });
+      const data = (await response.json()) as {
+        ok?: boolean;
+        polishedText?: string;
+        archetype?: string;
+        editSummary?: string;
+        published?: boolean;
+        messageId?: number | null;
+        chatId?: string;
+        publishedAt?: number;
+        error?: string;
+        aiWarning?: GeminiWarningStatus | null;
+      };
+      handleGeminiStatusUpdate(data.aiWarning);
+
+      if (data.polishedText) {
+        const updatedAt = Date.now();
+        lastLocalMutationAtRef.current = updatedAt;
+        const resolvedChatId = data.chatId || targetChannel;
+        setPosts((prev) =>
+          prev.map((p) =>
+            p.id === post.id
+              ? {
+                  ...p,
+                  amharicText: data.polishedText!,
+                  adjusted: true,
+                  ...(data.published
+                    ? {
+                        publishedToChannelAt: data.publishedAt ?? updatedAt,
+                        publishedChannelHandle: resolvedChatId,
+                        publishedTelegramMessageId: data.messageId ?? null,
+                      }
+                    : {}),
+                }
+              : p
+          )
+        );
+      }
+
+      if (data.published) {
+        setPublisherConfig((prev) => ({
+          ...prev,
+          targetChannel: data.chatId || targetChannel,
+          channelVerified: true,
+          botIsAdmin: true,
+          lastPublishedAt: data.publishedAt ?? Date.now(),
+        }));
+        showTransientChannelNotice(
+          `Polished & posted to ${data.chatId || targetChannel}.`
+        );
+      } else if (data.ok && data.polishedText) {
+        showTransientChannelNotice(
+          `Polished into human ${targetChannel} format.`
+        );
+      } else {
+        showTransientChannelNotice(data.error || 'Could not polish post.');
+      }
+    } catch {
+      showTransientChannelNotice('Network error while contacting Final Journalist AI.');
+    } finally {
+      setPolishingPostIds((prev) => {
+        const next = new Set(prev);
+        next.delete(post.id);
+        return next;
+      });
+    }
+  }
+
+  async function handleJournalistPolishComposer(
+    currentDraft: ComposerSessionDraft,
+    publishNow = false
+  ): Promise<{
+    ok: boolean;
+    polishedText?: string;
+    archetype?: string;
+    editSummary?: string;
+    published?: boolean;
+    error?: string;
+  }> {
+    if (!canWrite || !inviteSession?.code) {
+      return { ok: false, error: 'Read-only permission active.' };
+    }
+    const amharic = currentDraft.amharicText.trim();
+    const source = currentDraft.sourceText.trim();
+    if (!amharic && !source) {
+      return { ok: false, error: 'Enter post text first.' };
+    }
+    const targetChannel =
+      publisherConfigRef.current.targetChannel.trim() || DEFAULT_TARGET_CHANNEL;
+
+    try {
+      const response = await fetch('/api/ai/journalist-polish', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-invite-code': inviteSession.code,
+        },
+        body: JSON.stringify({
+          amharicText: amharic,
+          sourceText: source,
+          targetChannel,
+          watermarkHandle: targetChannel,
+          mediaItems: currentDraft.mediaItems,
+          draftId: currentDraft.editingDraftId ?? undefined,
+          publishNow,
+        }),
+      });
+      const data = (await response.json()) as {
+        ok?: boolean;
+        polishedText?: string;
+        archetype?: string;
+        editSummary?: string;
+        published?: boolean;
+        messageId?: number | null;
+        chatId?: string;
+        publishedAt?: number;
+        error?: string;
+        aiWarning?: GeminiWarningStatus | null;
+      };
+      handleGeminiStatusUpdate(data.aiWarning);
+
+      if (data.polishedText) {
+        onChangeComposerAfterPolish(data.polishedText, currentDraft);
+      }
+
+      if (publishNow && data.published) {
+        const sentAt = data.publishedAt ?? Date.now();
+        const resolvedChatId = data.chatId || targetChannel;
+        setPublisherConfig((prev) => ({
+          ...prev,
+          targetChannel: resolvedChatId,
+          channelVerified: true,
+          botIsAdmin: true,
+          lastPublishedAt: sentAt,
+        }));
+        if (currentDraft.editingDraftId) {
+          setDrafts((prev) =>
+            prev.map((d) =>
+              d.id === currentDraft.editingDraftId
+                ? {
+                    ...d,
+                    amharicText: data.polishedText ?? d.amharicText,
+                    status: 'published',
+                    publishedAt: sentAt,
+                    telegramMessageId: data.messageId ?? null,
+                  }
+                : d
+            )
+          );
+        }
+        setComposerDraft(EMPTY_COMPOSER_DRAFT);
+        setComposeOpen(false);
+        showTransientChannelNotice(`Polished & posted to ${resolvedChatId}.`);
+        return {
+          ok: true,
+          polishedText: data.polishedText,
+          archetype: data.archetype,
+          editSummary: data.editSummary,
+          published: true,
+        };
+      }
+
+      if (!response.ok || !data.ok || !data.polishedText) {
+        return {
+          ok: false,
+          polishedText: data.polishedText,
+          error: data.error || 'Final Journalist AI could not polish draft.',
+        };
+      }
+
+      return {
+        ok: true,
+        polishedText: data.polishedText,
+        archetype: data.archetype,
+        editSummary: data.editSummary,
+        published: false,
+      };
+    } catch {
+      return { ok: false, error: 'Network error contacting Final Journalist AI.' };
+    }
+  }
+
+  function onChangeComposerAfterPolish(
+    polishedText: string,
+    _draftSnapshot: ComposerSessionDraft
+  ) {
+    setComposerDraft((prev) => ({
+      ...prev,
+      amharicText: polishedText,
+      stage: 'review',
+    }));
+  }
+
+  async function handlePolishSavedDraft(
+    draftId: string
+  ): Promise<{ ok: boolean; editSummary?: string; error?: string }> {
+    if (!canWrite || !inviteSession?.code) {
+      return { ok: false, error: 'Read-only permission active.' };
+    }
+    const target = draftsRef.current.find((d) => d.id === draftId);
+    if (!target) return { ok: false, error: 'Draft not found.' };
+    const amharic = target.amharicText.trim();
+    const source = target.sourceText.trim();
+    if (!amharic && !source) {
+      return { ok: false, error: 'Draft has no text to polish.' };
+    }
+    const targetChannel =
+      publisherConfigRef.current.targetChannel.trim() || DEFAULT_TARGET_CHANNEL;
+    try {
+      const response = await fetch('/api/ai/journalist-polish', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-invite-code': inviteSession.code,
+        },
+        body: JSON.stringify({
+          amharicText: amharic,
+          sourceText: source,
+          targetChannel,
+          watermarkHandle: targetChannel,
+          draftId: target.id,
+          publishNow: false,
+        }),
+      });
+      const data = (await response.json()) as {
+        ok?: boolean;
+        polishedText?: string;
+        editSummary?: string;
+        error?: string;
+        aiWarning?: GeminiWarningStatus | null;
+      };
+      handleGeminiStatusUpdate(data.aiWarning);
+      if (!response.ok || !data.ok || !data.polishedText) {
+        return { ok: false, error: data.error || 'Could not polish draft.' };
+      }
+      setDrafts((prev) =>
+        prev.map((d) =>
+          d.id === draftId
+            ? { ...d, amharicText: data.polishedText!, updatedAt: Date.now() }
+            : d
+        )
+      );
+      return { ok: true, editSummary: data.editSummary };
+    } catch {
+      return { ok: false, error: 'Network error while polishing draft.' };
+    }
+  }
+
   function handleToggleChannel(channelId: string) {
     if (!canWrite) return;
     lastLocalMutationAtRef.current = Date.now();
@@ -3154,6 +3440,7 @@ export default function App() {
               onDeleteDraft={handleDeleteDraft}
               onNewDraft={handleStartNewDraft}
               onSendDraftNow={handleSendDraftNow}
+              onPolishDraft={handlePolishSavedDraft}
               onApplyScheduleInstruction={handleApplyScheduleInstruction}
               onScheduleSingleDraft={handleScheduleSingleDraft}
               onToggleAutonomousPost={handleToggleAutonomousPost}
@@ -3170,6 +3457,7 @@ export default function App() {
               channels={channelsWithCounts}
               selectedChannelId={selectedChannelId}
               sendingPostIds={sendingPostIds}
+              polishingPostIds={polishingPostIds}
               targetChannelLabel={publisherConfig.targetChannel || DEFAULT_TARGET_CHANNEL}
               readOnly={isReadOnly}
               onSelectChannel={setSelectedChannelId}
@@ -3182,6 +3470,8 @@ export default function App() {
               onDeletePost={handleDeletePost}
               onSendPostToDraft={handleSendPostToDraft}
               onSendPostToChannel={(post) => void handleSendPostToChannel(post)}
+              onPolishPost={(post) => void handlePolishPost(post, { publishNow: false })}
+              onPolishAndSendPost={(post) => void handlePolishPost(post, { publishNow: true })}
             />
           ) : (
             <>
@@ -3341,6 +3631,7 @@ export default function App() {
                       post={post}
                       readOnly={isReadOnly}
                       sendingToChannel={sendingPostIds.has(post.id)}
+                      polishingPost={polishingPostIds.has(post.id)}
                       targetChannelLabel={publisherConfig.targetChannel || DEFAULT_TARGET_CHANNEL}
                       onVote={handleVote}
                       onOpenComments={setCommentPostId}
@@ -3351,6 +3642,12 @@ export default function App() {
                       onDeletePost={handleDeletePost}
                       onSendPostToDraft={handleSendPostToDraft}
                       onSendPostToChannel={(targetPost) => void handleSendPostToChannel(targetPost)}
+                      onPolishPost={(targetPost) =>
+                        void handlePolishPost(targetPost, { publishNow: false })
+                      }
+                      onPolishAndSendPost={(targetPost) =>
+                        void handlePolishPost(targetPost, { publishNow: true })
+                      }
                     />
                   ))}
                 </div>
@@ -3413,6 +3710,7 @@ export default function App() {
         onSaveDraft={handleSaveDraft}
         onPublishPost={handlePublishPost}
         onSendToChannel={handleSendComposerToChannel}
+        onJournalistPolish={handleJournalistPolishComposer}
         onRunAgent={handleRunComposerAgent}
         onAiStatusUpdate={handleGeminiStatusUpdate}
       />

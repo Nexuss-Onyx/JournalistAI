@@ -26,6 +26,7 @@ interface ExploreViewProps {
   channels: TelegramChannel[];
   selectedChannelId: string | null;
   sendingPostIds?: Set<string>;
+  polishingPostIds?: Set<string>;
   targetChannelLabel?: string;
   readOnly?: boolean;
   onSelectChannel: (channelId: string | null) => void;
@@ -38,6 +39,8 @@ interface ExploreViewProps {
   onDeletePost?: (postId: string) => void;
   onSendPostToDraft?: (post: NewsPost) => void;
   onSendPostToChannel?: (post: NewsPost) => void;
+  onPolishPost?: (post: NewsPost) => void;
+  onPolishAndSendPost?: (post: NewsPost) => void;
 }
 
 const FILTER_BUTTONS: {
@@ -60,6 +63,7 @@ export function ExploreView({
   channels,
   selectedChannelId,
   sendingPostIds,
+  polishingPostIds,
   targetChannelLabel = '@united_editor',
   readOnly = false,
   onSelectChannel,
@@ -72,6 +76,8 @@ export function ExploreView({
   onDeletePost,
   onSendPostToDraft,
   onSendPostToChannel,
+  onPolishPost,
+  onPolishAndSendPost,
 }: ExploreViewProps) {
   const showDiscoveryModules =
     exploreFilter === null && !searchQuery.trim() && selectedChannelId === null;
@@ -289,6 +295,7 @@ export function ExploreView({
               post={post}
               readOnly={readOnly}
               sendingToChannel={sendingPostIds?.has(post.id)}
+              polishingPost={polishingPostIds?.has(post.id)}
               targetChannelLabel={targetChannelLabel}
               onVote={onVote}
               onOpenComments={onOpenComments}
@@ -299,6 +306,8 @@ export function ExploreView({
               onDeletePost={onDeletePost}
               onSendPostToDraft={onSendPostToDraft}
               onSendPostToChannel={onSendPostToChannel}
+              onPolishPost={onPolishPost}
+              onPolishAndSendPost={onPolishAndSendPost}
             />
           ))}
         </div>
