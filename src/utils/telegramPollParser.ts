@@ -16,7 +16,7 @@ export function getPollTargetUsernames(channels: TelegramChannel[]): string[] {
   return targets;
 }
 
-export function normalizeChannelHandles(inputs: string[], maxCount = 20): string[] {
+export function normalizeChannelHandles(inputs: string[], maxCount = 50): string[] {
   const result: string[] = [];
   const seen = new Set<string>();
 
@@ -284,12 +284,48 @@ export interface IncomingPostCursor {
   afterMessageId?: number | null;
   sinceMs?: number | null;
   backfillLimit?: number | null;
+  skipMessageIds?: number[] | null;
+}
+
+function parseSkipMessageIds(raw: unknown, maxCount = 80): number[] {
+  const seen = new Set<number>();
+  const parsedIds: number[] = [];
+
+  const pushCandidate = (value: unknown) => {
+    if (parsedIds.length >= maxCount) return;
+    let num: number | null = null;
+    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+      num = Math.floor(value);
+    } else if (typeof value === 'string' && value.trim()) {
+      const n = Number.parseInt(value.trim(), 10);
+      if (Number.isFinite(n) && n >= 0) {
+        num = n;
+      }
+    }
+    if (num !== null && !seen.has(num)) {
+      seen.add(num);
+      parsedIds.push(num);
+    }
+  };
+
+  if (Array.isArray(raw)) {
+    for (const item of raw) {
+      pushCandidate(item);
+    }
+  } else if (typeof raw === 'string' && raw.trim()) {
+    for (const part of raw.split(',')) {
+      pushCandidate(part);
+    }
+  }
+
+  return parsedIds;
 }
 
 export function normalizeIncomingPollCursor(
   afterMessageIdRaw: unknown,
   sinceMsRaw: unknown,
-  backfillLimitRaw?: unknown
+  backfillLimitRaw?: unknown,
+  skipMessageIdsRaw?: unknown
 ): IncomingPostCursor {
   let afterMessageId: number | null = null;
   if (typeof afterMessageIdRaw === 'number' && Number.isFinite(afterMessageIdRaw) && afterMessageIdRaw >= 0) {
@@ -321,9 +357,16 @@ export function normalizeIncomingPollCursor(
     }
   }
 
-  return backfillLimit !== null
-    ? { afterMessageId, sinceMs, backfillLimit }
-    : { afterMessageId, sinceMs };
+  const skipMessageIds = parseSkipMessageIds(skipMessageIdsRaw);
+
+  const cursor: IncomingPostCursor = { afterMessageId, sinceMs };
+  if (backfillLimit !== null) {
+    cursor.backfillLimit = backfillLimit;
+  }
+  if (skipMessageIds.length > 0) {
+    cursor.skipMessageIds = skipMessageIds;
+  }
+  return cursor;
 }
 
 export function filterIncomingPostsSinceAdded(
@@ -331,6 +374,19 @@ export function filterIncomingPostsSinceAdded(
   cursor?: IncomingPostCursor
 ): PulledTelegramPost[] {
   if (!cursor) return posts;
+
+  const skipSet =
+    Array.isArray(cursor.skipMessageIds) && cursor.skipMessageIds.length > 0
+      ? new Set(
+          cursor.skipMessageIds.filter(
+            (id): id is number => typeof id === 'number' && Number.isFinite(id) && id >= 0
+          )
+        )
+      : null;
+
+  const withoutSkipped = skipSet
+    ? posts.filter((post) => !skipSet.has(post.messageId))
+    : posts;
 
   const applyBackfillLimit = (list: PulledTelegramPost[]): PulledTelegramPost[] => {
     const rawLimit = cursor.backfillLimit;
@@ -349,7 +405,7 @@ export function filterIncomingPostsSinceAdded(
 
   if (hasAfterMessageId) {
     const cutoffId = cursor.afterMessageId as number;
-    return applyBackfillLimit(posts.filter((post) => post.messageId > cutoffId));
+    return applyBackfillLimit(withoutSkipped.filter((post) => post.messageId > cutoffId));
   }
 
   const hasSinceMs =
@@ -360,10 +416,10 @@ export function filterIncomingPostsSinceAdded(
   if (hasSinceMs) {
     // Telegram message dates have 1-second resolution; floor cutoff to the start of that second
     const cutoffSecMs = Math.floor((cursor.sinceMs as number) / 1000) * 1000;
-    return applyBackfillLimit(posts.filter((post) => post.postedAtMs >= cutoffSecMs));
+    return applyBackfillLimit(withoutSkipped.filter((post) => post.postedAtMs >= cutoffSecMs));
   }
 
-  return applyBackfillLimit(posts);
+  return applyBackfillLimit(withoutSkipped);
 }
 
 export function pulledPostToNewsPost(
@@ -431,8 +487,8 @@ export function applyPolledMessages(params: {
 
   const scopedIncoming = filterIncomingPostsSinceAdded(params.incoming, params.cursor);
   const incomingOrdered = [...scopedIncoming].sort((a, b) => b.messageId - a.messageId);
-  const freshOrUpdated: NewsPost[] = [];
-  const updatedIds = new Set<string>();
+  const freshNew: NewsPost[] = [];
+  const updatedInPlaceById = new Map<string, NewsPost>();
 
   for (const item of incomingOrdered) {
     if (deletedSet.has(item.id)) {
@@ -442,11 +498,17 @@ export function applyPolledMessages(params: {
     const pending = pendingById.get(item.id);
 
     if (!existing && !pending) {
-      freshOrUpdated.push(pulledPostToNewsPost(item, now));
+      freshNew.push(pulledPostToNewsPost(item, now));
       continue;
     }
 
     const base = pending ?? existing!;
+    const baseAlreadyTranslated = !base.rawPulled && Boolean(base.amharicText.trim());
+    // Hard lock: once a post is translated, NEVER reprocess, overwrite Amharic text, or re-bump to top.
+    if (baseAlreadyTranslated) {
+      continue;
+    }
+
     const isProcessedIncoming = Boolean(item.processed || item.processedText?.trim());
     const nextProcessedBody = isProcessedIncoming
       ? (item.processedText ?? item.text).trim()
@@ -454,26 +516,19 @@ export function applyPolledMessages(params: {
 
     const needsUpgradeFromRaw =
       isProcessedIncoming && (Boolean(base.rawPulled) || !base.amharicText.trim());
-    const textChanged = isProcessedIncoming
-      ? !base.adjusted && base.amharicText !== nextProcessedBody
-      : base.originalText !== item.text;
+    const rawTextChanged = !isProcessedIncoming && base.originalText !== item.text;
     const mediaChanged = !areMediaListsEqual(base.mediaItems, item.mediaItems);
 
-    if (needsUpgradeFromRaw || textChanged || mediaChanged) {
-      updatedIds.add(item.id);
-      freshOrUpdated.push({
+    if (needsUpgradeFromRaw || rawTextChanged || mediaChanged) {
+      updatedInPlaceById.set(item.id, {
         ...base,
         sourceName: item.channelName,
         verified: item.verified,
         forwardedFrom: item.forwardedFrom ?? base.forwardedFrom,
-        amharicText: isProcessedIncoming
-          ? base.adjusted && !needsUpgradeFromRaw
-            ? base.amharicText
-            : nextProcessedBody
-          : base.amharicText,
+        amharicText: isProcessedIncoming ? nextProcessedBody : base.amharicText,
         originalText: isProcessedIncoming ? '' : item.text,
         rawPulled: isProcessedIncoming ? false : base.rawPulled,
-        mediaItems: item.mediaItems.length > 0 ? item.mediaItems : undefined,
+        mediaItems: item.mediaItems.length > 0 ? item.mediaItems : base.mediaItems,
         timestamp: item.postedAtMs
           ? formatRelativeTimeLabel(item.postedAtMs, now)
           : item.timestamp,
@@ -489,49 +544,44 @@ export function applyPolledMessages(params: {
     return { post: { ...post, timestamp: nextTs }, changed: true };
   };
 
-  if (freshOrUpdated.length === 0) {
-    let anyTimestampChanged = false;
-    const refreshedExisting = params.existingPosts.map((p) => {
+  const applyInPlaceUpdates = (list: NewsPost[]): { list: NewsPost[]; changed: boolean } => {
+    let changed = false;
+    const next = list.map((p) => {
+      const upgraded = updatedInPlaceById.get(p.id);
+      if (upgraded) {
+        changed = true;
+        return upgraded;
+      }
       const res = refreshTimestamp(p);
-      if (res.changed) anyTimestampChanged = true;
+      if (res.changed) changed = true;
       return res.post;
     });
-    const refreshedPending = params.pendingPosts.map((p) => {
-      const res = refreshTimestamp(p);
-      if (res.changed) anyTimestampChanged = true;
-      return res.post;
-    });
+    return { list: changed ? next : list, changed };
+  };
+
+  const updatedExisting = applyInPlaceUpdates(params.existingPosts);
+  const updatedPending = applyInPlaceUpdates(params.pendingPosts);
+
+  if (freshNew.length === 0) {
     return {
-      posts: anyTimestampChanged ? refreshedExisting : params.existingPosts,
-      pendingPosts: anyTimestampChanged ? refreshedPending : params.pendingPosts,
+      posts: updatedExisting.list,
+      pendingPosts: updatedPending.list,
       addedCount: 0,
     };
   }
 
   if (params.isScrolledDown) {
-    const remainingPending = params.pendingPosts
-      .filter((p) => !updatedIds.has(p.id))
-      .map((p) => refreshTimestamp(p).post);
-    const remainingExisting = params.existingPosts
-      .filter((p) => !updatedIds.has(p.id))
-      .map((p) => refreshTimestamp(p).post);
     return {
-      posts: remainingExisting,
-      pendingPosts: [...freshOrUpdated, ...remainingPending],
-      addedCount: freshOrUpdated.length,
+      posts: updatedExisting.list,
+      pendingPosts: [...freshNew, ...updatedPending.list],
+      addedCount: freshNew.length,
     };
   }
 
-  const remainingExisting = params.existingPosts
-    .filter((p) => !updatedIds.has(p.id))
-    .map((p) => refreshTimestamp(p).post);
-  const mergedPending = params.pendingPosts
-    .filter((p) => !updatedIds.has(p.id))
-    .map((p) => refreshTimestamp(p).post);
   return {
-    posts: [...freshOrUpdated, ...mergedPending, ...remainingExisting],
+    posts: [...freshNew, ...updatedPending.list, ...updatedExisting.list],
     pendingPosts: [],
-    addedCount: freshOrUpdated.length,
+    addedCount: freshNew.length,
   };
 }
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   BadgeCheck,
@@ -15,8 +15,26 @@ import {
   X,
 } from 'lucide-react';
 import type { PublisherConfig, TelegramChannel } from '../types';
+import {
+  parseMultipleTelegramChannelInputs,
+  type ParsedChannelBatchItem,
+} from '../utils/feedLogic';
 import { computeInitialChannelBaseline } from '../utils/telegramPollParser';
 import { ChannelAvatar } from './BrandMark';
+
+interface PendingChannelCandidate {
+  key: string;
+  raw: string;
+  id?: string;
+  handle?: string;
+  name: string;
+  verified?: boolean;
+  warning?: string | null;
+  latestMessageId?: number | null;
+  checkedAt?: number;
+  status: 'checking' | 'ready' | 'error';
+  error?: string;
+}
 
 interface BotStatusInfo {
   configured: boolean;
@@ -69,20 +87,256 @@ export function ChannelsView({
   const [checking, setChecking] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [reachabilityWarning, setReachabilityWarning] = useState<string | null>(null);
+  const [pendingCandidates, setPendingCandidates] = useState<PendingChannelCandidate[]>([]);
+  const pendingKeysRef = useRef<Set<string>>(new Set());
+  const activeBatchControllersRef = useRef<Set<AbortController>>(new Set());
 
   const [destInput, setDestInput] = useState(publisherConfig.targetChannel);
   const [verifyingDest, setVerifyingDest] = useState(false);
   const [destFeedback, setDestFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
+  const existingChannelKeys = useMemo(() => {
+    const keys = new Set<string>();
+    for (const ch of channels) {
+      keys.add(ch.id.toLowerCase());
+      keys.add(ch.handle.toLowerCase());
+    }
+    return keys;
+  }, [channels]);
+
   useEffect(() => {
     setDestInput(publisherConfig.targetChannel);
   }, [publisherConfig.targetChannel]);
+
+  useEffect(() => {
+    const keys = new Set<string>();
+    for (const c of pendingCandidates) {
+      keys.add(c.key);
+    }
+    pendingKeysRef.current = keys;
+  }, [pendingCandidates]);
+
+  useEffect(() => {
+    return () => {
+      for (const controller of activeBatchControllersRef.current) {
+        controller.abort();
+      }
+      activeBatchControllersRef.current.clear();
+    };
+  }, []);
+
+  async function resolveCandidateChunks(
+    itemsToFetch: Array<Extract<ParsedChannelBatchItem, { ok: true }>>,
+    signal: AbortSignal
+  ) {
+    const chunkSize = 6;
+    for (let i = 0; i < itemsToFetch.length; i += chunkSize) {
+      if (signal.aborted) return;
+      const chunk = itemsToFetch.slice(i, i + chunkSize);
+      const chunkKeys = new Set(chunk.map((item) => item.id));
+
+      try {
+        const response = await fetch('/api/telegram/check-batch', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ inputs: chunk.map((item) => item.raw) }),
+          signal,
+        });
+
+        const data = (await response.json()) as {
+          ok?: boolean;
+          results?: Array<{
+            input?: string;
+            valid?: boolean;
+            id?: string;
+            name?: string;
+            handle?: string;
+            verified?: boolean;
+            warning?: string | null;
+            latestMessageId?: number | null;
+            checkedAt?: number;
+            error?: string;
+          }>;
+        };
+
+        if (signal.aborted) return;
+
+        if (!response.ok || !Array.isArray(data.results)) {
+          setPendingCandidates((prev) =>
+            prev.map((c) =>
+              chunkKeys.has(c.key)
+                ? { ...c, status: 'error', error: 'Could not verify Telegram channel.' }
+                : c
+            )
+          );
+          continue;
+        }
+
+        const resultByKey = new Map<string, (typeof data.results)[number]>();
+        for (let idx = 0; idx < chunk.length; idx += 1) {
+          const fallbackKey = chunk[idx].id;
+          const resItem = data.results[idx];
+          if (resItem) {
+            resultByKey.set(resItem.id || fallbackKey, resItem);
+          }
+        }
+
+        setPendingCandidates((prev) =>
+          prev.map((candidate) => {
+            if (!chunkKeys.has(candidate.key)) return candidate;
+            const resItem = resultByKey.get(candidate.key);
+            if (!resItem || !resItem.valid || !resItem.id || !resItem.name || !resItem.handle) {
+              return {
+                ...candidate,
+                status: 'error',
+                error: resItem?.error || 'Could not verify Telegram channel.',
+              };
+            }
+            return {
+              ...candidate,
+              id: resItem.id,
+              name: resItem.name,
+              handle: resItem.handle,
+              verified: Boolean(resItem.verified),
+              warning: resItem.warning ?? null,
+              latestMessageId: resItem.latestMessageId ?? null,
+              checkedAt:
+                typeof resItem.checkedAt === 'number' ? resItem.checkedAt : Date.now(),
+              status: 'ready',
+              error: undefined,
+            };
+          })
+        );
+      } catch (err) {
+        if (signal.aborted || (err instanceof Error && err.name === 'AbortError')) return;
+        setPendingCandidates((prev) =>
+          prev.map((c) =>
+            chunkKeys.has(c.key)
+              ? { ...c, status: 'error', error: 'Network error while checking channel.' }
+              : c
+          )
+        );
+      }
+    }
+  }
+
+  function startBatchFromParsed(parsed: ParsedChannelBatchItem[]) {
+    if (readOnly || parsed.length === 0) return;
+    setError(null);
+
+    const newValidItems: Array<Extract<ParsedChannelBatchItem, { ok: true }>> = [];
+    const additions: PendingChannelCandidate[] = [];
+    const seenKeys = new Set(pendingKeysRef.current);
+
+    for (const item of parsed) {
+      if (item.ok) {
+        if (seenKeys.has(item.id)) continue;
+        seenKeys.add(item.id);
+        additions.push({
+          key: item.id,
+          raw: item.raw,
+          id: item.id,
+          handle: item.handle,
+          name: item.name,
+          status: 'checking',
+        });
+        newValidItems.push(item);
+      } else {
+        const key = `invalid-${item.raw.toLowerCase()}`;
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        additions.push({
+          key,
+          raw: item.raw,
+          name: item.raw,
+          status: 'error',
+          error: item.error,
+        });
+      }
+    }
+
+    if (additions.length === 0) return;
+    pendingKeysRef.current = seenKeys;
+
+    setPendingCandidates((prev) => {
+      const existingKeys = new Set(prev.map((c) => c.key));
+      const uniqueAdditions = additions.filter((c) => !existingKeys.has(c.key));
+      return uniqueAdditions.length > 0 ? [...prev, ...uniqueAdditions] : prev;
+    });
+
+    if (newValidItems.length === 0) return;
+
+    const controller = new AbortController();
+    activeBatchControllersRef.current.add(controller);
+    void resolveCandidateChunks(newValidItems, controller.signal).finally(() => {
+      activeBatchControllersRef.current.delete(controller);
+    });
+  }
+
+  function handleChannelInputChange(nextValue: string) {
+    if (error) setError(null);
+    const parsed = parseMultipleTelegramChannelInputs(nextValue);
+    if (parsed.length >= 2 || (/\r|\n/.test(nextValue) && parsed.length >= 1)) {
+      setChannelInput('');
+      startBatchFromParsed(parsed);
+      return;
+    }
+    setChannelInput(nextValue);
+  }
+
+  function handleApproveCandidate(candidate: PendingChannelCandidate) {
+    if (readOnly || candidate.status !== 'ready' || !candidate.id || !candidate.handle) {
+      return;
+    }
+    const result = onAddChannel({
+      id: candidate.id,
+      name: candidate.name,
+      handle: candidate.handle,
+      verified: candidate.verified,
+      addedAt: candidate.checkedAt ?? Date.now(),
+      baselineMessageId: computeInitialChannelBaseline(candidate.latestMessageId, 5),
+    });
+
+    if (!result.added) {
+      setPendingCandidates((prev) =>
+        prev.map((item) =>
+          item.key === candidate.key
+            ? { ...item, error: result.error || 'Channel is already in your list.' }
+            : item
+        )
+      );
+      return;
+    }
+
+    if (candidate.warning) {
+      setReachabilityWarning(candidate.warning);
+    }
+
+    pendingKeysRef.current.delete(candidate.key);
+    const remainingCount = pendingCandidates.filter((item) => item.key !== candidate.key).length;
+    setPendingCandidates((prev) => prev.filter((item) => item.key !== candidate.key));
+    if (remainingCount === 0 && !channelInput.trim()) {
+      setAddingOpen(false);
+    }
+  }
+
+  function handleDismissCandidate(candidateKey: string) {
+    pendingKeysRef.current.delete(candidateKey);
+    setPendingCandidates((prev) => prev.filter((item) => item.key !== candidateKey));
+  }
 
   async function handleCheckAndAdd(e: React.FormEvent) {
     e.preventDefault();
     if (readOnly) return;
     const raw = channelInput.trim();
     if (!raw || checking) return;
+
+    const multiParsed = parseMultipleTelegramChannelInputs(raw);
+    if (multiParsed.length >= 2) {
+      setChannelInput('');
+      startBatchFromParsed(multiParsed);
+      return;
+    }
 
     setChecking(true);
     setError(null);
@@ -128,7 +382,9 @@ export function ChannelsView({
 
       setReachabilityWarning(data.warning ?? null);
       setChannelInput('');
-      setAddingOpen(false);
+      if (pendingCandidates.length === 0) {
+        setAddingOpen(false);
+      }
       setError(null);
     } catch {
       setError('Network error while checking Telegram channel.');
@@ -477,89 +733,192 @@ export function ChannelsView({
           </button>
         </div>
       ) : (
-        <form
-          onSubmit={(e) => void handleCheckAndAdd(e)}
-          data-testid="add-channel-inline-form"
-          className="px-4 py-3.5 bg-neutral-50/70 dark:bg-neutral-950/70 space-y-2.5"
-        >
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-full border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black flex items-center justify-center text-neutral-700 dark:text-neutral-300 shrink-0">
-              {checking ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Send className="w-4 h-4" />
-              )}
-            </div>
-
-            <div className="flex-1 min-w-0">
-              <input
-                type="text"
-                autoFocus
-                value={channelInput}
-                disabled={checking}
-                onChange={(e) => {
-                  setChannelInput(e.target.value);
-                  if (error) setError(null);
-                }}
-                placeholder="t.me/channel or @username"
-                aria-label="Telegram channel link or username"
-                className="w-full h-9 px-3 rounded-xl bg-white dark:bg-neutral-900 border border-neutral-300 dark:border-neutral-800 text-xs text-neutral-950 dark:text-white placeholder:text-neutral-500 focus:outline-none focus:border-neutral-500"
-              />
-            </div>
-
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="submit"
-                disabled={!channelInput.trim() || checking}
-                aria-label="Check and add Telegram channel"
-                data-testid="verify-add-channel-btn"
-                className="group h-9 px-2.5 rounded-full bg-neutral-950 text-white dark:bg-white dark:text-black flex items-center justify-center disabled:opacity-35 transition-all duration-200 cursor-pointer overflow-hidden"
-              >
+        <div className="bg-neutral-50/70 dark:bg-neutral-950/70 divide-y divide-neutral-200 dark:divide-neutral-900">
+          <form
+            onSubmit={(e) => void handleCheckAndAdd(e)}
+            data-testid="add-channel-inline-form"
+            className="px-4 py-3.5 space-y-2.5"
+          >
+            <div className="flex items-center gap-3">
+              <div className="w-10 h-10 rounded-full border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-black flex items-center justify-center text-neutral-700 dark:text-neutral-300 shrink-0">
                 {checking ? (
-                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  <Loader2 className="w-4 h-4 animate-spin" />
                 ) : (
-                  <Check className="w-4 h-4 shrink-0" />
+                  <Send className="w-4 h-4" />
                 )}
-                <span
-                  className={`whitespace-nowrap text-xs font-medium overflow-hidden transition-all duration-200 ${
-                    checking
-                      ? 'max-w-[72px] opacity-100 ml-1.5'
-                      : 'max-w-0 opacity-0 group-hover:max-w-[68px] group-hover:opacity-100 group-hover:ml-1.5'
-                  }`}
+              </div>
+
+              <div className="flex-1 min-w-0">
+                <textarea
+                  rows={1}
+                  autoFocus
+                  value={channelInput}
+                  disabled={checking}
+                  onChange={(e) => handleChannelInputChange(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      if (channelInput.trim()) {
+                        void handleCheckAndAdd(e);
+                      }
+                    }
+                  }}
+                  placeholder="t.me/link or paste links"
+                  aria-label="Telegram channel link or username"
+                  data-testid="add-channel-input"
+                  className="w-full min-h-9 max-h-28 px-3 py-2 rounded-xl bg-white dark:bg-neutral-900 border border-neutral-300 dark:border-neutral-800 text-xs text-neutral-950 dark:text-white placeholder:text-neutral-500 focus:outline-none focus:border-neutral-500 resize-none leading-5"
+                />
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="submit"
+                  disabled={!channelInput.trim() || checking}
+                  aria-label="Check and add Telegram channel"
+                  data-testid="verify-add-channel-btn"
+                  className="group h-9 px-2.5 rounded-full bg-neutral-950 text-white dark:bg-white dark:text-black flex items-center justify-center disabled:opacity-35 transition-all duration-200 cursor-pointer overflow-hidden"
                 >
-                  {checking ? 'Checking' : 'Check'}
-                </span>
-              </button>
+                  {checking ? (
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                  ) : (
+                    <Check className="w-4 h-4 shrink-0" />
+                  )}
+                  <span
+                    className={`whitespace-nowrap text-xs font-medium overflow-hidden transition-all duration-200 ${
+                      checking
+                        ? 'max-w-[72px] opacity-100 ml-1.5'
+                        : 'max-w-0 opacity-0 group-hover:max-w-[68px] group-hover:opacity-100 group-hover:ml-1.5'
+                    }`}
+                  >
+                    {checking ? 'Checking' : 'Check'}
+                  </span>
+                </button>
 
-              <button
-                type="button"
-                disabled={checking}
-                onClick={() => {
-                  setAddingOpen(false);
-                  setChannelInput('');
-                  setError(null);
-                }}
-                aria-label="Cancel adding channel"
-                className="group h-9 px-2.5 rounded-full border border-neutral-200 dark:border-neutral-800 text-neutral-500 hover:text-neutral-950 dark:hover:text-white flex items-center justify-center transition-all duration-200 cursor-pointer overflow-hidden disabled:opacity-35"
+                <button
+                  type="button"
+                  disabled={checking}
+                  onClick={() => {
+                    for (const controller of activeBatchControllersRef.current) {
+                      controller.abort();
+                    }
+                    activeBatchControllersRef.current.clear();
+                    pendingKeysRef.current = new Set();
+                    setPendingCandidates([]);
+                    setAddingOpen(false);
+                    setChannelInput('');
+                    setError(null);
+                  }}
+                  aria-label="Cancel adding channel"
+                  data-testid="cancel-add-channel-btn"
+                  className="group h-9 px-2.5 rounded-full border border-neutral-200 dark:border-neutral-800 text-neutral-500 hover:text-neutral-950 dark:hover:text-white flex items-center justify-center transition-all duration-200 cursor-pointer overflow-hidden disabled:opacity-35"
+                >
+                  <X className="w-4 h-4 shrink-0" />
+                  <span className="max-w-0 opacity-0 group-hover:max-w-[68px] group-hover:opacity-100 group-hover:ml-1.5 transition-all duration-200 whitespace-nowrap text-xs font-medium overflow-hidden">
+                    Cancel
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {error && (
+              <div
+                role="alert"
+                className="pl-[52px] flex items-center gap-1.5 text-xs text-neutral-700 dark:text-neutral-300 break-words"
               >
-                <X className="w-4 h-4 shrink-0" />
-                <span className="max-w-0 opacity-0 group-hover:max-w-[68px] group-hover:opacity-100 group-hover:ml-1.5 transition-all duration-200 whitespace-nowrap text-xs font-medium overflow-hidden">
-                  Cancel
-                </span>
-              </button>
-            </div>
-          </div>
+                <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                <span>{error}</span>
+              </div>
+            )}
+          </form>
 
-          {error && (
-            <div
-              role="alert"
-              className="pl-[52px] flex items-center gap-1.5 text-xs text-neutral-700 dark:text-neutral-300"
-            >
-              <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-              <span>{error}</span>
-            </div>
-          )}
-        </form>
+          {pendingCandidates.map((candidate) => {
+            const alreadyAdded = Boolean(
+              (candidate.id && existingChannelKeys.has(candidate.id.toLowerCase())) ||
+                (candidate.handle &&
+                  existingChannelKeys.has(candidate.handle.toLowerCase()))
+            );
+            const subtitle =
+              candidate.status === 'checking'
+                ? `${candidate.handle || candidate.raw} · Checking...`
+                : candidate.status === 'error'
+                  ? candidate.error || 'Could not verify Telegram channel.'
+                  : alreadyAdded
+                    ? `${candidate.handle} · Already in list`
+                    : candidate.warning
+                      ? `${candidate.handle} · Preview unavailable`
+                      : candidate.handle || candidate.raw;
+
+            return (
+              <div
+                key={candidate.key}
+                data-testid={`pending-channel-row-${candidate.key}`}
+                className="px-4 py-3 flex items-center justify-between gap-3 bg-white/75 dark:bg-black/30 hover:bg-neutral-50/80 dark:hover:bg-neutral-950/70 transition-colors"
+              >
+                <div className="flex items-center gap-3 min-w-0 flex-1">
+                  {candidate.status === 'checking' ? (
+                    <div className="w-10 h-10 rounded-full border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-900 flex items-center justify-center text-neutral-600 dark:text-neutral-300 shrink-0">
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                    </div>
+                  ) : candidate.status === 'error' ? (
+                    <div className="w-10 h-10 rounded-full border border-neutral-300 dark:border-neutral-800 bg-neutral-100 dark:bg-neutral-900 flex items-center justify-center text-neutral-600 dark:text-neutral-400 shrink-0">
+                      <AlertCircle className="w-4 h-4" />
+                    </div>
+                  ) : (
+                    <ChannelAvatar
+                      name={candidate.name}
+                      handle={candidate.handle || candidate.raw}
+                    />
+                  )}
+
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className="text-sm font-semibold text-neutral-950 dark:text-white truncate">
+                        {candidate.name}
+                      </span>
+                      {candidate.status === 'ready' && candidate.verified && (
+                        <BadgeCheck className="w-4 h-4 text-neutral-800 dark:text-neutral-200 shrink-0" />
+                      )}
+                    </div>
+                    <p className="text-xs text-neutral-500 truncate">{subtitle}</p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={candidate.status !== 'ready' || alreadyAdded}
+                    onClick={() => handleApproveCandidate(candidate)}
+                    aria-label={`Add ${candidate.name}`}
+                    data-testid={`confirm-pending-channel-${candidate.key}`}
+                    className="group h-9 px-2.5 rounded-full bg-neutral-950 text-white dark:bg-white dark:text-black flex items-center justify-center disabled:opacity-35 transition-all duration-200 cursor-pointer overflow-hidden"
+                  >
+                    {candidate.status === 'checking' ? (
+                      <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                    ) : (
+                      <Check className="w-4 h-4 shrink-0" />
+                    )}
+                    <span className="max-w-0 opacity-0 group-hover:max-w-[56px] group-hover:opacity-100 group-hover:ml-1.5 transition-all duration-200 whitespace-nowrap text-xs font-medium overflow-hidden">
+                      {alreadyAdded ? 'Added' : 'Add'}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => handleDismissCandidate(candidate.key)}
+                    aria-label={`Remove ${candidate.handle || candidate.raw}`}
+                    data-testid={`dismiss-pending-channel-${candidate.key}`}
+                    className="group h-9 px-2.5 rounded-full border border-neutral-200 dark:border-neutral-800 text-neutral-500 hover:text-neutral-950 dark:hover:text-white flex items-center justify-center transition-all duration-200 cursor-pointer overflow-hidden"
+                  >
+                    <X className="w-4 h-4 shrink-0" />
+                    <span className="max-w-0 opacity-0 group-hover:max-w-[68px] group-hover:opacity-100 group-hover:ml-1.5 transition-all duration-200 whitespace-nowrap text-xs font-medium overflow-hidden">
+                      Remove
+                    </span>
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
       ))}
     </div>
   );

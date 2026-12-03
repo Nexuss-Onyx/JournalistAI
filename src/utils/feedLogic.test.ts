@@ -11,6 +11,7 @@ import {
   filterPosts,
   getPostCopyText,
   markPostViewed,
+  parseMultipleTelegramChannelInputs,
   parseTelegramChannelInput,
   removeDraft,
   removePostById,
@@ -307,4 +308,48 @@ test('removePostById removes only the matching post', () => {
   assert.equal(remaining.length, 1);
   assert.equal(remaining[0].id, 'p2');
 });
+
+test('parseMultipleTelegramChannelInputs extracts 18 pasted links individually without duplicates', () => {
+  const eighteenLinks = `
+https://t.me/redsmu
+https://t.me/Manutd_Arabic1
+https://t.me/tg_mufc
+https://t.me/news_unitedm
+https://t.me/manchesterunited365
+https://t.me/DevilsInDetails
+https://t.me/United_Manchester
+https://t.me/man_united00
+https://t.me/redbandsite
+https://t.me/redarmy_mufc
+https://t.me/manutd_one
+https://t.me/manutdanalytics
+https://t.me/theunitedmyach
+https://t.me/PFUnited
+https://t.me/manchester_utdffc
+https://t.me/ManUtd_AR2
+https://t.me/redvlogstats
+https://t.me/United_Arabic_1
+`;
+  const parsed = parseMultipleTelegramChannelInputs(eighteenLinks);
+  assert.equal(parsed.length, 18);
+  assert.equal(parsed.every((item) => item.ok), true);
+  if (parsed[0].ok && parsed[17].ok) {
+    assert.equal(parsed[0].handle, '@redsmu');
+    assert.equal(parsed[0].id, 'ch-redsmu');
+    assert.equal(parsed[17].handle, '@united_arabic_1');
+    assert.equal(parsed[17].id, 'ch-united_arabic_1');
+  }
+
+  const mixed = parseMultipleTelegramChannelInputs(
+    '1. https://t.me/redsmu, @REDSMU; https://t.me/+secretInvite\n- @tg_mufc'
+  );
+  assert.equal(mixed.length, 3);
+  assert.equal(mixed[0].ok, true);
+  assert.equal(mixed[1].ok, false);
+  assert.equal(mixed[2].ok, true);
+  if (mixed[2].ok) {
+    assert.equal(mixed[2].handle, '@tg_mufc');
+  }
+});
+
 

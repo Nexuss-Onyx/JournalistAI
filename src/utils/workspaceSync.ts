@@ -72,6 +72,66 @@ function mergeById<T extends { id: string }>(primary: T[], secondary: T[]): T[] 
   return result;
 }
 
+function preserveHigherChannelBaseline(
+  target: TelegramChannel,
+  other?: TelegramChannel
+): TelegramChannel {
+  if (
+    !other ||
+    typeof other.baselineMessageId !== 'number' ||
+    !Number.isFinite(other.baselineMessageId) ||
+    other.baselineMessageId < 0
+  ) {
+    return target;
+  }
+  const otherBaseline = Math.floor(other.baselineMessageId);
+  const targetBaseline =
+    typeof target.baselineMessageId === 'number' &&
+    Number.isFinite(target.baselineMessageId) &&
+    target.baselineMessageId >= 0
+      ? Math.floor(target.baselineMessageId)
+      : null;
+
+  if (targetBaseline === null || otherBaseline > targetBaseline) {
+    return { ...target, baselineMessageId: otherBaseline };
+  }
+  return target;
+}
+
+function pickPreferredPost(preferred: NewsPost, fallback?: NewsPost): NewsPost {
+  if (!fallback) return preferred;
+  if (fallback.adjusted && !preferred.adjusted) return fallback;
+  if (preferred.adjusted && !fallback.adjusted) return preferred;
+
+  const prefTranslated = !preferred.rawPulled && Boolean(preferred.amharicText.trim());
+  const fallTranslated = !fallback.rawPulled && Boolean(fallback.amharicText.trim());
+  if (fallTranslated && !prefTranslated) return fallback;
+  return preferred;
+}
+
+function mergePostsById(primary: NewsPost[], secondary: NewsPost[]): NewsPost[] {
+  const secondaryById = new Map<string, NewsPost>();
+  for (const item of secondary) {
+    if (item && typeof item.id === 'string' && !secondaryById.has(item.id)) {
+      secondaryById.set(item.id, item);
+    }
+  }
+
+  const seen = new Set<string>();
+  const result: NewsPost[] = [];
+  for (const item of primary) {
+    if (!item || typeof item.id !== 'string' || seen.has(item.id)) continue;
+    seen.add(item.id);
+    result.push(pickPreferredPost(item, secondaryById.get(item.id)));
+  }
+  for (const item of secondary) {
+    if (!item || typeof item.id !== 'string' || seen.has(item.id)) continue;
+    seen.add(item.id);
+    result.push(item);
+  }
+  return result;
+}
+
 export function mergeWorkspaceStates(
   base: SharedWorkspaceState,
   incoming: Partial<SharedWorkspaceState>,
@@ -87,10 +147,22 @@ export function mergeWorkspaceStates(
       ? ensureAdminsHaveInvitationCodes(incoming.admins)
       : base.admins;
 
+  const baseChannelsById = new Map(base.channels.map((ch) => [ch.id, ch]));
+  const incomingChannelsById = new Map(
+    (Array.isArray(incoming.channels) ? incoming.channels : []).map((ch) => [ch.id, ch])
+  );
+
   const nextChannels = Array.isArray(incoming.channels)
     ? preferIncoming
-      ? incoming.channels
-      : mergeById(incoming.channels, base.channels)
+      ? incoming.channels.map((ch) =>
+          preserveHigherChannelBaseline(ch, baseChannelsById.get(ch.id))
+        )
+      : mergeById(incoming.channels, base.channels).map((ch) =>
+          preserveHigherChannelBaseline(
+            preserveHigherChannelBaseline(ch, baseChannelsById.get(ch.id)),
+            incomingChannelsById.get(ch.id)
+          )
+        )
     : base.channels;
 
   const nextDeletedPostIds = Array.from(
@@ -103,8 +175,8 @@ export function mergeWorkspaceStates(
 
   const nextPosts = (Array.isArray(incoming.posts)
     ? preferIncoming
-      ? mergeById(incoming.posts, base.posts)
-      : mergeById(base.posts, incoming.posts)
+      ? mergePostsById(incoming.posts, base.posts)
+      : mergePostsById(base.posts, incoming.posts)
     : base.posts
   ).filter((post) => !deletedPostSet.has(post.id));
 

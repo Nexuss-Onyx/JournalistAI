@@ -111,7 +111,7 @@ test('applyPolledMessages puts new/updated posts at top when at top, and queues 
   assert.equal(resDup.addedCount, 0);
   assert.equal(resDup.pendingPosts.length, 0);
 
-  // Poll 2 while scrolled down with 1 new message + 1 edited existing message
+  // Poll 2 while scrolled down with 1 new message + 1 edited existing raw message
   const poll2 = [
     {
       ...parsed.posts[0],
@@ -131,16 +131,24 @@ test('applyPolledMessages puts new/updated posts at top when at top, and queues 
     isScrolledDown: true,
     now,
   });
-  assert.equal(res2.addedCount, 2);
-  assert.equal(res2.pendingPosts.length, 2);
+  assert.equal(res2.addedCount, 1);
+  assert.equal(res2.pendingPosts.length, 1);
+  assert.equal(res2.pendingPosts[0].id, 'tg-trustedpay1-13');
   assert.equal(res2.posts[0].id, 'tg-trustedpay1-12'); // stays anchored while scrolled down
+  assert.equal(
+    res2.posts.find((p) => p.id === 'tg-trustedpay1-11')?.originalText,
+    'Original release note (edited)'
+  );
 
-  // User clicks "↑ 2 new messages" -> flushes to top
+  // User clicks "↑ 1 new message" -> flushes new post to top; edited post stays in-place
   const flushed = flushPendingPosts(res2.posts, res2.pendingPosts);
   assert.equal(flushed.pendingPosts.length, 0);
   assert.equal(flushed.posts[0].id, 'tg-trustedpay1-13');
-  assert.equal(flushed.posts[1].id, 'tg-trustedpay1-11');
-  assert.equal(flushed.posts[1].originalText, 'Original release note (edited)');
+  assert.equal(flushed.posts[1].id, 'tg-trustedpay1-12');
+  assert.equal(
+    flushed.posts.find((p) => p.id === 'tg-trustedpay1-11')?.originalText,
+    'Original release note (edited)'
+  );
 });
 
 import {
@@ -173,6 +181,8 @@ test('normalizeChannelHandles sanitizes links, deduplicates, and filters invalid
     ]),
     ['trustedpay1', 'durov']
   );
+  const twentyFive = Array.from({ length: 25 }, (_, i) => `https://t.me/chan_item_${i + 1}`);
+  assert.equal(normalizeChannelHandles(twentyFive).length, 25);
   assert.deepEqual(QUICK_POLL_DELAYS_MS, [5000, 10000, 15000]);
 });
 
@@ -268,7 +278,7 @@ test('applyPolledMessages uses processed Amharic posts without originalText and 
     now,
   });
 
-  assert.equal(upgraded.addedCount, 2);
+  assert.equal(upgraded.addedCount, 1);
   assert.equal(upgraded.posts[0].id, 'tg-fabrizio-101');
   assert.equal(upgraded.posts[0].rawPulled, false);
   assert.equal(upgraded.posts[0].originalText, '');
@@ -576,5 +586,115 @@ test('computeInitialChannelBaseline and computeManualRefreshCursor backfill empt
       backfillCount: 5,
     }),
     { afterMessageId: 0, sinceMs: 1000, backfillLimit: 5 }
+  );
+});
+
+test('applyPolledMessages permanently locks already-translated posts even if re-delivered with drifted text or media URLs', () => {
+  const now = Date.parse('2026-12-03T10:00:00+00:00');
+  const newerTranslated: NewsPost = {
+    id: 'tg-redsmu-202',
+    channelId: 'ch-redsmu',
+    sourceName: 'RedsMU',
+    sourceHandle: '@redsmu',
+    verified: true,
+    timestamp: '1m',
+    amharicText: 'አዲሱ ፖስት።',
+    originalText: '',
+    upCount: 0,
+    downCount: 0,
+    vote: null,
+    bookmarked: false,
+    viewsCount: 0,
+    viewed: false,
+    comments: [],
+    adjusted: false,
+    telegramMessageId: 202,
+    rawPulled: false,
+    postedAtMs: now - 60_000,
+  };
+  const olderTranslated: NewsPost = {
+    id: 'tg-redsmu-201',
+    channelId: 'ch-redsmu',
+    sourceName: 'RedsMU',
+    sourceHandle: '@redsmu',
+    verified: true,
+    timestamp: '10m',
+    amharicText: 'ኦሪጅናል ትርጉም 201።',
+    originalText: '',
+    mediaItems: [
+      { id: 'tg-m-201-1', url: '/api/telegram/avatar?url=https%3A%2F%2Fcdn.example%2Fold.jpg', type: 'image' },
+    ],
+    upCount: 0,
+    downCount: 0,
+    vote: null,
+    bookmarked: false,
+    viewsCount: 0,
+    viewed: false,
+    comments: [],
+    adjusted: false,
+    telegramMessageId: 201,
+    rawPulled: false,
+    postedAtMs: now - 10 * 60_000,
+  };
+
+  // Simulate serverless cold-start re-translating 201 slightly differently and changing CDN media URL
+  const redelivered = applyPolledMessages({
+    existingPosts: [newerTranslated, olderTranslated],
+    pendingPosts: [],
+    incoming: [
+      {
+        id: 'tg-redsmu-201',
+        messageId: 201,
+        channelId: 'ch-redsmu',
+        channelName: 'RedsMU',
+        channelHandle: '@redsmu',
+        verified: true,
+        text: 'ድጋሚ የተተረጎመ 201!',
+        processedText: 'ድጋሚ የተተረጎመ 201!',
+        processed: true,
+        mediaItems: [
+          { id: 'tg-m-201-1', url: '/api/telegram/avatar?url=https%3A%2F%2Fcdn.example%2Fnew.jpg', type: 'image' },
+        ],
+        postedAtMs: now - 10 * 60_000,
+        timestamp: '10m',
+      },
+    ],
+    isScrolledDown: false,
+    now,
+  });
+
+  assert.equal(redelivered.addedCount, 0);
+  assert.deepEqual(
+    redelivered.posts.map((p) => p.id),
+    ['tg-redsmu-202', 'tg-redsmu-201']
+  );
+  assert.equal(redelivered.posts[1].amharicText, 'ኦሪጅናል ትርጉም 201።');
+});
+
+test('normalizeIncomingPollCursor and filterIncomingPostsSinceAdded exclude skipMessageIds', () => {
+  const cursor = normalizeIncomingPollCursor('10', '1000', '5', '12,13,12,invalid');
+  assert.deepEqual(cursor, {
+    afterMessageId: 10,
+    sinceMs: 1000,
+    backfillLimit: 5,
+    skipMessageIds: [12, 13],
+  });
+
+  const posts = [14, 13, 12, 11].map((id) => ({
+    id: `tg-redsmu-${id}`,
+    messageId: id,
+    channelId: 'ch-redsmu',
+    channelName: 'RedsMU',
+    channelHandle: '@redsmu',
+    verified: false,
+    text: `Post ${id}`,
+    mediaItems: [],
+    postedAtMs: id * 1000,
+    timestamp: 'now',
+  }));
+
+  assert.deepEqual(
+    filterIncomingPostsSinceAdded(posts, cursor).map((p) => p.messageId),
+    [14, 11]
   );
 });

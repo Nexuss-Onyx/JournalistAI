@@ -11,10 +11,10 @@ export interface LoadedEditorialPrompts {
 }
 
 const FALLBACK_SYSTEM_PROMPT =
-  'You are a senior Ethiopian sports and football journalist. First normalize any foreign or mixed language text into natural English, then translate into natural everyday Ethiopian Amharic using sports transliteration for English football terms like Champions League -> ቻምፕየንስ ሊግ.';
+  'You are a strict bilingual Ethiopian sports translator-journalist. Translate word by word and line by line preserving every line break, exact meaning, and natural everyday Amharic tone (more natural than formal, without altering any expression or adding inferences). Keep direct quoted speech in exact 1st/2nd person inside quotes—never convert direct quotes into 3rd-person indirect speech. Always put spaces between first and last names (e.g. ማውሪሲዮ ፖቼቲኖ, ፋብሪዝዮ ሮማኖ) and never stutter or invent names.';
 
 const FALLBACK_TRANSLATION_SKILL =
-  'Always transliterate Champions League as ቻምፕየንስ ሊግ (never የአሸናፊዎች ውድድር), Premier League as ፕሪምየር ሊግ, Ballon d Or as ባሎን ዶር, Penalty as ፔናልቲ, Hat-trick as ሃት-ትሪክ, Clean sheet as ክሊን ሺት, Offside as ኦፍሳይድ, and VAR as ቫር. Match tone and length to the original football story.';
+  'Always transliterate Champions League as ቻምፕየንስ ሊግ (never የአሸናፊዎች ውድድር), Premier League as ፕሪምየር ሊግ, Ballon d Or as ባሎን ዶር, Penalty as ፔናልቲ, Hat-trick as ሃት-ትሪክ, Clean sheet as ክሊን ሺት, Offside as ኦፍሳይድ, and VAR as ቫር. Preserve line-by-line structure, exact direct quotes, and proper spaces between names.';
 
 let cachedPrompts: LoadedEditorialPrompts | null = null;
 
@@ -50,24 +50,27 @@ export function computeLengthGuidance(sourceText: string): {
 } {
   const clean = sourceText.trim();
   const len = clean.length;
+  const lineCount = clean ? clean.split(/\r?\n/).filter((l) => l.trim().length > 0).length : 1;
+  const lineRule =
+    lineCount > 1
+      ? `Preserve all ${lineCount} source lines in exact order, translating line by line without merging, skipping, or adding extra lines.`
+      : 'Translate word by word without adding extra commentary or dropping any clause.';
+
   if (len <= 160) {
     return {
       tier: 'short',
-      guidance:
-        'Source is short (<= 160 chars). Keep the Amharic post tight and punchy in 1-2 short sentences matching the original brevity.',
+      guidance: `Source is short (<= 160 chars). ${lineRule} Match the exact brevity, expression, and directness in natural everyday Amharic.`,
     };
   }
   if (len <= 450) {
     return {
       tier: 'medium',
-      guidance:
-        'Source is medium length (161-450 chars). Write 1 crisp, flowing sports-feed paragraph matching the original detail level.',
+      guidance: `Source is medium length (161-450 chars). ${lineRule} Translate every detail faithfully in natural Amharic without summarizing or retransforming meaning.`,
     };
   }
   return {
     tier: 'long',
-    guidance:
-      'Source is detailed (> 450 chars). Write 2 balanced, engaging paragraphs preserving all scores, stats, quotes, and key details proportionally.',
+    guidance: `Source is detailed (> 450 chars). ${lineRule} Translate every sentence, quote, stat, and line completely in natural Amharic with zero omissions or invented context.`,
   };
 }
 
@@ -78,7 +81,7 @@ export function buildTranslationSystemInstruction(): string {
 
 export function buildAdjustmentSystemInstruction(): string {
   const base = buildTranslationSystemInstruction();
-  return `${base}\n\n---\n\n## Editorial Revision Mode\n\nWhen revising an existing Amharic post (or translating an un-translated dispatch on request), strictly preserve verified facts, names, and numbers, follow the editor's exact instruction, keep the sports journalist tone and transliteration rules above, and return a brief 1-sentence editorNote confirming the change.`;
+  return `${base}\n\n---\n\n## Editorial Revision Mode\n\nWhen revising an existing Amharic post (or translating an un-translated dispatch on request), strictly preserve verified facts, names (properly spaced), numbers, line-by-line structure, and direct-speech person inside quotes unless the editor explicitly asks to change them. Apply ONLY the editor's exact instruction in natural everyday Amharic without adding inferences, and return a brief 1-sentence editorNote confirming the edit.`;
 }
 
 export function sanitizeProcessedAmharic(rawOutput: string): string {
@@ -87,6 +90,9 @@ export function sanitizeProcessedAmharic(rawOutput: string): string {
     .replace(/```\s*$/i, '')
     .replace(/የአሸናፊዎች\s+ውድድር/g, 'ቻምፕየንስ ሊግ')
     .replace(/መተየብ\s+ትግበራ\s+ራስገዝ/g, '')
+    .replace(/ፋብሪዝዮ\s+ፓብሪዝዮ(?:\s+ሮማኖ)?/g, 'ፋብሪዝዮ ሮማኖ')
+    .replace(/ፋብሪዝዮሮማኖ/g, 'ፋብሪዝዮ ሮማኖ')
+    .replace(/(?:ማ(?:ው|ኡ|ዉ)?ሪሲዮፖቼቲኖ|ማ\u10e3\u10e0\u09bf\u09b8\u09bfዮ\s*ፖቼቲኖ)/g, 'ማውሪሲዮ ፖቼቲኖ')
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();

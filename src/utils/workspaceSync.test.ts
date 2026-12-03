@@ -275,4 +275,77 @@ test('isPermanentTelegramAuthError strictly distinguishes permanent revocation f
   assert.equal(isPermanentTelegramAuthError(''), false);
 });
 
+test('mergeWorkspaceStates never rolls channel baselineMessageId backwards or downgrades translated posts to rawPulled', () => {
+  const base = mergeWorkspaceStates(
+    createEmptyWorkspaceState(),
+    {
+      channels: [
+        {
+          id: 'ch-redsmu',
+          name: 'RedsMU',
+          handle: '@redsmu',
+          verified: true,
+          active: true,
+          postCount: 1,
+          baselineMessageId: 500,
+        },
+      ],
+      posts: [
+        {
+          id: 'tg-redsmu-500',
+          channelId: 'ch-redsmu',
+          sourceName: 'RedsMU',
+          sourceHandle: '@redsmu',
+          verified: true,
+          timestamp: '2m',
+          amharicText: 'የተተረጎመ ፖስት።',
+          originalText: '',
+          upCount: 0,
+          downCount: 0,
+          vote: null,
+          bookmarked: false,
+          viewsCount: 0,
+          viewed: false,
+          comments: [],
+          adjusted: false,
+          telegramMessageId: 500,
+          rawPulled: false,
+        },
+      ],
+    },
+    { preferIncomingCollections: true }
+  );
+
+  // Older/stale incoming state attempts to roll baseline back to 490 and push a rawPulled copy of 500
+  const merged = mergeWorkspaceStates(
+    base,
+    {
+      channels: [
+        {
+          id: 'ch-redsmu',
+          name: 'RedsMU',
+          handle: '@redsmu',
+          verified: true,
+          active: true,
+          postCount: 1,
+          baselineMessageId: 490,
+        },
+      ],
+      posts: [
+        {
+          ...base.posts[0],
+          amharicText: '',
+          originalText: 'Untranslated raw copy',
+          rawPulled: true,
+        },
+      ],
+    },
+    { preferIncomingCollections: true }
+  );
+
+  assert.equal(merged.channels[0].baselineMessageId, 500);
+  assert.equal(merged.posts[0].rawPulled, false);
+  assert.equal(merged.posts[0].amharicText, 'የተተረጎመ ፖስት።');
+});
+
 

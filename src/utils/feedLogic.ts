@@ -350,6 +350,76 @@ export function parseTelegramChannelInput(raw: string): ParsedTelegramChannel {
   };
 }
 
+export type ParsedChannelBatchItem =
+  | {
+      raw: string;
+      ok: true;
+      id: string;
+      handle: string;
+      username: string;
+      name: string;
+    }
+  | {
+      raw: string;
+      ok: false;
+      error: string;
+    };
+
+function cleanBatchToken(token: string): string {
+  return token.replace(/^[\[\(<"']+|[\]\)>"'.,;:!?]+$/g, '').trim();
+}
+
+export function parseMultipleTelegramChannelInputs(
+  raw: string,
+  maxCount = 50
+): ParsedChannelBatchItem[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+
+  const rawTokens = trimmed
+    .split(/[\s,;]+/)
+    .map((part) => part.trim())
+    .filter(Boolean);
+
+  if (rawTokens.length <= 1) {
+    const singleRaw = cleanBatchToken(trimmed) || trimmed;
+    const parsed = parseTelegramChannelInput(singleRaw);
+    if (parsed.ok) {
+      return [{ raw: singleRaw, ...parsed }];
+    }
+    return [{ raw: singleRaw, ok: false, error: parsed.error }];
+  }
+
+  const results: ParsedChannelBatchItem[] = [];
+  const seenValidIds = new Set<string>();
+  const seenInvalidTokens = new Set<string>();
+
+  for (const token of rawTokens) {
+    // Skip common list bullets or numbering markers (e.g. "1.", "2)", "-", "•")
+    if (/^(\d+[.)]|[-*•—]+)$/.test(token)) {
+      continue;
+    }
+    const cleaned = cleanBatchToken(token);
+    if (!cleaned) continue;
+
+    const parsed = parseTelegramChannelInput(cleaned);
+    if (parsed.ok) {
+      if (seenValidIds.has(parsed.id)) continue;
+      seenValidIds.add(parsed.id);
+      results.push({ raw: cleaned, ...parsed });
+    } else {
+      const invalidKey = cleaned.toLowerCase();
+      if (seenInvalidTokens.has(invalidKey)) continue;
+      seenInvalidTokens.add(invalidKey);
+      results.push({ raw: cleaned, ok: false, error: parsed.error });
+    }
+
+    if (results.length >= maxCount) break;
+  }
+
+  return results;
+}
+
 export function addTelegramChannel(
   channels: TelegramChannel[],
   nextChannel: {

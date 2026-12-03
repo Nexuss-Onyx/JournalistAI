@@ -20,21 +20,29 @@ test('loadEditorialPrompts reads system-prompt.md and translation-transliteratio
   const combined = buildTranslationSystemInstruction();
   assert.ok(combined.includes(prompts.systemPrompt));
   assert.ok(combined.includes(prompts.translationSkill));
+  assert.match(combined, /line by line/i);
+  assert.match(combined, /DIRECT SPEECH UNDER QUOTES/i);
+  assert.match(combined, /ማውሪሲዮ ፖቼቲኖ/);
 
   const adjustPrompt = buildAdjustmentSystemInstruction();
   assert.match(adjustPrompt, /Editorial Revision Mode/);
 });
 
-test('computeLengthGuidance scales tier by dispatch character length', () => {
+test('computeLengthGuidance scales tier and preserves line count guidance', () => {
   assert.equal(computeLengthGuidance('Arsenal beat Chelsea 2-0!').tier, 'short');
   assert.equal(computeLengthGuidance('A'.repeat(240)).tier, 'medium');
   assert.equal(computeLengthGuidance('B'.repeat(600)).tier, 'long');
+  assert.match(computeLengthGuidance('Line 1\nLine 2\nLine 3').guidance, /Preserve all 3 source lines/);
 });
 
-test('sanitizeProcessedAmharic eliminates forbidden calques and stray markdown fences', () => {
-  const dirty = '```text\nአርሰናል በየአሸናፊዎች ውድድር ጨዋታ አሸነፈ። መተየብ ትግበራ ራስገዝ\n```';
+test('sanitizeProcessedAmharic eliminates forbidden calques, stray fences, and glued/stuttered names', () => {
+  const dirty =
+    '```text\nማურিসিዮፖቼቲኖ እና ፋብሪዝዮ ፓብሪዝዮ ሮማኖ በየአሸናፊዎች ውድድር ላይ ተገናኙ። መተየብ ትግበራ ራስገዝ\n```';
   const clean = sanitizeProcessedAmharic(dirty);
-  assert.equal(clean, 'አርሰናል በቻምፕየንስ ሊግ ጨዋታ አሸነፈ።');
+  assert.equal(
+    clean,
+    'ማውሪሲዮ ፖቼቲኖ እና ፋብሪዝዮ ሮማኖ በቻምፕየንስ ሊግ ላይ ተገናኙ።'
+  );
 });
 
 test('createBoundedTranslationCache evicts oldest entry when capacity is reached', () => {

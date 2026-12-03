@@ -149,10 +149,10 @@ async function translatePostWithEditorialSkill(
 
   const lengthInfo = computeLengthGuidance(trimmed);
   const prompt = [
-    'Process the following sports/football dispatch strictly following the 2-stage pipeline:',
-    '1) Convert every non-English language (e.g. Arabic, Persian, Spanish, French, Italian) or mixed segment individually into clear, natural English football prose in `englishDraft`.',
-    '2) Translate `englishDraft` into natural, human-like native Ethiopian football Amharic in `amharicText`, transliterating English football competitions/terms (such as Champions League -> ቻምፕየንስ ሊግ, Premier League -> ፕሪምየር ሊግ, Ballon d Or -> ባሎን ዶር, Penalty -> ፔናልቲ, Hat-trick -> ሃት-ትሪክ, Clean sheet -> ክሊን ሺት) and avoiding robotic literal calques like የአሸናፊዎች ውድድር or መተየብ ትግበራ ራስገዝ.',
-    `Tone & Length rule: Match tone dynamically to the news type (breaking, match result, injury, tactical, official) and follow length guidance: ${lengthInfo.guidance}`,
+    'Process the following sports/football dispatch strictly following the 2-stage faithful translation pipeline:',
+    '1) Stage 1 (`englishDraft`): Convert every non-English segment (Arabic, Persian, Spanish, French, Italian, Portuguese, German) or mixed text word for word, line by line into exact natural football English. Preserve every line break, score, fee, direct quotation mark `"..."`, and speaker person (1st/2nd/3rd). NEVER summarize or infer unmentioned names.',
+    '2) Stage 2 (`amharicText`): Translate `englishDraft` word by word and line by line into natural, conversational everyday Ethiopian Amharic (more natural than stiff/formal prose, without changing any expression or meaning). Keep direct speech inside `"..."` in exact 1st/2nd person (NEVER convert quotes to 3rd-person reporting). Always put spaces between person names (e.g. ማውሪሲዮ ፖቼቲኖ, ፋብሪዝዮ ሮማኖ), never stutter names, and transliterate international football terms (Champions League -> ቻምፕየንስ ሊግ, Premier League -> ፕሪምየር ሊግ, Ballon d Or -> ባሎን ዶር, Penalty -> ፔናልቲ, Hat-trick -> ሃት-ትሪክ, Clean sheet -> ክሊን ሺት) with zero robotic calques.',
+    `Faithfulness & line discipline: ${lengthInfo.guidance}`,
     `\nSource dispatch:\n${trimmed}`,
   ].join('\n\n');
 
@@ -175,12 +175,12 @@ async function translatePostWithEditorialSkill(
               englishDraft: {
                 type: Type.STRING,
                 description:
-                  'Stage 1: Complete, natural football English normalization of all foreign or mixed parts of the dispatch.',
+                  'Stage 1: Exact line-by-line, word-for-word English normalization preserving all line breaks, quotes, person (1st/2nd/3rd), and zero inferences.',
               },
               amharicText: {
                 type: Type.STRING,
                 description:
-                  'Stage 2: Natural Ethiopian sports journalist Amharic with football transliterations (no robotic literal calques).',
+                  'Stage 2: Faithful line-by-line, word-for-word natural everyday Ethiopian Amharic keeping direct quotes in 1st/2nd person, spaced names, and football transliterations (no summarizing or calques).',
               },
             },
             required: ['englishDraft', 'amharicText'],
@@ -1410,8 +1410,11 @@ async function fetchSingleChannelPoll(
     };
   }
 
-  // Filter strictly to newly published messages since the channel was added BEFORE translating.
-  const filteredPosts = filterIncomingPostsSinceAdded(rawResult.posts, cursor);
+  // Filter strictly to newly published messages (excluding cursor.skipMessageIds & deleted tombstones) BEFORE translating.
+  const deletedSet = new Set(sharedWorkspaceState.deletedPostIds ?? []);
+  const filteredPosts = filterIncomingPostsSinceAdded(rawResult.posts, cursor).filter(
+    (post) => !deletedSet.has(post.id)
+  );
   if (filteredPosts.length === 0) {
     return {
       ...rawResult,
@@ -1422,12 +1425,44 @@ async function fetchSingleChannelPoll(
     };
   }
 
-  const processedPosts = await processPulledPostsForFeed(filteredPosts, {
-    batchBudgetMs: options?.batchBudgetMs,
-  });
+  // Reuse already-translated posts persisted in sharedWorkspaceState so serverless cold starts NEVER re-translate them.
+  const storedTranslatedById = new Map<string, string>();
+  for (const stored of sharedWorkspaceState.posts) {
+    if (!stored.rawPulled && stored.amharicText.trim()) {
+      storedTranslatedById.set(stored.id, stored.amharicText.trim());
+    }
+  }
+
+  const reusedPosts: PulledTelegramPost[] = [];
+  const untranslatedPosts: PulledTelegramPost[] = [];
+  for (const post of filteredPosts) {
+    const existingAmharic = storedTranslatedById.get(post.id);
+    if (existingAmharic) {
+      reusedPosts.push({
+        ...post,
+        text: existingAmharic,
+        processedText: existingAmharic,
+        processed: true,
+      });
+    } else {
+      untranslatedPosts.push(post);
+    }
+  }
+
+  const newlyProcessed =
+    untranslatedPosts.length > 0
+      ? await processPulledPostsForFeed(untranslatedPosts, {
+          batchBudgetMs: options?.batchBudgetMs,
+        })
+      : [];
+
+  const combinedPosts = [...reusedPosts, ...newlyProcessed].sort(
+    (a, b) => b.messageId - a.messageId
+  );
+
   return {
     ...rawResult,
-    posts: processedPosts,
+    posts: combinedPosts,
     checkedCount,
     filteredCount: filteredPosts.length,
     aiWarning: pool.getStatus(),
@@ -1568,13 +1603,19 @@ function parseChannelCursorList(rawCursors: unknown): Map<string, IncomingPostCu
       afterMessageId?: unknown;
       sinceMs?: unknown;
       backfillLimit?: unknown;
+      skipMessageIds?: unknown;
     };
     if (typeof entry.channel !== 'string') continue;
     const [normalized] = normalizeChannelHandles([entry.channel], 1);
     if (!normalized) continue;
     cursorMap.set(
       normalized,
-      normalizeIncomingPollCursor(entry.afterMessageId, entry.sinceMs, entry.backfillLimit)
+      normalizeIncomingPollCursor(
+        entry.afterMessageId,
+        entry.sinceMs,
+        entry.backfillLimit,
+        entry.skipMessageIds
+      )
     );
   }
   return cursorMap;
@@ -1598,7 +1639,7 @@ const handleCronRefresh: express.RequestHandler = async (req, res) => {
         : rawQueryChannels.length > 0
           ? rawQueryChannels
           : Array.from(cursorMap.keys()),
-      20
+      50
     );
 
     const sharedBatchBudgetMs = process.env.VERCEL ? 7_500 : 16_000;
@@ -1652,7 +1693,7 @@ app.post('/api/telegram/refresh', async (req, res) => {
     const cursorMap = parseChannelCursorList(req.body?.channelCursors);
     const targets = normalizeChannelHandles(
       rawChannels.length > 0 ? rawChannels : Array.from(cursorMap.keys()),
-      20
+      50
     );
 
     const sharedBatchBudgetMs = process.env.VERCEL ? 7_500 : 18_000;
@@ -1725,7 +1766,8 @@ app.get('/api/telegram/poll', async (req, res) => {
     const cursor = normalizeIncomingPollCursor(
       req.query.afterMessageId,
       req.query.sinceMs,
-      req.query.backfillLimit ?? req.query.backfill
+      req.query.backfillLimit ?? req.query.backfill,
+      req.query.skipMessageIds ?? req.query.skipIds
     );
     const bypassCache = req.query.refresh === '1' || req.query.force === '1';
     const payload = await fetchSingleChannelPoll(cleanChannel, cursor, {
@@ -1739,14 +1781,36 @@ app.get('/api/telegram/poll', async (req, res) => {
   }
 });
 
-app.post('/api/telegram/check', async (req, res) => {
-  const rawInput = typeof req.body?.input === 'string' ? req.body.input.trim() : '';
-  if (!rawInput) {
-    res.status(400).json({ valid: false, error: 'Enter a Telegram link or @username.' });
-    return;
+interface VerifiedChannelCheckOutcome {
+  httpStatus: number;
+  payload: {
+    input: string;
+    valid: boolean;
+    id?: string;
+    handle?: string;
+    name?: string;
+    verified?: boolean;
+    isPublicChannel?: boolean;
+    mtprotoConnected?: boolean;
+    warning?: string | null;
+    latestMessageId?: number | null;
+    checkedAt?: number;
+    error?: string;
+  };
+}
+
+async function verifySingleTelegramChannelInput(
+  rawInput: string
+): Promise<VerifiedChannelCheckOutcome> {
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    return {
+      httpStatus: 400,
+      payload: { input: rawInput, valid: false, error: 'Enter a Telegram link or @username.' },
+    };
   }
 
-  let candidate = rawInput;
+  let candidate = trimmed;
   if (/^(https?:\/\/)?(www\.)?(t\.me|telegram\.me)\//i.test(candidate)) {
     const normalizedUrl = /^https?:\/\//i.test(candidate)
       ? candidate
@@ -1755,33 +1819,45 @@ app.post('/api/telegram/check', async (req, res) => {
       const url = new URL(normalizedUrl);
       const segments = url.pathname.split('/').filter(Boolean);
       if (segments.length === 0) {
-        res.status(400).json({ valid: false, error: 'Telegram link is missing a username.' });
-        return;
+        return {
+          httpStatus: 400,
+          payload: { input: trimmed, valid: false, error: 'Telegram link is missing a username.' },
+        };
       }
       if (segments[0].startsWith('+') || segments[0].toLowerCase() === 'joinchat') {
-        res.status(400).json({
-          valid: false,
-          error: 'Private invite links are not supported. Use a public @username or t.me/username.',
-        });
-        return;
+        return {
+          httpStatus: 400,
+          payload: {
+            input: trimmed,
+            valid: false,
+            error: 'Private invite links are not supported. Use a public @username or t.me/username.',
+          },
+        };
       }
       candidate = segments[0].toLowerCase() === 's' && segments[1] ? segments[1] : segments[0];
     } catch {
-      res.status(400).json({ valid: false, error: 'Invalid Telegram link format.' });
-      return;
+      return {
+        httpStatus: 400,
+        payload: { input: trimmed, valid: false, error: 'Invalid Telegram link format.' },
+      };
     }
   } else if (/^https?:\/\//i.test(candidate)) {
-    res.status(400).json({ valid: false, error: 'Use a valid t.me link or @username.' });
-    return;
+    return {
+      httpStatus: 400,
+      payload: { input: trimmed, valid: false, error: 'Use a valid t.me link or @username.' },
+    };
   }
 
   const username = candidate.replace(/^@+/, '').replace(/\/+$/, '').trim();
   if (!/^[a-zA-Z][a-zA-Z0-9_]{3,31}$/.test(username)) {
-    res.status(400).json({
-      valid: false,
-      error: 'Username must be 4-32 characters (letters, numbers, underscores).',
-    });
-    return;
+    return {
+      httpStatus: 400,
+      payload: {
+        input: trimmed,
+        valid: false,
+        error: 'Username must be 4-32 characters (letters, numbers, underscores).',
+      },
+    };
   }
 
   let resolvedName = formatDisplayFromUsername(username);
@@ -1792,8 +1868,7 @@ app.post('/api/telegram/check', async (req, res) => {
   const checkedAt = Date.now();
 
   try {
-    await syncSharedStateFromRemote(req, res);
-    const mtRes = await fetchMtprotoOriginalMessages(username, 5).catch(() => null);
+    const mtRes = await fetchMtprotoOriginalMessages(username, 2).catch(() => null);
     mtprotoConnected =
       Boolean(mtRes) ||
       getMtprotoStatusSnapshot().connected ||
@@ -1850,10 +1925,6 @@ app.post('/api/telegram/check', async (req, res) => {
     }
   } catch {
     // Fallback to clean formatted name when offline
-  } finally {
-    if (process.env.VERCEL) {
-      await releaseServerlessMtprotoClient();
-    }
   }
 
   const warning = !isPublicChannel
@@ -1862,18 +1933,71 @@ app.post('/api/telegram/check', async (req, res) => {
       : 'Public preview unavailable for this handle (may be private, empty, or a user chat). Connect Telegram MTProto in Profile to fetch private/restricted channels.'
     : null;
 
-  res.json({
-    valid: true,
-    id: `ch-${username.toLowerCase()}`,
-    handle: `@${username.toLowerCase()}`,
-    name: resolvedName || username,
-    verified,
-    isPublicChannel,
-    mtprotoConnected,
-    warning,
-    latestMessageId,
-    checkedAt,
-  });
+  return {
+    httpStatus: 200,
+    payload: {
+      input: trimmed,
+      valid: true,
+      id: `ch-${username.toLowerCase()}`,
+      handle: `@${username.toLowerCase()}`,
+      name: resolvedName || username,
+      verified,
+      isPublicChannel,
+      mtprotoConnected,
+      warning,
+      latestMessageId,
+      checkedAt,
+    },
+  };
+}
+
+app.post('/api/telegram/check', async (req, res) => {
+  const rawInput = typeof req.body?.input === 'string' ? req.body.input.trim() : '';
+  try {
+    await syncSharedStateFromRemote(req, res);
+    const outcome = await verifySingleTelegramChannelInput(rawInput);
+    res.status(outcome.httpStatus).json(outcome.payload);
+  } finally {
+    if (process.env.VERCEL) {
+      await releaseServerlessMtprotoClient();
+    }
+  }
+});
+
+app.post('/api/telegram/check-batch', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const rawInputs: string[] = Array.isArray(req.body?.inputs)
+    ? req.body.inputs
+        .filter((item: unknown): item is string => typeof item === 'string')
+        .map((item: string) => item.trim())
+        .filter(Boolean)
+        .slice(0, 12)
+    : [];
+
+  if (rawInputs.length === 0) {
+    res.status(400).json({
+      ok: false,
+      error: 'Provide at least one Telegram channel link or @username.',
+      results: [],
+    });
+    return;
+  }
+
+  try {
+    await syncSharedStateFromRemote(req, res);
+    const outcomes = await Promise.all(
+      rawInputs.map((input) => verifySingleTelegramChannelInput(input))
+    );
+    res.json({
+      ok: true,
+      results: outcomes.map((outcome) => outcome.payload),
+      checkedAt: Date.now(),
+    });
+  } finally {
+    if (process.env.VERCEL) {
+      await releaseServerlessMtprotoClient();
+    }
+  }
 });
 
 app.get('/api/ai/status', (req, res) => {
@@ -1959,7 +2083,7 @@ app.post('/api/ai/adjust', async (req, res) => {
     amharicDraft ? `Current post text:\n${amharicDraft}` : null,
     recentHistory ? `Recent revision thread:\n${recentHistory}` : null,
     `Editor instruction:\n${instruction.trim()}`,
-    `Two-stage editorial pipeline:\n1) Normalize any foreign/mixed parts to clear football English in \`englishDraft\`.\n2) Output natural, human Ethiopian sports journalist Amharic in \`revisedAmharic\` using native everyday Amharic + exact football transliterations (e.g. Champions League -> ቻምፕየንስ ሊግ, NOT የአሸናፊዎች ውድድር or መተየብ ትግበራ ራስገዝ).\n3) Match tone dynamically and follow length guidance: ${lengthInfo.guidance}`,
+    `Two-stage editorial pipeline:\n1) Normalize any foreign/mixed parts word for word, line by line to faithful football English in \`englishDraft\` (preserving line breaks, direct 1st/2nd-person quotes, and zero inferences).\n2) Output natural, everyday Ethiopian Amharic in \`revisedAmharic\` following the editor's exact instruction while preserving line structure, direct quoted voice, spaced names (e.g. ማውሪሲዮ ፖቼቲኖ, ፋብሪዝዮ ሮማኖ), and exact football transliterations (Champions League -> ቻምፕየንስ ሊግ, no robotic calques).\n3) Faithfulness rule: ${lengthInfo.guidance}`,
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -1978,12 +2102,12 @@ app.post('/api/ai/adjust', async (req, res) => {
             englishDraft: {
               type: Type.STRING,
               description:
-                'Stage 1: Natural football English interpretation preserving all facts and foreign-language normalization.',
+                'Stage 1: Exact line-by-line football English preserving all source facts, line breaks, quotes, and zero inferred names.',
             },
             revisedAmharic: {
               type: Type.STRING,
               description:
-                'Stage 2: Updated Amharic post text in Ethiopic script with natural football tone and transliteration.',
+                'Stage 2: Updated natural everyday Ethiopian Amharic preserving line-by-line fidelity, direct 1st/2nd-person quotes, spaced names, and football transliterations.',
             },
             editorNote: {
               type: Type.STRING,

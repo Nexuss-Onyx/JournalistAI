@@ -1028,6 +1028,37 @@ export default function App() {
     };
   }, [inviteSession?.code]);
 
+  const getChannelSkipMessageIds = useCallback(
+    (channelId: string, channelHandle: string): number[] => {
+      const ids = new Set<number>();
+      for (const post of [...postsRef.current, ...pendingPostsRef.current]) {
+        if (post.channelId !== channelId) continue;
+        const alreadyTranslated = !post.rawPulled && Boolean(post.amharicText.trim());
+        if (
+          alreadyTranslated &&
+          typeof post.telegramMessageId === 'number' &&
+          Number.isFinite(post.telegramMessageId) &&
+          post.telegramMessageId >= 0
+        ) {
+          ids.add(Math.floor(post.telegramMessageId));
+        }
+      }
+      const cleanHandle = channelHandle.replace(/^@+/, '').trim().toLowerCase();
+      if (cleanHandle) {
+        const prefix = `tg-${cleanHandle}-`;
+        for (const delId of deletedPostIdsRef.current) {
+          if (!delId.startsWith(prefix)) continue;
+          const parsed = Number.parseInt(delId.slice(prefix.length), 10);
+          if (Number.isFinite(parsed) && parsed >= 0) {
+            ids.add(parsed);
+          }
+        }
+      }
+      return Array.from(ids).sort((a, b) => b - a).slice(0, 80);
+    },
+    []
+  );
+
   const applyPollPayload = useCallback(
     (data: TelegramPollResponse, options?: { cursorOverride?: IncomingPostCursor }): number => {
       if (data.aiWarning) {
@@ -1057,7 +1088,8 @@ export default function App() {
           stillTracked.handle,
           deletedPostIdsRef.current
         );
-        const effectiveCursor: IncomingPostCursor =
+        const skipIds = getChannelSkipMessageIds(stillTracked.id, stillTracked.handle);
+        const baseCursor: IncomingPostCursor =
           options?.cursorOverride ??
           (existingChannelPostsCount === 0 && !hasDeletedForChannel
             ? computeManualRefreshCursor({
@@ -1070,13 +1102,26 @@ export default function App() {
                 afterMessageId: stillTracked.baselineMessageId,
                 sinceMs: stillTracked.addedAt,
               });
+        const effectiveCursor: IncomingPostCursor =
+          skipIds.length > 0
+            ? {
+                ...baseCursor,
+                skipMessageIds: Array.from(
+                  new Set([...(baseCursor.skipMessageIds ?? []), ...skipIds])
+                ).slice(0, 80),
+              }
+            : baseCursor;
         let scopedIncoming = filterIncomingPostsSinceAdded(data.posts, effectiveCursor);
         if (
           scopedIncoming.length === 0 &&
           existingChannelPostsCount === 0 &&
           !hasDeletedForChannel
         ) {
-          scopedIncoming = [...data.posts].sort((a, b) => b.messageId - a.messageId).slice(0, 5);
+          const skipSet = new Set(effectiveCursor.skipMessageIds ?? []);
+          scopedIncoming = [...data.posts]
+            .filter((p) => !skipSet.has(p.messageId))
+            .sort((a, b) => b.messageId - a.messageId)
+            .slice(0, 5);
         }
 
         if (scopedIncoming.length > 0) {
@@ -1124,12 +1169,17 @@ export default function App() {
         ...pendingPostsRef.current,
       ].filter((p) => p.channelId === stillTracked.id);
 
-      const nextBaseline = computeNextChannelBaseline({
+      const computedBaseline = computeNextChannelBaseline({
         currentBaseline: stillTracked.baselineMessageId,
         latestMessageId: data.latestMessageId,
         channelPosts: channelPostsAfterMerge,
         fetchedPostsCount: data.posts.length,
       });
+      const nextBaseline =
+        typeof stillTracked.baselineMessageId === 'number' &&
+        typeof computedBaseline === 'number'
+          ? Math.max(stillTracked.baselineMessageId, computedBaseline)
+          : computedBaseline ?? stillTracked.baselineMessageId;
 
       const metadataChanged =
         Boolean(data.channelName && data.channelName !== stillTracked.name) ||
@@ -1155,7 +1205,7 @@ export default function App() {
       return addedCount;
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [handleGeminiStatusUpdate]
+    [handleGeminiStatusUpdate, getChannelSkipMessageIds]
   );
 
   const pollTelegramChannel = useCallback(
@@ -1184,7 +1234,10 @@ export default function App() {
         ? postsRef.current.filter((p) => p.channelId === targetChannel.id).length +
           pendingPostsRef.current.filter((p) => p.channelId === targetChannel.id).length
         : 0;
-      const effectiveCursor: IncomingPostCursor | undefined =
+      const skipIds = targetChannel
+        ? getChannelSkipMessageIds(targetChannel.id, targetChannel.handle)
+        : [];
+      const baseCursor: IncomingPostCursor | undefined =
         options?.cursorOverride !== undefined
           ? options.cursorOverride
           : targetChannel
@@ -1195,9 +1248,22 @@ export default function App() {
                 backfillCount: 5,
               })
             : undefined;
+      const effectiveCursor: IncomingPostCursor | undefined = baseCursor
+        ? skipIds.length > 0
+          ? {
+              ...baseCursor,
+              skipMessageIds: Array.from(
+                new Set([...(baseCursor.skipMessageIds ?? []), ...skipIds])
+              ).slice(0, 80),
+            }
+          : baseCursor
+        : skipIds.length > 0
+          ? { skipMessageIds: skipIds }
+          : undefined;
       const afterMessageIdVal = effectiveCursor?.afterMessageId;
       const sinceMsVal = effectiveCursor?.sinceMs;
       const backfillLimitVal = effectiveCursor?.backfillLimit;
+      const skipMessageIdsVal = effectiveCursor?.skipMessageIds;
 
       const queryParams = new URLSearchParams({ channel: clean });
       if (
@@ -1220,6 +1286,9 @@ export default function App() {
         backfillLimitVal > 0
       ) {
         queryParams.set('backfillLimit', String(backfillLimitVal));
+      }
+      if (Array.isArray(skipMessageIdsVal) && skipMessageIdsVal.length > 0) {
+        queryParams.set('skipMessageIds', skipMessageIdsVal.join(','));
       }
       if (forceRefresh) {
         queryParams.set('refresh', '1');
@@ -1264,7 +1333,7 @@ export default function App() {
       inFlightPollsRef.current.set(clean, task);
       return task;
     },
-    [applyPollPayload]
+    [applyPollPayload, getChannelSkipMessageIds]
   );
 
   const activeChannelKeys = useMemo(
@@ -2392,6 +2461,7 @@ export default function App() {
           afterMessageId: null,
           sinceMs: null,
           backfillLimit: null,
+          skipMessageIds: null,
         };
       }
       const channelPostsCount =
@@ -2403,11 +2473,13 @@ export default function App() {
         deletedPostIds: deletedPostIdsRef.current,
         backfillCount: 5,
       });
+      const skipMessageIds = getChannelSkipMessageIds(matched.id, matched.handle);
       return {
         channel: target,
         afterMessageId: cursor.afterMessageId ?? null,
         sinceMs: cursor.sinceMs ?? null,
         backfillLimit: cursor.backfillLimit ?? null,
+        skipMessageIds: skipMessageIds.length > 0 ? skipMessageIds : null,
       };
     });
     const cursorByChannel = new Map<string, IncomingPostCursor>(
@@ -2417,6 +2489,7 @@ export default function App() {
           afterMessageId: entry.afterMessageId,
           sinceMs: entry.sinceMs,
           backfillLimit: entry.backfillLimit,
+          skipMessageIds: entry.skipMessageIds,
         },
       ])
     );
@@ -2550,6 +2623,7 @@ export default function App() {
     telegramStatus.connected,
     applyPollPayload,
     pollTelegramChannel,
+    getChannelSkipMessageIds,
     handleGeminiStatusUpdate,
     fetchSessionStatus,
     showTransientChannelNotice,
