@@ -11,6 +11,8 @@ export interface MediaItem {
   url: string;
   type: 'image' | 'video';
   alt?: string;
+  albumId?: string;
+  mediaGroupId?: string;
 }
 
 export interface AdjustmentComment {
