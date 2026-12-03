@@ -7,8 +7,7 @@ coverage/
 .env*
 !.env.example
 .aistudio/
-.data/
-.playwright-cli/
-public/
 Public/
-
+public/
+.playwright-cli/
+.data/

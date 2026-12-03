@@ -105,5 +105,37 @@ test('processPulledPostsWithBudget passes captionless media posts and omits exce
   assert.equal(out[1].id, 'tg-durov-302');
   assert.equal(out[1].processed, true);
   assert.equal(out[1].text, 'AMH:Translate me');
+  assert.equal(out[1].originalText, 'Translate me');
+});
+
+test('processPulledPostsWithBudget skips rejected ad posts without halting subsequent valid posts and preserves englishText', async () => {
+  const input = [
+    makePost(401, 'Rainbet Non-KYC Crypto Casino #1'),
+    makePost(402, 'Самуэль Лакхерст: Манчестер Юнайтед ищет директора.'),
+  ];
+
+  const out = await processPulledPostsWithBudget(
+    input,
+    async (text) => {
+      if (text.includes('Rainbet')) {
+        return { amharicText: null, rejected: true, rejectReason: 'Pure ad' };
+      }
+      return {
+        amharicText: 'ሳሙኤል ላክኸርስት፡ ማንቸስተር ዩናይትድ አዲስ ዳይሬክተር እየፈለገ ነው።',
+        englishText: 'Samuel Luckhurst: Manchester United are searching for a director.',
+        isEnglishSource: false,
+      };
+    },
+    { maxPosts: 5, maxTranslateCount: 5, concurrency: 1 }
+  );
+
+  assert.equal(out.length, 1);
+  assert.equal(out[0].id, 'tg-durov-402');
+  assert.equal(out[0].originalText, 'Самуэль Лакхерст: Манчестер Юнайтед ищет директора.');
+  assert.equal(
+    out[0].englishText,
+    'Samuel Luckhurst: Manchester United are searching for a director.'
+  );
+  assert.equal(out[0].isEnglishSource, false);
 });
 

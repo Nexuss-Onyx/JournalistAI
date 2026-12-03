@@ -688,7 +688,7 @@ export function ProfileView({
                   </p>
                   {geminiWarning.totalKeys > 0 && (
                     <span className="text-[11px] font-mono text-neutral-500">
-                      RPM {geminiWarning.currentRpmUsed ?? 0}/{geminiWarning.currentRpmCapacity ?? geminiWarning.totalKeys * 15} · RPD {geminiWarning.dailyRequestsUsed ?? 0}/{geminiWarning.dailyRequestsCapacity ?? geminiWarning.totalKeys * 500}
+                      RPM {geminiWarning.currentRpmUsed ?? 0}/{geminiWarning.currentRpmCapacity ?? geminiWarning.totalKeys * 15} · TPM {Math.round((geminiWarning.currentTpmUsed ?? 0) / 1000)}K/{Math.round((geminiWarning.currentTpmCapacity ?? geminiWarning.totalKeys * 250_000) / 1000)}K · RPD {geminiWarning.dailyRequestsUsed ?? 0}/{geminiWarning.dailyRequestsCapacity ?? geminiWarning.totalKeys * 500}
                     </span>
                   )}
                 </div>

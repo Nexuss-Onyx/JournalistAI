@@ -5,8 +5,10 @@ import {
   buildTranslationSystemInstruction,
   computeLengthGuidance,
   createBoundedTranslationCache,
+  isPureAdOrEmptyPost,
   loadEditorialPrompts,
   sanitizeProcessedAmharic,
+  stripUnrelatedBottomAds,
 } from './prompts';
 
 test('loadEditorialPrompts reads system-prompt.md and translation-transliteration.md from prompts/', () => {
@@ -35,13 +37,50 @@ test('computeLengthGuidance scales tier and preserves line count guidance', () =
   assert.match(computeLengthGuidance('Line 1\nLine 2\nLine 3').guidance, /Preserve all 3 source lines/);
 });
 
-test('sanitizeProcessedAmharic eliminates forbidden calques, stray fences, and glued/stuttered names', () => {
+test('sanitizeProcessedAmharic eliminates forbidden calques, stray fences, mixed scripts, and wrong names/coach words', () => {
   const dirty =
     '```text\nማურিসিዮፖቼቲኖ እና ፋብሪዝዮ ፓብሪዝዮ ሮማኖ በየአሸናፊዎች ውድድር ላይ ተገናኙ። መተየብ ትግበራ ራስገዝ\n```';
   const clean = sanitizeProcessedAmharic(dirty);
   assert.equal(
     clean,
     'ማውሪሲዮ ፖቼቲኖ እና ፋብሪዝዮ ሮማኖ በቻምፕየንስ ሊግ ላይ ተገናኙ።'
+  );
+
+  const mixedScript =
+    'ሳሙኤል ላክበርስት እና ჯේሰን ዊልኮክስ ከዋና አሰልቺ ጋር ተነጋገሩ። (በክረምት ምትክ በምንጩ መሰረት)\n💧 Rainbet.com Non-KYC crypto casino @rainbetcom';
+  const sanitized = sanitizeProcessedAmharic(mixedScript);
+  assert.equal(
+    sanitized,
+    'ሳሙኤል ላክኸርስት እና ጄሰን ዊልኮክስ ከዋና አሰልጣኝ ጋር ተነጋገሩ።'
+  );
+  assert.equal(/[\u10A0-\u10FF\u0980-\u09FF\u0370-\u03FF\u0600-\u06FF\u0400-\u04FF]/.test(sanitized), false);
+});
+
+test('stripUnrelatedBottomAds removes betting/casino sponsor lines and keeps real news', () => {
+  const input = [
+    '🚨 Breaking: Manchester United are searching for a new sporting director.',
+    'Jason Wilcox left on Tuesday.',
+    '💧 Rainbet.com #1 Non-KYC Crypto Casino & Sportsbook @rainbetcom',
+    'Show less',
+  ].join('\n');
+  assert.equal(
+    stripUnrelatedBottomAds(input),
+    '🚨 Breaking: Manchester United are searching for a new sporting director.\nJason Wilcox left on Tuesday.'
+  );
+});
+
+test('isPureAdOrEmptyPost rejects empty posts and pure casino/betting promos while keeping news posts', () => {
+  assert.equal(isPureAdOrEmptyPost('', 0), true);
+  assert.equal(isPureAdOrEmptyPost('   \n  ', 0), true);
+  assert.equal(isPureAdOrEmptyPost('', 1), false);
+  assert.equal(
+    isPureAdOrEmptyPost('💧 Rainbet.com #1 Non-KYC Crypto Casino & Sportsbook @rainbetcom'),
+    true
+  );
+  assert.equal(isPureAdOrEmptyPost('@pfunited\n0\n0\n0', 0), true);
+  assert.equal(
+    isPureAdOrEmptyPost('Fabrizio Romano: Pochettino will be involved in transfer targets.'),
+    false
   );
 });
 

@@ -1639,6 +1639,8 @@ export default function App() {
     const draftToSave: DraftPost = {
       id: currentDraft.editingDraftId ?? `draft-${Date.now()}`,
       sourceText: currentDraft.sourceText.trim(),
+      englishText: currentDraft.englishText?.trim() || undefined,
+      isEnglishSource: currentDraft.isEnglishSource,
       amharicText: currentDraft.amharicText.trim(),
       sourceName: currentDraft.sourceName.trim() || ownerProfile.name || 'Telegram User',
       sourceHandle: normalizedHandle,
@@ -1662,6 +1664,8 @@ export default function App() {
       ownerProfile.username || (ownerProfile.phone ? ownerProfile.phone : '@telegram');
     const newPost = createTranslatedPost({
       sourceText: currentDraft.sourceText.trim() || amharicBody,
+      englishText: currentDraft.englishText?.trim() || undefined,
+      isEnglishSource: currentDraft.isEnglishSource,
       amharicText: amharicBody,
       sourceName: currentDraft.sourceName.trim() || ownerProfile.name || 'Telegram User',
       sourceHandle: currentDraft.sourceHandle.trim() || fallbackHandle,
@@ -1685,6 +1689,8 @@ export default function App() {
     setComposerDraft({
       editingDraftId: target.id,
       sourceText: target.sourceText,
+      englishText: target.englishText,
+      isEnglishSource: target.isEnglishSource,
       amharicText: target.amharicText,
       sourceName: target.sourceName,
       sourceHandle: target.sourceHandle,

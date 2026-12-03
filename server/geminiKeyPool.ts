@@ -24,6 +24,8 @@ export interface GeminiPoolStatus {
   tpmLimit: number;
   currentRpmUsed: number;
   currentRpmCapacity: number;
+  currentTpmUsed: number;
+  currentTpmCapacity: number;
   dailyRequestsUsed: number;
   dailyRequestsCapacity: number;
   lastErrorCode: number | null;
@@ -118,6 +120,18 @@ export function classifyGeminiError(err: unknown): GeminiErrorClassification {
   };
 }
 
+export function isThinkingUnsupportedError(err: unknown): boolean {
+  const classified = classifyGeminiError(err);
+  if (classified.isRateLimit || classified.isAuthOrKeyError) return false;
+  const isBadRequest = classified.statusCode === 400 || classified.statusCode === null;
+  return (
+    isBadRequest &&
+    /thinking(?:_?config|_?level|_?budget)?|thought\s*budget|not\s+supported.*thinking|unsupported.*thinking/i.test(
+      classified.message
+    )
+  );
+}
+
 export interface ExecuteWithFallbackResult<T> {
   ok: boolean;
   value?: T;
@@ -144,6 +158,7 @@ export class GeminiKeyPool {
   private keys: string[] = [];
   private cooldownUntilByKey = new Map<string, number>();
   private requestTimestampsByKey = new Map<string, number[]>();
+  private tokenWindowByKey = new Map<string, Array<{ ts: number; tokens: number }>>();
   private dailyCountByKey = new Map<string, { dayKey: string; count: number }>();
 
   private paused = false;
@@ -194,8 +209,23 @@ export class GeminiKeyPool {
     return pruned;
   }
 
+  private pruneTpmWindow(key: string, now: number): Array<{ ts: number; tokens: number }> {
+    const existing = this.tokenWindowByKey.get(key);
+    if (!existing || existing.length === 0) return [];
+    const cutoff = now - 60_000;
+    const pruned = existing.filter((entry) => entry.ts > cutoff && entry.ts <= now + 1000);
+    if (pruned.length !== existing.length) {
+      this.tokenWindowByKey.set(key, pruned);
+    }
+    return pruned;
+  }
+
   private getKeyRpmUsed(key: string, now: number): number {
     return this.pruneRpmWindow(key, now).length;
+  }
+
+  private getKeyTpmUsed(key: string, now: number): number {
+    return this.pruneTpmWindow(key, now).reduce((sum, entry) => sum + entry.tokens, 0);
   }
 
   private getNextRpmSlotWaitMs(key: string, now: number): number {
@@ -203,6 +233,20 @@ export class GeminiKeyPool {
     if (windowTs.length < this.rpmLimit) return 0;
     const oldest = windowTs[0];
     return Math.max(0, oldest + 60_000 - now);
+  }
+
+  private getNextTpmSlotWaitMs(key: string, now: number, neededTokens = 1): number {
+    const entries = this.pruneTpmWindow(key, now);
+    let total = entries.reduce((sum, e) => sum + e.tokens, 0);
+    if (total + neededTokens <= this.tpmLimit) return 0;
+    for (const entry of entries) {
+      total -= entry.tokens;
+      if (total + neededTokens <= this.tpmLimit) {
+        return Math.max(0, entry.ts + 60_000 - now);
+      }
+    }
+    const oldest = entries[0];
+    return oldest ? Math.max(0, oldest.ts + 60_000 - now) : 0;
   }
 
   private getKeyDailyCount(key: string, now: number): number {
@@ -214,18 +258,31 @@ export class GeminiKeyPool {
     return entry.count;
   }
 
-  private recordKeyRequest(key: string, now: number): void {
+  private recordKeyRequest(key: string, now: number, count = 1): void {
+    const units = Math.max(0, Math.floor(count));
+    if (units === 0) return;
+
     const pruned = this.pruneRpmWindow(key, now);
-    pruned.push(now);
+    for (let i = 0; i < units; i += 1) {
+      pruned.push(now);
+    }
     this.requestTimestampsByKey.set(key, pruned);
 
     const dayKey = this.getUtcDayKey(now);
     const prev = this.dailyCountByKey.get(key);
     if (!prev || prev.dayKey !== dayKey) {
-      this.dailyCountByKey.set(key, { dayKey, count: 1 });
+      this.dailyCountByKey.set(key, { dayKey, count: units });
     } else {
-      this.dailyCountByKey.set(key, { dayKey, count: prev.count + 1 });
+      this.dailyCountByKey.set(key, { dayKey, count: prev.count + units });
     }
+  }
+
+  private recordKeyTokens(key: string, now: number, tokens: number): void {
+    const cleanTokens = Number.isFinite(tokens) && tokens > 0 ? Math.floor(tokens) : 0;
+    if (cleanTokens <= 0) return;
+    const pruned = this.pruneTpmWindow(key, now);
+    pruned.push({ ts: now, tokens: cleanTokens });
+    this.tokenWindowByKey.set(key, pruned);
   }
 
   syncKeys(nextKeys: string[]): void {
@@ -294,13 +351,16 @@ export class GeminiKeyPool {
     const now = this.nowFn();
     let exhaustedKeys = 0;
     let currentRpmUsed = 0;
+    let currentTpmUsed = 0;
     let dailyRequestsUsed = 0;
 
     for (const key of this.keys) {
       const until = this.cooldownUntilByKey.get(key) ?? 0;
       const dailyUsed = this.getKeyDailyCount(key, now);
       const rpmUsed = this.getKeyRpmUsed(key, now);
+      const tpmUsed = this.getKeyTpmUsed(key, now);
       currentRpmUsed += rpmUsed;
+      currentTpmUsed += tpmUsed;
       dailyRequestsUsed += dailyUsed;
 
       if (until > now || dailyUsed >= this.rpdLimit) {
@@ -329,6 +389,8 @@ export class GeminiKeyPool {
       tpmLimit: this.tpmLimit,
       currentRpmUsed,
       currentRpmCapacity: totalKeys * this.rpmLimit,
+      currentTpmUsed,
+      currentTpmCapacity: totalKeys * this.tpmLimit,
       dailyRequestsUsed,
       dailyRequestsCapacity: totalKeys * this.rpdLimit,
       lastErrorCode: this.lastErrorCode,
@@ -339,10 +401,15 @@ export class GeminiKeyPool {
   }
 
   async executeWithFallback<T>(
-    operation: (apiKey: string, keyIndex: number) => Promise<T>,
-    options: { allowProbe?: boolean } = {}
+    operation: (
+      apiKey: string,
+      keyIndex: number,
+      reportUsage: (usage: { tokens?: number; extraRequests?: number }) => void
+    ) => Promise<T>,
+    options: { allowProbe?: boolean; estimatedTokens?: number } = {}
   ): Promise<ExecuteWithFallbackResult<T>> {
     const now = this.nowFn();
+    const estimatedTokens = Math.max(0, Math.floor(options.estimatedTokens ?? 0));
 
     if (this.keys.length === 0) {
       return {
@@ -371,8 +438,9 @@ export class GeminiKeyPool {
     }
 
     const classifyCandidates = (currentNow: number) => {
-      const ready: Array<{ key: string; index: number; rpmUsed: number }> = [];
-      const rpmFull: Array<{ key: string; index: number; waitMs: number }> = [];
+      const ready: Array<{ key: string; index: number; rpmUsed: number; tpmUsed: number }> = [];
+      const rpmFull: Array<{ key: string; index: number; waitMs: number; reason: 'rpm' | 'tpm' }> =
+        [];
       const cooling: Array<{ key: string; index: number; until: number }> = [];
       const dailyExhausted: Array<{ key: string; index: number }> = [];
 
@@ -387,19 +455,26 @@ export class GeminiKeyPool {
           return;
         }
         const rpmUsed = this.getKeyRpmUsed(key, currentNow);
-        if (rpmUsed >= this.rpmLimit) {
+        const tpmUsed = this.getKeyTpmUsed(key, currentNow);
+        const tpmOver = tpmUsed >= this.tpmLimit || tpmUsed + estimatedTokens > this.tpmLimit;
+        if (rpmUsed >= this.rpmLimit || tpmOver) {
+          const rpmWait = rpmUsed >= this.rpmLimit ? this.getNextRpmSlotWaitMs(key, currentNow) : 0;
+          const tpmWait = tpmOver
+            ? this.getNextTpmSlotWaitMs(key, currentNow, Math.max(1, estimatedTokens))
+            : 0;
           rpmFull.push({
             key,
             index,
-            waitMs: this.getNextRpmSlotWaitMs(key, currentNow),
+            waitMs: Math.max(rpmWait, tpmWait),
+            reason: tpmOver && tpmWait >= rpmWait ? 'tpm' : 'rpm',
           });
           return;
         }
-        ready.push({ key, index, rpmUsed });
+        ready.push({ key, index, rpmUsed, tpmUsed });
       });
 
-      // Prefer keys with lowest recent RPM usage to balance load across keys evenly
-      ready.sort((a, b) => a.rpmUsed - b.rpmUsed || a.index - b.index);
+      // Prefer keys with lowest recent RPM/TPM usage to balance load across keys evenly
+      ready.sort((a, b) => a.rpmUsed - b.rpmUsed || a.tpmUsed - b.tpmUsed || a.index - b.index);
       rpmFull.sort((a, b) => a.waitMs - b.waitMs || a.index - b.index);
       cooling.sort((a, b) => a.until - b.until || a.index - b.index);
 
@@ -440,10 +515,14 @@ export class GeminiKeyPool {
 
     if (ready.length === 0 && rpmFull.length > 0) {
       const waitSeconds = Math.max(1, Math.ceil(rpmFull[0].waitMs / 1000));
+      const limitLabel =
+        rpmFull[0].reason === 'tpm'
+          ? `TPM limit (${this.tpmLimit.toLocaleString()} tokens/min per key)`
+          : `RPM limit (${this.rpmLimit} req/min per key)`;
       return {
         ok: false,
         rateLimited: true,
-        error: `RPM limit (${this.rpmLimit} req/min per key) reached for ${GEMINI_TEXT_MODEL}; pacing requests cleanly (${waitSeconds}s).`,
+        error: `${limitLabel} reached for ${GEMINI_TEXT_MODEL}; pacing requests cleanly (${waitSeconds}s).`,
         statusCode: 429,
         status: this.getStatus(),
       };
@@ -497,14 +576,26 @@ export class GeminiKeyPool {
           sawRateLimit = true;
           break;
         }
-        if (this.getKeyRpmUsed(candidate.key, attemptNow) >= this.rpmLimit) {
+        if (
+          this.getKeyRpmUsed(candidate.key, attemptNow) >= this.rpmLimit ||
+          this.getKeyTpmUsed(candidate.key, attemptNow) >= this.tpmLimit
+        ) {
           break;
         }
 
-        this.recordKeyRequest(candidate.key, attemptNow);
+        this.recordKeyRequest(candidate.key, attemptNow, 1);
+        const reportUsage = (usage: { tokens?: number; extraRequests?: number }) => {
+          const usageNow = this.nowFn();
+          if (typeof usage.extraRequests === 'number' && usage.extraRequests > 0) {
+            this.recordKeyRequest(candidate.key, usageNow, usage.extraRequests);
+          }
+          if (typeof usage.tokens === 'number' && usage.tokens > 0) {
+            this.recordKeyTokens(candidate.key, usageNow, usage.tokens);
+          }
+        };
 
         try {
-          const value = await operation(candidate.key, candidate.index);
+          const value = await operation(candidate.key, candidate.index, reportUsage);
           this.cooldownUntilByKey.delete(candidate.key);
           this.allKeysFailed = false;
           this.lastErrorCode = null;

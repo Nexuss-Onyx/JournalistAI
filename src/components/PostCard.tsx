@@ -12,6 +12,12 @@ import {
   Sparkles,
 } from 'lucide-react';
 import type { NewsPost } from '../types';
+import {
+  getAvailablePostLanguages,
+  getNextPostLanguage,
+  resolvePostDisplayContent,
+  type PostDisplayLanguage,
+} from '../utils/feedLogic';
 import { ChannelAvatar } from './BrandMark';
 import { MediaAlbumGrid } from './MediaAlbumGrid';
 import { PostContextMenu } from './PostContextMenu';
@@ -44,7 +50,7 @@ export function PostCard({
   onSendPostToChannel,
 }: PostCardProps) {
   const [expanded, setExpanded] = useState(false);
-  const [showOriginal, setShowOriginal] = useState(false);
+  const [displayLanguage, setDisplayLanguage] = useState<PostDisplayLanguage>('amharic');
   const [contextCoords, setContextCoords] = useState<{ x: number; y: number } | null>(null);
   const cardRef = useRef<HTMLElement>(null);
   const longPressTimerRef = useRef<number | null>(null);
@@ -87,15 +93,23 @@ export function PostCard({
     };
   }, []);
 
-  const isRawOriginalOnly = Boolean(post.rawPulled && !post.amharicText.trim());
-  const hasOriginalSource = Boolean(!isRawOriginalOnly && post.originalText.trim());
-  const displayBody = isRawOriginalOnly ? post.originalText : post.amharicText;
+  const availableLanguages = getAvailablePostLanguages(post);
+  const canSwitchLanguage = availableLanguages.length > 1;
+  const resolvedDisplay = resolvePostDisplayContent(post, displayLanguage);
+  const nextLanguage = getNextPostLanguage(resolvedDisplay.language, availableLanguages);
+  const nextDisplayMeta = resolvePostDisplayContent(post, nextLanguage);
+  const displayBody = resolvedDisplay.text;
   const isLong = displayBody.length > 195;
   const visibleBody =
     isLong && !expanded
       ? `${displayBody.slice(0, 195).trimEnd()}...`
       : displayBody;
   const reactions = post.reactions ?? [];
+
+  function handleCycleLanguage() {
+    if (!canSwitchLanguage) return;
+    setDisplayLanguage((prev) => getNextPostLanguage(prev, availableLanguages));
+  }
 
   function openMenuAt(x: number, y: number) {
     setContextCoords({ x, y });
@@ -174,21 +188,27 @@ export function PostCard({
               )}
             </div>
 
-            <div className="flex items-center shrink-0 relative">
-              {hasOriginalSource && (
+            <div className="flex items-center gap-0.5 shrink-0 relative">
+              {canSwitchLanguage && (
                 <button
                   type="button"
-                  onClick={() => setShowOriginal((prev) => !prev)}
-                  aria-label={showOriginal ? 'Hide original English text' : 'Show original English text'}
-                  aria-pressed={showOriginal}
-                  title="Toggle original source"
-                  className={`w-8 h-8 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
-                    showOriginal
-                      ? 'bg-neutral-900 text-white dark:bg-white dark:text-black'
-                      : 'text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-900 hover:text-neutral-900 dark:hover:text-neutral-100'
+                  data-testid={`post-lang-switch-${post.id}`}
+                  onClick={handleCycleLanguage}
+                  aria-label={`Viewing ${resolvedDisplay.fullLabel}. Switch to ${nextDisplayMeta.fullLabel}`}
+                  aria-pressed={resolvedDisplay.language !== 'amharic'}
+                  title={`Viewing ${resolvedDisplay.fullLabel} · Click for ${nextDisplayMeta.fullLabel}`}
+                  className={`h-8 rounded-full flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                    resolvedDisplay.language !== 'amharic'
+                      ? 'px-2.5 bg-neutral-900 text-white dark:bg-white dark:text-black'
+                      : 'w-8 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-900 hover:text-neutral-900 dark:hover:text-neutral-100'
                   }`}
                 >
-                  <Languages className="w-3.5 h-3.5" />
+                  <Languages className="w-3.5 h-3.5 shrink-0" />
+                  {resolvedDisplay.language !== 'amharic' && (
+                    <span className="text-[10px] font-mono font-semibold tracking-tight">
+                      {resolvedDisplay.shortLabel}
+                    </span>
+                  )}
                 </button>
               )}
 
@@ -216,13 +236,17 @@ export function PostCard({
             </div>
           )}
 
-          {/* Main post text (original pulled text or translated Amharic) */}
+          {/* Main post text (cycles Amharic -> English -> Original for non-English, or Amharic <-> Original for English) */}
           {displayBody && (
             <div className="mt-1">
               <p
-                lang={isRawOriginalOnly ? undefined : 'am'}
+                lang={resolvedDisplay.langAttr}
+                data-testid={`post-body-${post.id}`}
+                data-language={resolvedDisplay.language}
                 className={`${
-                  isRawOriginalOnly ? '' : 'font-[family-name:var(--font-ethiopic)]'
+                  resolvedDisplay.language === 'amharic'
+                    ? 'font-[family-name:var(--font-ethiopic)]'
+                    : ''
                 } text-[15px] leading-[1.6] text-neutral-950 dark:text-neutral-100 whitespace-pre-line break-words max-w-[76ch]`}
               >
                 {visibleBody}
@@ -236,19 +260,6 @@ export function PostCard({
                   {expanded ? 'Show less' : 'Show more'}
                 </button>
               )}
-            </div>
-          )}
-
-          {/* Original Source Toggle Block */}
-          {showOriginal && hasOriginalSource && (
-            <div className="mt-2.5 p-3 rounded-xl bg-neutral-100 dark:bg-neutral-900/90 border border-neutral-200 dark:border-neutral-800">
-              <div className="flex items-center gap-1.5 text-[11px] font-medium text-neutral-500 dark:text-neutral-400 mb-1">
-                <Languages className="w-3 h-3" />
-                <span>Original</span>
-              </div>
-              <p className="text-xs leading-relaxed text-neutral-700 dark:text-neutral-300">
-                {post.originalText}
-              </p>
             </div>
           )}
 
@@ -411,8 +422,9 @@ export function PostCard({
             : null
         }
         readOnly={readOnly}
-        hasOriginalSource={hasOriginalSource}
-        showOriginal={showOriginal}
+        hasOriginalSource={canSwitchLanguage}
+        showOriginal={resolvedDisplay.language !== 'amharic'}
+        switchLanguageLabel={`Switch to ${nextDisplayMeta.fullLabel}`}
         canInstructAi={!readOnly}
         canSendToDraft={!readOnly && Boolean(onSendPostToDraft)}
         canSendToChannel={!readOnly && Boolean(onSendPostToChannel)}
@@ -423,7 +435,7 @@ export function PostCard({
         onInstructAi={() => onOpenComments(post.id)}
         onSendToDraft={onSendPostToDraft ? () => onSendPostToDraft(post) : undefined}
         onSendToChannel={onSendPostToChannel ? () => onSendPostToChannel(post) : undefined}
-        onToggleOriginal={() => setShowOriginal((prev) => !prev)}
+        onToggleOriginal={handleCycleLanguage}
       />
     </article>
   );

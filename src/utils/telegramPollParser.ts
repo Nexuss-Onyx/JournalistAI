@@ -428,6 +428,12 @@ export function pulledPostToNewsPost(
 ): NewsPost {
   const isProcessed = Boolean(pulled.processed || pulled.processedText?.trim());
   const processedBody = isProcessed ? (pulled.processedText ?? pulled.text).trim() : '';
+  const preservedOriginal =
+    pulled.originalText !== undefined
+      ? pulled.originalText.trim()
+      : isProcessed
+        ? ''
+        : pulled.text.trim();
 
   return {
     id: pulled.id,
@@ -438,7 +444,9 @@ export function pulledPostToNewsPost(
     forwardedFrom: pulled.forwardedFrom,
     timestamp: pulled.postedAtMs ? formatRelativeTimeLabel(pulled.postedAtMs, now) : pulled.timestamp,
     amharicText: processedBody,
-    originalText: isProcessed ? '' : pulled.text,
+    englishText: pulled.englishText?.trim() || undefined,
+    isEnglishSource: pulled.isEnglishSource,
+    originalText: preservedOriginal,
     mediaItems: pulled.mediaItems.length > 0 ? pulled.mediaItems : undefined,
     upCount: 0,
     downCount: 0,
@@ -529,13 +537,22 @@ export function applyPolledMessages(params: {
     const mediaChanged = !areMediaListsEqual(base.mediaItems, item.mediaItems);
 
     if (needsUpgradeFromRaw || rawTextChanged || mediaChanged) {
+      const nextOriginal =
+        item.originalText !== undefined
+          ? item.originalText.trim()
+          : hasProcessedText
+            ? ''
+            : item.text;
       updatedInPlaceById.set(item.id, {
         ...base,
         sourceName: item.channelName,
         verified: item.verified,
         forwardedFrom: item.forwardedFrom ?? base.forwardedFrom,
         amharicText: hasProcessedText ? nextProcessedBody : base.amharicText,
-        originalText: hasProcessedText ? '' : item.text,
+        englishText: item.englishText?.trim() || base.englishText,
+        isEnglishSource:
+          item.isEnglishSource !== undefined ? item.isEnglishSource : base.isEnglishSource,
+        originalText: nextOriginal,
         rawPulled: hasProcessedText ? false : base.rawPulled,
         mediaItems: item.mediaItems.length > 0 ? item.mediaItems : base.mediaItems,
         timestamp: item.postedAtMs

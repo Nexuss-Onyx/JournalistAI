@@ -9,12 +9,15 @@ import {
   computeFeedMetrics,
   createTranslatedPost,
   filterPosts,
+  getAvailablePostLanguages,
+  getNextPostLanguage,
   getPostCopyText,
   markPostViewed,
   parseMultipleTelegramChannelInputs,
   parseTelegramChannelInput,
   removeDraft,
   removePostById,
+  resolvePostDisplayContent,
   toggleBookmark,
   togglePostReaction,
   toggleVote,
@@ -351,5 +354,44 @@ https://t.me/United_Arabic_1
     assert.equal(mixed[2].handle, '@tg_mufc');
   }
 });
+
+test('non-English posts cycle amharic -> english -> original -> amharic while English posts toggle amharic <-> original', () => {
+  const nonEnglishPost = createTranslatedPost({
+    sourceText: 'Самуэль Лакхерст: Юнайтед ищет нового директора.',
+    englishText: 'Samuel Luckhurst: United are looking for a new director.',
+    isEnglishSource: false,
+    amharicText: 'ሳሙኤል ላክኸርስት፡ ዩናይትድ አዲስ ዳይሬክተር እየፈለገ ነው።',
+  });
+
+  const nonEngAvailable = getAvailablePostLanguages(nonEnglishPost);
+  assert.deepEqual(nonEngAvailable, ['amharic', 'english', 'original']);
+  assert.equal(getNextPostLanguage('amharic', nonEngAvailable), 'english');
+  assert.equal(getNextPostLanguage('english', nonEngAvailable), 'original');
+  assert.equal(getNextPostLanguage('original', nonEngAvailable), 'amharic');
+
+  assert.equal(resolvePostDisplayContent(nonEnglishPost, 'amharic').shortLabel, 'AM');
+  assert.equal(
+    resolvePostDisplayContent(nonEnglishPost, 'english').text,
+    'Samuel Luckhurst: United are looking for a new director.'
+  );
+  assert.equal(
+    resolvePostDisplayContent(nonEnglishPost, 'original').text,
+    'Самуэль Лакхерст: Юнайтед ищет нового директора.'
+  );
+
+  const englishSourcePost = createTranslatedPost({
+    sourceText: 'Samuel Luckhurst: United are looking for a new director.',
+    englishText: 'Samuel Luckhurst: United are looking for a new director.',
+    isEnglishSource: true,
+    amharicText: 'ሳሙኤል ላክኸርስት፡ ዩናይትድ አዲስ ዳይሬክተር እየፈለገ ነው።',
+  });
+
+  const engAvailable = getAvailablePostLanguages(englishSourcePost);
+  assert.deepEqual(engAvailable, ['amharic', 'original']);
+  assert.equal(getNextPostLanguage('amharic', engAvailable), 'original');
+  assert.equal(getNextPostLanguage('original', engAvailable), 'amharic');
+  assert.equal(resolvePostDisplayContent(englishSourcePost, 'original').shortLabel, 'EN');
+});
+
 
 

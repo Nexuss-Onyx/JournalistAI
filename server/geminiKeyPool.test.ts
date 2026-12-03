@@ -5,6 +5,7 @@ import {
   GEMINI_MODEL_LIMITS,
   GEMINI_TEXT_MODEL,
   GeminiKeyPool,
+  isThinkingUnsupportedError,
   parseGeminiApiKeys,
 } from './geminiKeyPool';
 
@@ -41,6 +42,19 @@ test('classifyGeminiError recognizes 429 RESOURCE_EXHAUSTED, auth errors, and tr
 
   const err503 = Object.assign(new Error('Model experiencing high demand'), { status: 503 });
   assert.equal(classifyGeminiError(err503).isTransient, true);
+});
+
+test('isThinkingUnsupportedError distinguishes 400 thinkingConfig errors from auth and rate-limit errors', () => {
+  const unsupported = Object.assign(new Error('Invalid argument: thinkingLevel is not supported'), {
+    status: 400,
+  });
+  assert.equal(isThinkingUnsupportedError(unsupported), true);
+
+  const rateLimit = Object.assign(new Error('429 RESOURCE_EXHAUSTED'), { status: 429 });
+  assert.equal(isThinkingUnsupportedError(rateLimit), false);
+
+  const authErr = Object.assign(new Error('API_KEY_INVALID'), { status: 400 });
+  assert.equal(isThinkingUnsupportedError(authErr), false);
 });
 
 test('GeminiKeyPool falls back to next key on 429 without pausing operations', async () => {
@@ -206,4 +220,45 @@ test('GeminiKeyPool manual pauseOperations and resumeOperations toggle state cle
   assert.equal(okRes.ok, true);
   assert.equal(okRes.value, 'running');
 });
+
+test('GeminiKeyPool enforces per-key TPM ceiling and counts multi-turn extraRequests & tokens accurately', async () => {
+  let fakeNow = Date.parse('2026-12-03T12:00:00.000Z');
+  const pool = new GeminiKeyPool(['key-1'], {
+    nowFn: () => fakeNow,
+    rpmLimit: 15,
+    tpmLimit: 1000,
+    rpdLimit: 500,
+    maxRpmWaitMs: 0,
+  });
+
+  // Single operation reporting 1 extraRequest (2 turns total) and 1000 tokens consumes 2 RPM/RPD and saturates TPM
+  const first = await pool.executeWithFallback(async (_apiKey, _idx, reportUsage) => {
+    reportUsage({ tokens: 600, extraRequests: 0 });
+    reportUsage({ tokens: 400, extraRequests: 1 });
+    return 'done';
+  });
+
+  assert.equal(first.ok, true);
+  assert.equal(first.status.currentRpmUsed, 2);
+  assert.equal(first.status.dailyRequestsUsed, 2);
+  assert.equal(first.status.currentTpmUsed, 1000);
+  assert.equal(first.status.currentTpmCapacity, 1000);
+
+  let hitUpstream = false;
+  const tpmBlocked = await pool.executeWithFallback(async () => {
+    hitUpstream = true;
+    return 'should-block';
+  });
+  assert.equal(tpmBlocked.ok, false);
+  assert.equal(tpmBlocked.rateLimited, true);
+  assert.equal(hitUpstream, false);
+  assert.match(tpmBlocked.error ?? '', /TPM limit/);
+
+  // Advance 61s -> TPM window clears cleanly
+  fakeNow += 61_000;
+  const recovered = await pool.executeWithFallback(async () => 'ok-after-window');
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.value, 'ok-after-window');
+});
+
 

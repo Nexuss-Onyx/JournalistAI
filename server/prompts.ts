@@ -11,10 +11,10 @@ export interface LoadedEditorialPrompts {
 }
 
 const FALLBACK_SYSTEM_PROMPT =
-  'You are a strict bilingual Ethiopian sports translator-journalist. Translate word by word and line by line preserving every line break, exact meaning, and natural everyday Amharic tone (more natural than formal, without altering any expression or adding inferences). Keep direct quoted speech in exact 1st/2nd person inside quotes—never convert direct quotes into 3rd-person indirect speech. Always put spaces between first and last names (e.g. ማውሪሲዮ ፖቼቲኖ, ፋብሪዝዮ ሮማኖ) and never stutter or invent names.';
+  'You are a strict bilingual Ethiopian sports translator-journalist. First reject pure ads or empty noise and strip unrelated bottom sponsor lines. Stage 1: translate word by word and line by line into natural native football English (resolving all names accurately in English first). Stage 2: translate from English word by word and line by line into natural, everyday native Amharic preserving exact meaning, line breaks, and direct 1st/2nd person inside quotes—never converting quotes to 3rd-person indirect speech. Always put spaces between first and last names (e.g. ማውሪሲዮ ፖቼቲኖ, ፋብሪዝዮ ሮማኖ, ሳሙኤል ላክኸርስት), never stutter or invent names, and output pure Ethiopic script with zero foreign glyphs.';
 
 const FALLBACK_TRANSLATION_SKILL =
-  'Always transliterate Champions League as ቻምፕየንስ ሊግ (never የአሸናፊዎች ውድድር), Premier League as ፕሪምየር ሊግ, Ballon d Or as ባሎን ዶር, Penalty as ፔናልቲ, Hat-trick as ሃት-ትሪክ, Clean sheet as ክሊን ሺት, Offside as ኦፍሳይድ, and VAR as ቫር. Preserve line-by-line structure, exact direct quotes, and proper spaces between names.';
+  'Always transliterate Champions League as ቻምፕየንስ ሊግ (never የአሸናፊዎች ውድድር), Premier League as ፕሪምየር ሊግ, Ballon d Or as ባሎን ዶር, Penalty as ፔናልቲ, Hat-trick as ሃት-ትሪክ, Clean sheet as ክሊን ሺት, Offside as ኦፍሳይድ, VAR as ቫር, and Head coach/Manager as አሰልጣኝ (never አሰልቺ or ሰልጣኝ). Preserve line-by-line structure, exact direct quotes, and proper spaces between names.';
 
 let cachedPrompts: LoadedEditorialPrompts | null = null;
 
@@ -84,28 +84,141 @@ export function buildAdjustmentSystemInstruction(): string {
   return `${base}\n\n---\n\n## Editorial Revision Mode\n\nWhen revising an existing Amharic post (or translating an un-translated dispatch on request), strictly preserve verified facts, names (properly spaced), numbers, line-by-line structure, and direct-speech person inside quotes unless the editor explicitly asks to change them. Apply ONLY the editor's exact instruction in natural everyday Amharic without adding inferences, and return a brief 1-sentence editorNote confirming the edit.`;
 }
 
+const AD_LINE_PATTERNS: RegExp[] = [
+  /rainbet(?:\.com)?/i,
+  /@rainbetcom/i,
+  /\brubet\b/i,
+  /рубет/i,
+  /ሬይንቤት/i,
+  /ሩቤት/i,
+  /\b1xbet\b/i,
+  /\bmelbet\b/i,
+  /\bbetwinner\b/i,
+  /\bmostbet\b/i,
+  /\bparimatch\b/i,
+  /\bstake\.com\b/i,
+  /non[-\s]?kyc\s+crypto\s+casino/i,
+  /crypto\s+casino\s*(?:&|and)?\s*sportsbook/i,
+  /ክሪፕቶ\s*ካዚኖ/i,
+  /የስፖርት\s*ውርርድ\s*#?1/i,
+  /ኬዋይሲ\s*\(?KYC\)?\s*የማይጠይቅ/i,
+  /без\s+kyc\s+крипто[\s-]?казино/i,
+  /ставк[аи]\s+на\s+спорт\s*#?1/i,
+  /промокод\s*[:\-]/i,
+  /promo\s*code\s*[:\-]/i,
+  /sign\s*up\s+(?:now|today)\s+(?:and\s+)?(?:get|claim)\s+(?:bonus|free)/i,
+  /подписывай(?:тесь|ся)\s+на\s+(?:наш\s+)?канал/i,
+  /subscribe\s+to\s+our\s+(?:telegram\s+)?channel/i,
+];
+
+const UI_NOISE_LINE_PATTERN = /^(?:show\s+(?:more|less)|[0-9]+|·|\s)+$/i;
+
+function isAdOrPromoLine(line: string): boolean {
+  const trimmed = line.trim();
+  if (!trimmed) return false;
+  if (AD_LINE_PATTERNS.some((pattern) => pattern.test(trimmed))) {
+    return true;
+  }
+  // Truncated Rainbet / crypto casino footer lines like "💧 Ra..." or "💧 Rainbet..."
+  if (/^💧\s*(?:ra(?:inbet)?|ru(?:bet)?|1x|promo|ad|sponsor)/i.test(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Removes unrelated bottom sponsor/casino/betting promo lines and trailing UI fragments
+ * while preserving legitimate news content and journalistic credits.
+ */
+export function stripUnrelatedBottomAds(rawText: string): string {
+  const lines = rawText.replace(/\r\n/g, '\n').split('\n');
+
+  // Drop trailing UI artifacts or promo lines from the bottom up
+  while (lines.length > 0) {
+    const last = lines[lines.length - 1].trim();
+    if (!last || UI_NOISE_LINE_PATTERN.test(last) || isAdOrPromoLine(last)) {
+      lines.pop();
+      continue;
+    }
+    break;
+  }
+
+  // Also remove any remaining standalone ad lines inside the post
+  const cleanedLines = lines.filter((line) => !isAdOrPromoLine(line));
+  return cleanedLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/**
+ * Returns true if the post is empty (with no media) or purely promotional/non-news spam.
+ */
+export function isPureAdOrEmptyPost(rawText: string, mediaCount = 0): boolean {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return mediaCount <= 0;
+  }
+
+  const stripped = stripUnrelatedBottomAds(trimmed);
+  if (!stripped) {
+    return true;
+  }
+
+  // Reject posts that consist exclusively of @handles, URLs, hashtags, or punctuation
+  const meaningfulContent = stripped
+    .replace(/https?:\/\/\S+/gi, '')
+    .replace(/@[a-zA-Z0-9_]+/g, '')
+    .replace(/#[a-zA-Z0-9_\u1200-\u137F]+/g, '')
+    .replace(/[\p{P}\p{S}\s\d]+/gu, '')
+    .trim();
+
+  if (!meaningfulContent && mediaCount <= 0) {
+    return true;
+  }
+
+  return false;
+}
+
 export function sanitizeProcessedAmharic(rawOutput: string): string {
-  return rawOutput
+  const withoutFences = rawOutput
     .replace(/^```(?:json|markdown|text|amharic)?\s*/i, '')
-    .replace(/```\s*$/i, '')
+    .replace(/```\s*$/i, '');
+
+  const cleaned = stripUnrelatedBottomAds(withoutFences)
     .replace(/የአሸናፊዎች\s+ውድድር/g, 'ቻምፕየንስ ሊግ')
     .replace(/መተየብ\s+ትግበራ\s+ራስገዝ/g, '')
+    // Remove accidental AI parenthetical translator disclaimers
+    .replace(/\s*\(በክረምት\s+ምትክ[^)]*\)/g, '')
+    // Fix corrupted names & mixed-script leaks
     .replace(/ፋብሪዝዮ\s+ፓብሪዝዮ(?:\s+ሮማኖ)?/g, 'ፋብሪዝዮ ሮማኖ')
     .replace(/ፋብሪዝዮሮማኖ/g, 'ፋብሪዝዮ ሮማኖ')
     .replace(/(?:ማ(?:ው|ኡ|ዉ)?ሪሲዮፖቼቲኖ|ማ\u10e3\u10e0\u09bf\u09b8\u09bfዮ\s*ፖቼቲኖ)/g, 'ማውሪሲዮ ፖቼቲኖ')
+    .replace(/ሳሙኤል\s+ላክ(?:በ|ሃ|ሐ)ርስት/g, 'ሳሙኤል ላክኸርስት')
+    .replace(/ሳም\s+ላክ(?:በ|ሃ|ሐ)ርስት/g, 'ሳም ላክኸርስት')
+    .replace(/[\u10A0-\u10FF]ේሰን\s+ዊልኮክስ/g, 'ጄሰን ዊልኮክስ')
+    .replace(/[\u10A0-\u10FF][\u0980-\u09FF]+ን\s+ዊልኮክስ/g, 'ጄሰን ዊልኮክስ')
+    .replace(/[\u10A0-\u10FF]ን\s+ቻፕማን/g, 'ጆን ቻፕማን')
+    // Fix mistranslated "boring" / "trainee" for football coach/manager
+    .replace(/\bዋና\s+አሰልቺ\b|ዋና\s+አሰልቺ(?=[።፣\s]|$)/g, 'ዋና አሰልጣኝ')
+    .replace(/(^|[\s«"(])አሰልቺ(?=[።፣\s»")]|$)/gm, '$1አሰልጣኝ')
+    .replace(/አርጀንቲናዊው\s+ሰልጣኝ/g, 'አርጀንቲናዊው አሰልጣኝ')
+    // Strip stray Georgian, Bengali, Greek, Arabic, Cyrillic script glyphs mixed into Amharic output
+    .replace(/[\u10A0-\u10FF\u0980-\u09FF\u0370-\u03FF\u0600-\u06FF\u0400-\u04FF]/g, '')
+    // Clean up spacing artifacts caused by stripped glyphs or punctuation
     .replace(/[ \t]+\n/g, '\n')
+    .replace(/[ \t]{2,}/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+
+  return cleaned;
 }
 
 export function normalizeTextCacheKey(text: string): string {
   return text.trim().replace(/\s+/g, ' ');
 }
 
-export function createBoundedTranslationCache(maxEntries = 500) {
-  const store = new Map<string, string>();
+export function createBoundedTranslationCache<T = string>(maxEntries = 500) {
+  const store = new Map<string, T>();
   return {
-    get(sourceText: string): string | undefined {
+    get(sourceText: string): T | undefined {
       const key = normalizeTextCacheKey(sourceText);
       const hit = store.get(key);
       if (hit !== undefined) {
@@ -115,9 +228,12 @@ export function createBoundedTranslationCache(maxEntries = 500) {
       }
       return hit;
     },
-    set(sourceText: string, processedAmharic: string): void {
+    set(sourceText: string, value: T): void {
       const key = normalizeTextCacheKey(sourceText);
-      if (!key || !processedAmharic.trim()) return;
+      if (!key) return;
+      if (typeof value === 'string' && !value.trim()) return;
+      const normalizedValue =
+        typeof value === 'string' ? (value.trim() as unknown as T) : value;
       if (store.has(key)) {
         store.delete(key);
       } else if (store.size >= maxEntries) {
@@ -126,7 +242,7 @@ export function createBoundedTranslationCache(maxEntries = 500) {
           store.delete(oldestKey);
         }
       }
-      store.set(key, processedAmharic.trim());
+      store.set(key, normalizedValue);
     },
     get size(): number {
       return store.size;

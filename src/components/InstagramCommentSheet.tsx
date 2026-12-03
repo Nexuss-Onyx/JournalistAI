@@ -13,6 +13,12 @@ import {
   BellOff,
 } from 'lucide-react';
 import type { GeminiWarningStatus, NewsPost } from '../types';
+import {
+  getAvailablePostLanguages,
+  getNextPostLanguage,
+  resolvePostDisplayContent,
+  type PostDisplayLanguage,
+} from '../utils/feedLogic';
 import { BrandMark, ChannelAvatar } from './BrandMark';
 import { MediaAlbumGrid } from './MediaAlbumGrid';
 
@@ -71,7 +77,7 @@ export function InstagramCommentSheet({
   const [instruction, setInstruction] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [showSource, setShowSource] = useState(false);
+  const [displayLanguage, setDisplayLanguage] = useState<PostDisplayLanguage>('amharic');
   const inputRef = useRef<HTMLInputElement>(null);
   const threadEndRef = useRef<HTMLDivElement>(null);
 
@@ -79,6 +85,7 @@ export function InstagramCommentSheet({
     if (!post) return;
     setError(null);
     setInstruction('');
+    setDisplayLanguage('amharic');
     if (readOnly) return;
     const timer = setTimeout(() => {
       inputRef.current?.focus();
@@ -103,13 +110,18 @@ export function InstagramCommentSheet({
 
   if (!post) return null;
 
-  const hasAmharicText = Boolean(post.amharicText.trim());
-  const hasOriginalSource = Boolean(post.originalText.trim());
+  const availableLanguages = getAvailablePostLanguages(post);
+  const hasOriginalSource = availableLanguages.length > 1;
+  const resolvedPreview = resolvePostDisplayContent(post, displayLanguage);
+  const nextPreviewLang = getNextPostLanguage(resolvedPreview.language, availableLanguages);
+  const nextPreviewMeta = resolvePostDisplayContent(post, nextPreviewLang);
   const effectiveCurrentText = post.amharicText.trim() || post.originalText.trim();
-  const previewShowsOriginal = showSource || !hasAmharicText;
-  const previewText = previewShowsOriginal
-    ? post.originalText || 'No text content on this post.'
-    : post.amharicText;
+  const previewText = resolvedPreview.text || 'No text content on this post.';
+
+  function handleCyclePreviewLanguage() {
+    if (!hasOriginalSource) return;
+    setDisplayLanguage((prev) => getNextPostLanguage(prev, availableLanguages));
+  }
 
   async function submitInstruction(textToRun: string) {
     if (!post || readOnly) return;
@@ -195,15 +207,20 @@ export function InstagramCommentSheet({
             {hasOriginalSource && (
               <button
                 type="button"
-                onClick={() => setShowSource((prev) => !prev)}
-                aria-label={showSource ? 'Show Amharic version' : 'Show original source'}
-                className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors cursor-pointer ${
-                  showSource
-                    ? 'bg-neutral-950 text-white dark:bg-white dark:text-black'
-                    : 'text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-900'
+                onClick={handleCyclePreviewLanguage}
+                aria-label={`Viewing ${resolvedPreview.fullLabel}. Switch to ${nextPreviewMeta.fullLabel}`}
+                className={`h-9 rounded-full flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                  resolvedPreview.language !== 'amharic'
+                    ? 'px-2.5 bg-neutral-950 text-white dark:bg-white dark:text-black'
+                    : 'w-9 text-neutral-500 hover:bg-neutral-200 dark:hover:bg-neutral-900'
                 }`}
               >
-                <Languages className="w-4 h-4" />
+                <Languages className="w-4 h-4 shrink-0" />
+                {resolvedPreview.language !== 'amharic' && (
+                  <span className="text-[10px] font-mono font-semibold">
+                    {resolvedPreview.shortLabel}
+                  </span>
+                )}
               </button>
             )}
           </div>
@@ -216,9 +233,9 @@ export function InstagramCommentSheet({
             )}
 
             <p
-              lang={previewShowsOriginal ? 'en' : 'am'}
+              lang={resolvedPreview.langAttr}
               className={`text-[15px] leading-[1.65] whitespace-pre-line ${
-                previewShowsOriginal
+                resolvedPreview.language !== 'amharic'
                   ? 'text-neutral-600 dark:text-neutral-300 text-sm'
                   : 'font-[family-name:var(--font-ethiopic)] text-neutral-950 dark:text-neutral-50'
               }`}
@@ -248,11 +265,20 @@ export function InstagramCommentSheet({
               {hasOriginalSource && (
                 <button
                   type="button"
-                  onClick={() => setShowSource((prev) => !prev)}
-                  aria-label="Toggle original source on mobile"
-                  className="md:hidden w-9 h-9 rounded-full flex items-center justify-center text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-900 cursor-pointer"
+                  onClick={handleCyclePreviewLanguage}
+                  aria-label={`Viewing ${resolvedPreview.fullLabel}. Switch to ${nextPreviewMeta.fullLabel}`}
+                  className={`md:hidden h-9 rounded-full flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                    resolvedPreview.language !== 'amharic'
+                      ? 'px-2.5 bg-neutral-950 text-white dark:bg-white dark:text-black'
+                      : 'w-9 text-neutral-500 hover:bg-neutral-100 dark:hover:bg-neutral-900'
+                  }`}
                 >
-                  <Languages className="w-4 h-4" />
+                  <Languages className="w-4 h-4 shrink-0" />
+                  {resolvedPreview.language !== 'amharic' && (
+                    <span className="text-[10px] font-mono font-semibold">
+                      {resolvedPreview.shortLabel}
+                    </span>
+                  )}
                 </button>
               )}
               <button
@@ -270,9 +296,9 @@ export function InstagramCommentSheet({
           {/* Mobile Compact Post Preview */}
           <div className="md:hidden px-4 py-2.5 border-b border-neutral-200 dark:border-neutral-900 bg-neutral-50 dark:bg-black/60 max-h-[22dvh] overflow-y-auto shrink-0">
             <p
-              lang={previewShowsOriginal ? 'en' : 'am'}
+              lang={resolvedPreview.langAttr}
               className={`text-xs leading-relaxed whitespace-pre-line ${
-                previewShowsOriginal
+                resolvedPreview.language !== 'amharic'
                   ? 'text-neutral-600 dark:text-neutral-400'
                   : 'font-[family-name:var(--font-ethiopic)] text-neutral-800 dark:text-neutral-200'
               }`}

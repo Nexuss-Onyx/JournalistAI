@@ -201,12 +201,15 @@ export function ComposeModal({
 
       const data = (await response.json()) as {
         amharicText?: string;
+        englishText?: string;
+        isEnglishSource?: boolean;
+        rejected?: boolean;
         error?: string;
         aiWarning?: GeminiWarningStatus | null;
       };
       onAiStatusUpdate?.(data.aiWarning);
 
-      if (!response.ok || !data.amharicText) {
+      if (!response.ok || data.rejected || !data.amharicText) {
         setError(data.error || 'Could not translate dispatch.');
         return;
       }
@@ -214,6 +217,8 @@ export function ComposeModal({
       onChangeDraft((prev) => ({
         ...prev,
         amharicText: data.amharicText ?? '',
+        englishText: data.englishText,
+        isEnglishSource: data.isEnglishSource,
         stage: 'review',
       }));
     } catch {

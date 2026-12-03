@@ -31,6 +31,8 @@ export interface NewsPost {
   category?: Exclude<PostCategory, 'All'>;
   timestamp: string;
   amharicText: string;
+  englishText?: string;
+  isEnglishSource?: boolean;
   originalText: string;
   mediaItems?: MediaItem[];
   upCount: number;
@@ -55,6 +57,9 @@ export interface PulledTelegramPost {
   channelHandle: string;
   verified: boolean;
   text: string;
+  originalText?: string;
+  englishText?: string;
+  isEnglishSource?: boolean;
   processedText?: string;
   processed?: boolean;
   mediaItems: MediaItem[];
@@ -78,6 +83,8 @@ export interface GeminiWarningStatus {
   tpmLimit?: number;
   currentRpmUsed?: number;
   currentRpmCapacity?: number;
+  currentTpmUsed?: number;
+  currentTpmCapacity?: number;
   dailyRequestsUsed?: number;
   dailyRequestsCapacity?: number;
   lastErrorCode: number | null;
@@ -122,6 +129,8 @@ export type DraftStatus = 'draft' | 'scheduled' | 'published';
 export interface DraftPost {
   id: string;
   sourceText: string;
+  englishText?: string;
+  isEnglishSource?: boolean;
   amharicText: string;
   sourceName: string;
   sourceHandle: string;
@@ -152,6 +161,8 @@ export interface PublisherConfig {
 export interface ComposerSessionDraft {
   editingDraftId: string | null;
   sourceText: string;
+  englishText?: string;
+  isEnglishSource?: boolean;
   amharicText: string;
   sourceName: string;
   sourceHandle: string;

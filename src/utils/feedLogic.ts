@@ -183,6 +183,8 @@ export function applyAiAdjustment(
 
 export function createTranslatedPost(params: {
   sourceText: string;
+  englishText?: string;
+  isEnglishSource?: boolean;
   amharicText: string;
   sourceName?: string;
   sourceHandle?: string;
@@ -201,6 +203,8 @@ export function createTranslatedPost(params: {
     forwardedFrom: params.forwardedFrom?.trim() || undefined,
     timestamp: 'now',
     amharicText: params.amharicText.trim(),
+    englishText: params.englishText?.trim() || undefined,
+    isEnglishSource: params.isEnglishSource,
     originalText: params.sourceText.trim(),
     mediaItems: params.mediaItems && params.mediaItems.length > 0 ? params.mediaItems : undefined,
     upCount: 0,
@@ -211,6 +215,120 @@ export function createTranslatedPost(params: {
     viewed: false,
     comments: [],
     adjusted: false,
+  };
+}
+
+export type PostDisplayLanguage = 'amharic' | 'english' | 'original';
+
+function isMostlyLatinEnglishText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  // Detect non-Latin scripts (Cyrillic, Arabic, Persian, Ethiopic, CJK, Greek, etc.)
+  return !/[\u0400-\u04FF\u0600-\u06FF\u1200-\u137F\u0370-\u03FF\u4E00-\u9FFF\u3040-\u30FF\uAC00-\uD7AF]/.test(
+    trimmed
+  );
+}
+
+export function getAvailablePostLanguages(
+  post: Pick<NewsPost, 'amharicText' | 'englishText' | 'originalText' | 'isEnglishSource' | 'rawPulled'>
+): PostDisplayLanguage[] {
+  const isRawOriginalOnly = Boolean(post.rawPulled && !post.amharicText.trim());
+  if (isRawOriginalOnly) {
+    return ['original'];
+  }
+
+  const amh = (post.amharicText ?? '').trim();
+  const eng = (post.englishText ?? '').trim();
+  const orig = (post.originalText ?? '').trim();
+
+  if (!amh) {
+    return orig ? ['original'] : [];
+  }
+
+  const sourceIsEnglish =
+    post.isEnglishSource === true ||
+    (post.isEnglishSource === undefined &&
+      Boolean(orig) &&
+      (!eng || orig.toLowerCase() === eng.toLowerCase()) &&
+      isMostlyLatinEnglishText(orig));
+
+  if (sourceIsEnglish) {
+    // Source is already English, so toggle cleanly between Amharic and Original/English
+    if (orig && orig !== amh) {
+      return ['amharic', 'original'];
+    }
+    if (eng && eng !== amh) {
+      return ['amharic', 'english'];
+    }
+    return ['amharic'];
+  }
+
+  // Non-English source: cycle Amharic -> English -> Original -> Amharic when both exist
+  const langs: PostDisplayLanguage[] = ['amharic'];
+  if (eng && eng.toLowerCase() !== orig.toLowerCase()) {
+    langs.push('english');
+  }
+  if (orig && orig !== amh) {
+    langs.push('original');
+  }
+  return langs;
+}
+
+export function getNextPostLanguage(
+  current: PostDisplayLanguage,
+  available: PostDisplayLanguage[]
+): PostDisplayLanguage {
+  if (available.length === 0) return 'amharic';
+  const idx = available.indexOf(current);
+  if (idx === -1) return available[0];
+  return available[(idx + 1) % available.length];
+}
+
+export function resolvePostDisplayContent(
+  post: Pick<NewsPost, 'amharicText' | 'englishText' | 'originalText' | 'isEnglishSource' | 'rawPulled'>,
+  requestedLanguage: PostDisplayLanguage
+): {
+  language: PostDisplayLanguage;
+  text: string;
+  langAttr: string | undefined;
+  shortLabel: 'AM' | 'EN' | 'ORIG';
+  fullLabel: string;
+} {
+  const available = getAvailablePostLanguages(post);
+  const effective = available.includes(requestedLanguage)
+    ? requestedLanguage
+    : (available[0] ?? 'amharic');
+
+  if (effective === 'english') {
+    const text = (post.englishText ?? '').trim() || (post.originalText ?? '').trim();
+    return {
+      language: 'english',
+      text,
+      langAttr: 'en',
+      shortLabel: 'EN',
+      fullLabel: 'English',
+    };
+  }
+
+  if (effective === 'original') {
+    const text = (post.originalText ?? '').trim() || (post.englishText ?? '').trim();
+    const isOrigEng =
+      post.isEnglishSource === true || isMostlyLatinEnglishText(text);
+    return {
+      language: 'original',
+      text,
+      langAttr: isOrigEng ? 'en' : undefined,
+      shortLabel: isOrigEng ? 'EN' : 'ORIG',
+      fullLabel: isOrigEng ? 'Original (English)' : 'Original',
+    };
+  }
+
+  return {
+    language: 'amharic',
+    text: (post.amharicText ?? '').trim(),
+    langAttr: 'am',
+    shortLabel: 'AM',
+    fullLabel: 'Amharic',
   };
 }
 

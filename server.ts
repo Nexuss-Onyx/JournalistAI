@@ -3,7 +3,7 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { GoogleGenAI, Type } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
   decodeHtmlEntities,
   filterIncomingPostsSinceAdded,
@@ -36,12 +36,15 @@ import {
   buildTranslationSystemInstruction,
   computeLengthGuidance,
   createBoundedTranslationCache,
+  isPureAdOrEmptyPost,
   normalizeTextCacheKey,
   sanitizeProcessedAmharic,
+  stripUnrelatedBottomAds,
 } from './server/prompts.js';
 import {
   GEMINI_TEXT_MODEL,
   GeminiKeyPool,
+  isThinkingUnsupportedError,
   parseGeminiApiKeys,
   type GeminiPauseReason,
   type GeminiPoolStatus,
@@ -140,33 +143,68 @@ function createAiClientForKey(apiKey: string): GoogleGenAI {
   });
 }
 
-const processedPostCache = createBoundedTranslationCache(500);
-const inFlightTranslations = new Map<
-  string,
-  Promise<{
-    amharicText: string | null;
-    error?: string;
-    statusCode?: number | null;
-    paused?: boolean;
-    rateLimited?: boolean;
-  }>
->();
+interface CachedTranslationEntry {
+  amharicText: string;
+  englishText: string;
+  isEnglishSource: boolean;
+  rejected?: boolean;
+  rejectReason?: string;
+}
 
-async function translatePostWithEditorialSkill(rawSource: string): Promise<{
+export interface EditorialTranslationResult {
   amharicText: string | null;
+  englishText?: string;
+  isEnglishSource?: boolean;
+  rejected?: boolean;
+  rejectReason?: string;
   error?: string;
   statusCode?: number | null;
   paused?: boolean;
   rateLimited?: boolean;
-}> {
+}
+
+const processedPostCache = createBoundedTranslationCache<CachedTranslationEntry>(500);
+const inFlightTranslations = new Map<string, Promise<EditorialTranslationResult>>();
+
+async function translatePostWithEditorialSkill(
+  rawSource: string
+): Promise<EditorialTranslationResult> {
   const trimmed = rawSource.trim();
   if (!trimmed) {
-    return { amharicText: '' };
+    return { amharicText: '', englishText: '', isEnglishSource: true };
+  }
+
+  if (isPureAdOrEmptyPost(trimmed, 0)) {
+    return {
+      amharicText: null,
+      rejected: true,
+      rejectReason: 'Pure advertisement or empty non-news post ignored.',
+    };
+  }
+
+  const cleanedSource = stripUnrelatedBottomAds(trimmed);
+  if (!cleanedSource) {
+    return {
+      amharicText: null,
+      rejected: true,
+      rejectReason: 'Pure advertisement or non-news post ignored.',
+    };
   }
 
   const cached = processedPostCache.get(trimmed);
   if (cached) {
-    return { amharicText: cached };
+    if (cached.rejected) {
+      return {
+        amharicText: null,
+        rejected: true,
+        rejectReason: cached.rejectReason || 'Pure advertisement or non-news post ignored.',
+      };
+    }
+    return {
+      amharicText: cached.amharicText,
+      englishText: cached.englishText,
+      isEnglishSource: cached.isEnglishSource,
+    };
   }
 
   const pool = getSyncedGeminiPool();
@@ -197,63 +235,206 @@ async function translatePostWithEditorialSkill(rawSource: string): Promise<{
     return existingTask;
   }
 
-  const lengthInfo = computeLengthGuidance(trimmed);
-  const prompt = [
-    'Process the following sports/football dispatch strictly following the 2-stage faithful translation pipeline:',
-    '1) Stage 1 (`englishDraft`): Convert every non-English segment (Arabic, Persian, Spanish, French, Italian, Portuguese, German) or mixed text word for word, line by line into exact natural football English. Preserve every line break, score, fee, direct quotation mark `"..."`, and speaker person (1st/2nd/3rd). NEVER summarize or infer unmentioned names.',
-    '2) Stage 2 (`amharicText`): Translate `englishDraft` word by word and line by line into natural, conversational everyday Ethiopian Amharic (more natural than stiff/formal prose, without changing any expression or meaning). Keep direct speech inside `"..."` in exact 1st/2nd person (NEVER convert quotes to 3rd-person reporting). Always put spaces between person names (e.g. ማውሪሲዮ ፖቼቲኖ, ፋብሪዝዮ ሮማኖ), never stutter names, and transliterate international football terms (Champions League -> ቻምፕየንስ ሊግ, Premier League -> ፕሪምየር ሊግ, Ballon d Or -> ባሎን ዶር, Penalty -> ፔናልቲ, Hat-trick -> ሃት-ትሪክ, Clean sheet -> ክሊን ሺት) with zero robotic calques.',
+  const lengthInfo = computeLengthGuidance(cleanedSource);
+  const turn1Prompt = [
+    'TURN 1 — Filter, Strip Unrelated Bottom Ads, & Translate Word-by-Word / Line-by-Line into Native Football English:',
+    'Carefully inspect the source post before translating:',
+    '1) REJECT (`rejected: true`) if the entire post is a pure advertisement, crypto-casino/betting promo (e.g. Rainbet, Rubet, 1xBet, Melbet), referral spam, channel promotion, or meaningless UI/0-content post.',
+    '2) If it is real sports/football news, strip ONLY unrelated bottom sponsor/betting/casino footers or UI artifacts (`Show more`, `Show less`, `photo`, `post media`) while preserving legitimate news attribution/handles.',
+    '3) Detect `isEnglishSource`: true ONLY if the meaningful news body is already purely in English; false if Russian, Arabic, Persian/Farsi, Spanish, French, Italian, German, Portuguese, or mixed-language.',
+    '4) Translate word by word and line by line into crisp, idiomatic, native football English (`englishText`). Resolve ALL person, journalist, player, coach, and club names accurately into standard English FIRST (e.g., Самуэль Лакхерст -> Samuel Luckhurst, Сэм Лакхерст -> Sam Luckhurst, Кэтрин Уолш -> Kathryn Walsh, Джейсон Уилкокс -> Jason Wilcox, Джон Чепмен -> John Chapman, Джейми Каррагер -> Jamie Carragher, Маурисио Почеттино -> Mauricio Pochettino). Keep every line break and keep direct quotes in exact 1st/2nd person inside "...".',
     `Faithfulness & line discipline: ${lengthInfo.guidance}`,
-    `\nSource dispatch:\n${trimmed}`,
+    `\nSource post:\n${cleanedSource}`,
   ].join('\n\n');
 
-  const task = (async (): Promise<{
-    amharicText: string | null;
-    error?: string;
-    statusCode?: number | null;
-    paused?: boolean;
-    rateLimited?: boolean;
-  }> => {
-    const result = await pool.executeWithFallback(async (apiKey) => {
+  const task = (async (): Promise<EditorialTranslationResult> => {
+    const result = await pool.executeWithFallback(async (apiKey, _keyIndex, reportUsage) => {
       const ai = createAiClientForKey(apiKey);
-      const response = await ai.models.generateContent({
-        model: GEMINI_TEXT_MODEL,
-        contents: prompt,
-        config: {
-          systemInstruction: buildTranslationSystemInstruction(),
-          responseMimeType: 'application/json',
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              englishDraft: {
-                type: Type.STRING,
-                description:
-                  'Stage 1: Exact line-by-line, word-for-word English normalization preserving all line breaks, quotes, person (1st/2nd/3rd), and zero inferences.',
-              },
-              amharicText: {
-                type: Type.STRING,
-                description:
-                  'Stage 2: Faithful line-by-line, word-for-word natural everyday Ethiopian Amharic keeping direct quotes in 1st/2nd person, spaced names, and football transliterations (no summarizing or calques).',
-              },
-            },
-            required: ['englishDraft', 'amharicText'],
+      const systemInstruction = buildTranslationSystemInstruction();
+
+      const turn1Schema = {
+        type: Type.OBJECT,
+        properties: {
+          reasoningNotes: {
+            type: Type.STRING,
+            description:
+              'Brief internal check: whether post is pure ad spam, source language, and exact English spellings for every person/journalist/club.',
           },
+          rejected: {
+            type: Type.BOOLEAN,
+            description:
+              'True ONLY if the post is purely an advertisement, betting/casino promo, spam, or empty non-news content.',
+          },
+          rejectReason: {
+            type: Type.STRING,
+            description: 'Brief reason if rejected, otherwise empty string.',
+          },
+          isEnglishSource: {
+            type: Type.BOOLEAN,
+            description: 'True if the original news body was already written in English.',
+          },
+          englishText: {
+            type: Type.STRING,
+            description:
+              'Clean, word-by-word, line-by-line native football English translation with accurate English person/club spellings and stripped bottom ads.',
+          },
+        },
+        required: ['reasoningNotes', 'rejected', 'rejectReason', 'isEnglishSource', 'englishText'],
+      };
+
+      let useThinkingConfig = true;
+      let chat = ai.chats.create({
+        model: GEMINI_TEXT_MODEL,
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
         },
       });
 
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
-        englishDraft?: string;
+      let turn1Response;
+      try {
+        turn1Response = await chat.sendMessage({
+          message: turn1Prompt,
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: turn1Schema,
+          },
+        });
+      } catch (err) {
+        if (!isThinkingUnsupportedError(err)) {
+          throw err;
+        }
+        useThinkingConfig = false;
+        chat = ai.chats.create({
+          model: GEMINI_TEXT_MODEL,
+          config: {
+            systemInstruction,
+          },
+        });
+        turn1Response = await chat.sendMessage({
+          message: turn1Prompt,
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: turn1Schema,
+          },
+        });
+      }
+
+      reportUsage({ tokens: turn1Response.usageMetadata?.totalTokenCount ?? 0 });
+
+      const turn1 = JSON.parse((turn1Response.text ?? '{}').trim()) as {
+        rejected?: boolean;
+        rejectReason?: string;
+        isEnglishSource?: boolean;
+        englishText?: string;
+      };
+
+      const cleanedEnglish = stripUnrelatedBottomAds(turn1.englishText ?? '');
+      if (turn1.rejected || !cleanedEnglish) {
+        return {
+          amharicText: '',
+          englishText: '',
+          isEnglishSource: Boolean(turn1.isEnglishSource),
+          rejected: true,
+          rejectReason:
+            turn1.rejectReason?.trim() || 'Pure advertisement or non-news post ignored.',
+        } satisfies CachedTranslationEntry;
+      }
+
+      const turn2Prompt = [
+        'TURN 2 — Translate Word-by-Word / Line-by-Line from Native English to Polished Native Amharic:',
+        'Now review the verified Native English version you just produced (`englishText`) against the original post intent:',
+        `Verified Native English:\n${cleanedEnglish}`,
+        '1) Translate `englishText` word by word and line by line into VERY NATURAL, everyday Ethiopian Amharic—the way real Ethiopian football journalists and fans speak—never stiff, formal, or vague, while preserving the exact intention, clause order, and line breaks.',
+        '2) Keep direct quoted speech inside `"..."` strictly in 1st/2nd person (`እኔ / እኛ`), never indirect 3rd-person reporting.',
+        '3) Before outputting, carefully self-review every single word:',
+        '   - Pure Ethiopic script only (ZERO Georgian `ჯ`, Bengali `ে`, Greek `γ`, Arabic `ح`, Cyrillic, or stray trailing characters).',
+        '   - Accurate vocabulary: head coach/manager = `አሰልጣኝ` / `ዋና አሰልጣኝ` (NEVER `አሰልቺ` or `ሰልጣኝ`), relegation = `መውረድ`, summer = `በጋ`, winter = `ክረምት`.',
+        '   - Accurate spaced names: Samuel Luckhurst -> `ሳሙኤል ላክኸርስት`, Sam Luckhurst -> `ሳም ላክኸርስት`, Kathryn Walsh -> `ካትሪን ዎልሽ`, Jason Wilcox -> `ጄሰን ዊልኮክስ`, John Chapman -> `ጆን ቻፕማን`, Jamie Carragher -> `ጄሚ ካራገር`, Mauricio Pochettino -> `ማውሪሲዮ ፖቼቲኖ`.',
+        '   - ZERO parenthetical translator disclaimers, ZERO bottom betting/casino ads, and ZERO robotic calques (`Champions League` -> `ቻምፕየንስ ሊግ`, `Premier League` -> `ፕሪምየር ሊግ`).',
+      ].join('\n\n');
+
+      const turn2Schema = {
+        type: Type.OBJECT,
+        properties: {
+          selfReviewNotes: {
+            type: Type.STRING,
+            description:
+              'Brief self-audit verifying pure Ethiopic script, spaced names, 1st/2nd-person quotes, and zero ads/calques.',
+          },
+          amharicText: {
+            type: Type.STRING,
+            description:
+              'Final end-to-end polished, word-by-word, line-by-line natural everyday Ethiopian Amharic translation with pure Ethiopic script and zero ads/glitches.',
+          },
+        },
+        required: ['selfReviewNotes', 'amharicText'],
+      };
+
+      let turn2Response;
+      try {
+        turn2Response = await chat.sendMessage({
+          message: turn2Prompt,
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: turn2Schema,
+          },
+        });
+      } catch (err) {
+        if (!useThinkingConfig || !isThinkingUnsupportedError(err)) {
+          reportUsage({ extraRequests: 1 });
+          throw err;
+        }
+        const fallbackChat = ai.chats.create({
+          model: GEMINI_TEXT_MODEL,
+          config: { systemInstruction },
+        });
+        turn2Response = await fallbackChat.sendMessage({
+          message: `${turn1Prompt}\n\nVerified Native English:\n${cleanedEnglish}\n\n${turn2Prompt}`,
+          config: {
+            responseMimeType: 'application/json',
+            responseSchema: turn2Schema,
+          },
+        });
+      }
+
+      reportUsage({
+        extraRequests: 1,
+        tokens: turn2Response.usageMetadata?.totalTokenCount ?? 0,
+      });
+
+      const turn2 = JSON.parse((turn2Response.text ?? '{}').trim()) as {
         amharicText?: string;
       };
-      const cleaned = parsed.amharicText ? sanitizeProcessedAmharic(parsed.amharicText) : '';
-      if (!cleaned) {
+      const cleanedAmharic = turn2.amharicText
+        ? sanitizeProcessedAmharic(turn2.amharicText)
+        : '';
+      if (!cleanedAmharic) {
         throw new Error('Translation response was empty.');
       }
-      return cleaned;
+
+      return {
+        amharicText: cleanedAmharic,
+        englishText: cleanedEnglish,
+        isEnglishSource: Boolean(turn1.isEnglishSource),
+        rejected: false,
+      } satisfies CachedTranslationEntry;
     });
 
     if (result.ok && result.value) {
       processedPostCache.set(trimmed, result.value);
-      return { amharicText: result.value };
+      if (result.value.rejected) {
+        return {
+          amharicText: null,
+          rejected: true,
+          rejectReason: result.value.rejectReason,
+        };
+      }
+      return {
+        amharicText: result.value.amharicText,
+        englishText: result.value.englishText,
+        isEnglishSource: result.value.isEnglishSource,
+      };
     }
 
     if (result.paused) {
@@ -288,8 +469,8 @@ async function processPulledPostsForFeed(
       maxPosts: 25,
       maxTranslateCount: 10,
       concurrency: 1,
-      perPostTimeoutMs: 6_000,
-      batchBudgetMs: options?.batchBudgetMs ?? (process.env.VERCEL ? 8_000 : 18_000),
+      perPostTimeoutMs: 25_000,
+      batchBudgetMs: options?.batchBudgetMs ?? (process.env.VERCEL ? 25_000 : 55_000),
       shouldAbortBatch: () => getSyncedGeminiPool().isPaused(),
     }
   );
@@ -1520,22 +1701,38 @@ async function fetchSingleChannelPoll(
   }
 
   // Reuse already-translated posts persisted in sharedWorkspaceState so serverless cold starts NEVER re-translate them.
-  const storedTranslatedById = new Map<string, string>();
+  const storedTranslatedById = new Map<
+    string,
+    {
+      amharicText: string;
+      originalText?: string;
+      englishText?: string;
+      isEnglishSource?: boolean;
+    }
+  >();
   for (const stored of sharedWorkspaceState.posts) {
     if (!stored.rawPulled && stored.amharicText.trim()) {
-      storedTranslatedById.set(stored.id, stored.amharicText.trim());
+      storedTranslatedById.set(stored.id, {
+        amharicText: stored.amharicText.trim(),
+        originalText: stored.originalText,
+        englishText: stored.englishText,
+        isEnglishSource: stored.isEnglishSource,
+      });
     }
   }
 
   const reusedPosts: PulledTelegramPost[] = [];
   const untranslatedPosts: PulledTelegramPost[] = [];
   for (const post of filteredPosts) {
-    const existingAmharic = storedTranslatedById.get(post.id);
-    if (existingAmharic) {
+    const existingStored = storedTranslatedById.get(post.id);
+    if (existingStored) {
       reusedPosts.push({
         ...post,
-        text: existingAmharic,
-        processedText: existingAmharic,
+        originalText: existingStored.originalText || post.text,
+        englishText: existingStored.englishText,
+        isEnglishSource: existingStored.isEnglishSource,
+        text: existingStored.amharicText,
+        processedText: existingStored.amharicText,
         processed: true,
       });
     } else {
@@ -2196,10 +2393,26 @@ app.post('/api/ai/translate', async (req, res) => {
     return;
   }
 
-  const { amharicText, error, statusCode } = await translatePostWithEditorialSkill(rawSource);
+  const {
+    amharicText,
+    englishText,
+    isEnglishSource,
+    rejected,
+    rejectReason,
+    error,
+    statusCode,
+  } = await translatePostWithEditorialSkill(rawSource);
   const poolStatus = pool.getStatus();
   if (poolStatus.paused) {
     syncAiPauseToWorkspace(poolStatus);
+  }
+  if (rejected) {
+    res.status(422).json({
+      rejected: true,
+      error: rejectReason || 'Post was ignored because it is an advertisement or non-news content.',
+      aiWarning: poolStatus,
+    });
+    return;
   }
   if (!amharicText) {
     res.status(statusCode === 429 ? 429 : statusCode === 503 ? 503 : 502).json({
@@ -2209,7 +2422,7 @@ app.post('/api/ai/translate', async (req, res) => {
     return;
   }
 
-  res.json({ amharicText, aiWarning: poolStatus });
+  res.json({ amharicText, englishText, isEnglishSource, aiWarning: poolStatus });
 });
 
 app.post('/api/ai/adjust', async (req, res) => {
@@ -2256,41 +2469,60 @@ app.post('/api/ai/adjust', async (req, res) => {
     amharicDraft ? `Current post text:\n${amharicDraft}` : null,
     recentHistory ? `Recent revision thread:\n${recentHistory}` : null,
     `Editor instruction:\n${instruction.trim()}`,
-    `Two-stage editorial pipeline:\n1) Normalize any foreign/mixed parts word for word, line by line to faithful football English in \`englishDraft\` (preserving line breaks, direct 1st/2nd-person quotes, and zero inferences).\n2) Output natural, everyday Ethiopian Amharic in \`revisedAmharic\` following the editor's exact instruction while preserving line structure, direct quoted voice, spaced names (e.g. ማውሪሲዮ ፖቼቲኖ, ፋብሪዝዮ ሮማኖ), and exact football transliterations (Champions League -> ቻምፕየንስ ሊግ, no robotic calques).\n3) Faithfulness rule: ${lengthInfo.guidance}`,
+    `Two-stage editorial pipeline:\n1) Normalize any foreign/mixed parts word for word, line by line to faithful native football English in \`englishDraft\` (preserving line breaks, direct 1st/2nd-person quotes, accurate English names, and stripping unrelated ads).\n2) Output very natural, everyday Ethiopian Amharic in \`revisedAmharic\` following the editor's exact instruction while preserving line structure, direct quoted voice, spaced names (e.g. ማውሪሲዮ ፖቼቲኖ, ሳሙኤል ላክኸርስት, ፋብሪዝዮ ሮማኖ), pure Ethiopic script, and exact football transliterations (Champions League -> ቻምፕየንስ ሊግ, head coach -> አሰልጣኝ, no robotic calques).\n3) Faithfulness rule: ${lengthInfo.guidance}`,
   ]
     .filter(Boolean)
     .join('\n\n');
 
-  const result = await pool.executeWithFallback(async (apiKey) => {
+  const result = await pool.executeWithFallback(async (apiKey, _keyIndex, reportUsage) => {
     const ai = createAiClientForKey(apiKey);
-    const response = await ai.models.generateContent({
-      model: GEMINI_TEXT_MODEL,
-      contents: promptParts,
-      config: {
-        systemInstruction: buildAdjustmentSystemInstruction(),
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            englishDraft: {
-              type: Type.STRING,
-              description:
-                'Stage 1: Exact line-by-line football English preserving all source facts, line breaks, quotes, and zero inferred names.',
-            },
-            revisedAmharic: {
-              type: Type.STRING,
-              description:
-                'Stage 2: Updated natural everyday Ethiopian Amharic preserving line-by-line fidelity, direct 1st/2nd-person quotes, spaced names, and football transliterations.',
-            },
-            editorNote: {
-              type: Type.STRING,
-              description: 'Brief 1-sentence note confirming the edit applied.',
-            },
+    const adjustConfig = {
+      systemInstruction: buildAdjustmentSystemInstruction(),
+      responseMimeType: 'application/json',
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          englishDraft: {
+            type: Type.STRING,
+            description:
+              'Stage 1: Exact line-by-line native football English preserving all source facts, line breaks, quotes, and zero inferred names.',
           },
-          required: ['englishDraft', 'revisedAmharic', 'editorNote'],
+          revisedAmharic: {
+            type: Type.STRING,
+            description:
+              'Stage 2: Updated natural everyday Ethiopian Amharic preserving line-by-line fidelity, direct 1st/2nd-person quotes, spaced names, pure Ethiopic script, and football transliterations.',
+          },
+          editorNote: {
+            type: Type.STRING,
+            description: 'Brief 1-sentence note confirming the edit applied.',
+          },
         },
+        required: ['englishDraft', 'revisedAmharic', 'editorNote'],
       },
-    });
+    };
+
+    let response;
+    try {
+      response = await ai.models.generateContent({
+        model: GEMINI_TEXT_MODEL,
+        contents: promptParts,
+        config: {
+          ...adjustConfig,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
+        },
+      });
+    } catch (err) {
+      if (!isThinkingUnsupportedError(err)) {
+        throw err;
+      }
+      response = await ai.models.generateContent({
+        model: GEMINI_TEXT_MODEL,
+        contents: promptParts,
+        config: adjustConfig,
+      });
+    }
+
+    reportUsage({ tokens: response.usageMetadata?.totalTokenCount ?? 0 });
 
     const parsed = JSON.parse((response.text ?? '{}').trim()) as {
       englishDraft?: string;
@@ -2304,6 +2536,7 @@ app.post('/api/ai/adjust', async (req, res) => {
 
     return {
       revisedAmharic: cleaned,
+      englishDraft: stripUnrelatedBottomAds(parsed.englishDraft ?? ''),
       editorNote: parsed.editorNote || 'Updated Amharic post.',
     };
   });
@@ -2315,6 +2548,7 @@ app.post('/api/ai/adjust', async (req, res) => {
   if (result.ok && result.value) {
     res.json({
       revisedAmharic: result.value.revisedAmharic,
+      englishDraft: result.value.englishDraft || undefined,
       editorNote: result.value.editorNote,
       aiWarning: result.status,
     });

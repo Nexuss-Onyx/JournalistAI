@@ -1,6 +1,7 @@
-import { GoogleGenAI, Type, type FunctionDeclaration } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type, type FunctionDeclaration } from '@google/genai';
 import {
   GEMINI_TEXT_MODEL,
+  isThinkingUnsupportedError,
   type GeminiKeyPool,
   type GeminiPoolStatus,
 } from './geminiKeyPool.js';
@@ -190,16 +191,34 @@ export async function runPublisherAgent(params: {
     .filter(Boolean)
     .join('\n\n');
 
-  const result = await params.pool.executeWithFallback(async (apiKey) => {
+  const result = await params.pool.executeWithFallback(async (apiKey, _keyIndex, reportUsage) => {
     const ai = createAiClient(apiKey);
-    const response = await ai.models.generateContent({
-      model: GEMINI_TEXT_MODEL,
-      contents: prompt,
-      config: {
-        systemInstruction,
-        tools: [{ functionDeclarations: AGENT_TOOL_DECLARATIONS }],
-      },
-    });
+    let response;
+    try {
+      response = await ai.models.generateContent({
+        model: GEMINI_TEXT_MODEL,
+        contents: prompt,
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+          tools: [{ functionDeclarations: AGENT_TOOL_DECLARATIONS }],
+        },
+      });
+    } catch (err) {
+      if (!isThinkingUnsupportedError(err)) {
+        throw err;
+      }
+      response = await ai.models.generateContent({
+        model: GEMINI_TEXT_MODEL,
+        contents: prompt,
+        config: {
+          systemInstruction,
+          tools: [{ functionDeclarations: AGENT_TOOL_DECLARATIONS }],
+        },
+      });
+    }
+
+    reportUsage({ tokens: response.usageMetadata?.totalTokenCount ?? 0 });
 
     const call = response.functionCalls?.[0];
     if (!call || !call.name) {

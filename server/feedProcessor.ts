@@ -12,6 +12,10 @@ export interface ProcessFeedPostsOptions {
 
 export interface TranslationOutcome {
   amharicText: string | null;
+  englishText?: string;
+  isEnglishSource?: boolean;
+  rejected?: boolean;
+  rejectReason?: string;
   statusCode?: number | null;
   paused?: boolean;
   rateLimited?: boolean;
@@ -42,9 +46,9 @@ async function raceWithTimeout<T>(
 
 /**
  * Translates fetched Telegram posts into editorial Amharic with strict concurrency,
- * pacing, and time budgets. Unprocessed text posts NEVER land in the feed: if
- * translation fails, times out, is paused, or hits rate limits/budget, the post is
- * omitted rather than emitted as raw untranslated text.
+ * pacing, and time budgets. Unprocessed text posts and rejected ad/spam posts NEVER
+ * land in the feed: if translation fails, times out, is rejected as pure ad/noise,
+ * is paused, or hits rate limits/budget, the post is omitted rather than emitted raw.
  */
 export async function processPulledPostsWithBudget(
   rawPosts: PulledTelegramPost[],
@@ -57,10 +61,10 @@ export async function processPulledPostsWithBudget(
   const maxPosts = Math.max(1, options.maxPosts ?? 25);
   const maxTranslateCount = Math.max(0, options.maxTranslateCount ?? 10);
   const concurrency = Math.max(1, options.concurrency ?? 1);
-  const perPostTimeoutMs = Math.max(200, options.perPostTimeoutMs ?? 8_000);
+  const perPostTimeoutMs = Math.max(200, options.perPostTimeoutMs ?? 25_000);
   const batchBudgetMs = Math.max(
     400,
-    options.batchBudgetMs ?? (process.env.VERCEL ? 12_000 : 18_000)
+    options.batchBudgetMs ?? (process.env.VERCEL ? 25_000 : 55_000)
   );
   const nowFn = options.nowFn ?? (() => Date.now());
 
@@ -70,6 +74,7 @@ export async function processPulledPostsWithBudget(
       ? {
           ...post,
           text: '',
+          originalText: post.originalText ?? '',
           processedText: '',
           processed: true,
         }
@@ -128,9 +133,17 @@ export async function processPulledPostsWithBudget(
           { amharicText: null }
         );
 
+        if (translated?.rejected) {
+          // Pure ad / non-news / empty post rejected cleanly; continue processing remaining posts
+          continue;
+        }
+
         if (translated?.amharicText && translated.amharicText.trim()) {
           results[idx] = {
             ...post,
+            originalText: post.originalText ?? post.text,
+            englishText: translated.englishText?.trim() || undefined,
+            isEnglishSource: translated.isEnglishSource,
             text: translated.amharicText,
             processedText: translated.amharicText,
             processed: true,

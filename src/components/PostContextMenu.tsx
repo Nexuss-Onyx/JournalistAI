@@ -40,6 +40,7 @@ interface PostContextMenuProps {
   readOnly?: boolean;
   hasOriginalSource: boolean;
   showOriginal: boolean;
+  switchLanguageLabel?: string;
   canInstructAi: boolean;
   canSendToDraft: boolean;
   canSendToChannel: boolean;
@@ -58,6 +59,7 @@ export function PostContextMenu({
   readOnly = false,
   hasOriginalSource,
   showOriginal,
+  switchLanguageLabel,
   canInstructAi,
   canSendToDraft,
   canSendToChannel,
@@ -310,7 +312,7 @@ export function PostContextMenu({
                   className="w-full px-3 py-2 rounded-xl flex items-center gap-3 text-left text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-900 transition-colors cursor-pointer whitespace-nowrap"
                 >
                   <Languages className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
-                  <span>{showOriginal ? 'Hide source' : 'View source'}</span>
+                  <span>{switchLanguageLabel ?? (showOriginal ? 'Hide source' : 'View source')}</span>
                 </button>
               )}
             </div>
