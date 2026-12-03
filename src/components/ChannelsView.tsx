@@ -525,7 +525,7 @@ export function ChannelsView({
             <p className="text-[11px] text-neutral-500 mt-0.5 leading-snug">
               {publisherConfig.autonomousPostEnabled
                 ? 'On — AI agent can post directly to the destination channel.'
-                : 'Off — AI agent keeps posts in Drafts for review or scheduled pacing.'}
+                : 'Off — AI agent keeps channel posts in Drafts for review or scheduled pacing.'}
             </p>
           </div>
           <button

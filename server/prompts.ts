@@ -278,8 +278,24 @@ function isAdOrPromoLine(line: string): boolean {
   return false;
 }
 
+const INLINE_AD_SUFFIX_PATTERNS: RegExp[] = [
+  /\s*💧?\s*rainbet(?:\.com)?\b.*$/i,
+  /\s*(?:the\s+)?#1\s+non[-\s]?kyc\s+crypto\s+casino\b.*$/i,
+  /\s*@rainbetcom\b.*$/i,
+  /\s*💧?\s*(?:1xbet|melbet|betwinner|mostbet|parimatch|stake\.com|rubet)\b.*$/i,
+  /\s*(?:ሬይንቤት|ሩቤት)[^\n]*$/i,
+];
+
+function stripInlineAdSuffix(line: string): string {
+  let out = line;
+  for (const pattern of INLINE_AD_SUFFIX_PATTERNS) {
+    out = out.replace(pattern, '');
+  }
+  return out.replace(/[ \t]+$/g, '');
+}
+
 /**
- * Removes unrelated bottom sponsor/casino/betting promo lines and trailing UI fragments
+ * Removes unrelated bottom sponsor/casino/betting promo lines, inline promo tails, and trailing UI fragments
  * while preserving legitimate news content and journalistic credits.
  */
 export function stripUnrelatedBottomAds(rawText: string): string {
@@ -289,16 +305,19 @@ export function stripUnrelatedBottomAds(rawText: string): string {
 
   // Drop trailing UI artifacts or promo lines from the bottom up
   while (lines.length > 0) {
-    const last = lines[lines.length - 1].trim();
+    const last = stripInlineAdSuffix(lines[lines.length - 1]).trim();
     if (!last || UI_NOISE_LINE_PATTERN.test(last) || isAdOrPromoLine(last)) {
       lines.pop();
       continue;
     }
+    lines[lines.length - 1] = last;
     break;
   }
 
-  // Also remove any remaining standalone ad lines inside the post
-  const cleanedLines = lines.filter((line) => !isAdOrPromoLine(line));
+  // Strip inline trailing promo suffixes and drop any remaining standalone ad lines inside the post
+  const cleanedLines = lines
+    .map((line) => stripInlineAdSuffix(line))
+    .filter((line) => !isAdOrPromoLine(line));
   return cleanedLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 

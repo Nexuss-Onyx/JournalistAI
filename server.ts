@@ -18,13 +18,26 @@ import {
   OWNER_INVITATION_CODE,
   parseTelegramUsernameInput,
 } from './src/utils/profileLogic.js';
-import type { MediaItem, PulledTelegramPost, TelegramUserProfile } from './src/types.js';
+import type {
+  MediaItem,
+  NewsPost,
+  PulledTelegramPost,
+  QueuedRawPost,
+  TelegramUserProfile,
+} from './src/types.js';
 import {
   createEmptyWorkspaceState,
   mergeWorkspaceStates,
   sanitizeAdminsForRole,
+  sanitizeDraftQueue,
   type SharedWorkspaceState,
 } from './src/utils/workspaceSync.js';
+import {
+  enqueueRawPosts,
+  queuedRawPostToPulled,
+  removeQueuedRawPost,
+  sanitizeRawQueue,
+} from './src/utils/rawQueueLogic.js';
 import {
   computeFeedAverageViews,
   computeLogicalDraftSchedule,
@@ -846,6 +859,12 @@ const DEFAULT_TARGET_CHANNEL = (
 const registeredInvites = new Map<string, TelegramUserProfile>();
 let invitesInitialized = false;
 let sharedWorkspaceState: SharedWorkspaceState = sharedSessionStore.loadSync().workspace;
+sharedWorkspaceState.posts = sharedWorkspaceState.posts.filter((p) => !p.publishedToChannelAt);
+sharedWorkspaceState.drafts = sanitizeDraftQueue(sharedWorkspaceState.drafts);
+sharedWorkspaceState.rawQueue = sanitizeRawQueue(sharedWorkspaceState.rawQueue ?? [], {
+  deletedPostIds: sharedWorkspaceState.deletedPostIds,
+  existingPostIds: sharedWorkspaceState.posts.map((p) => p.id),
+});
 if (!sharedWorkspaceState.publisherConfig.targetChannel) {
   sharedWorkspaceState.publisherConfig = createDefaultPublisherConfig(DEFAULT_TARGET_CHANNEL);
 }
@@ -872,6 +891,58 @@ function withMemoryVerdictLock<T>(fn: () => Promise<T>): Promise<T> {
 
 function persistWorkspaceState() {
   void sharedSessionStore.updateWorkspace(sharedWorkspaceState);
+}
+
+function removePublishedPostsFromServerWorkspace(rawIds: Array<string | null | undefined>) {
+  const removeIds = Array.from(
+    new Set(rawIds.filter((id): id is string => typeof id === 'string' && id.trim().length > 0))
+  );
+  if (removeIds.length === 0) return;
+  const removeSet = new Set(removeIds);
+  const nextDeleted = Array.from(
+    new Set([...(sharedWorkspaceState.deletedPostIds ?? []), ...removeIds])
+  ).slice(-300);
+  sharedWorkspaceState = {
+    ...sharedWorkspaceState,
+    posts: sharedWorkspaceState.posts.filter((p) => !removeSet.has(p.id)),
+    rawQueue: (sharedWorkspaceState.rawQueue ?? []).filter((q) => !removeSet.has(q.id)),
+    deletedPostIds: nextDeleted,
+  };
+}
+
+function pulledPostToServerNewsPost(accepted: PulledTelegramPost): NewsPost {
+  const amharicBody = (accepted.processedText ?? accepted.text ?? '').trim();
+  const originalBody = (accepted.originalText ?? accepted.text ?? '').trim();
+  return {
+    id: accepted.id,
+    channelId: accepted.channelId,
+    sourceName: accepted.channelName,
+    sourceHandle: accepted.channelHandle,
+    verified: accepted.verified,
+    forwardedFrom: accepted.forwardedFrom,
+    timestamp: accepted.timestamp || 'now',
+    amharicText: amharicBody,
+    englishText: accepted.englishText,
+    isEnglishSource: accepted.isEnglishSource,
+    originalText: originalBody,
+    mediaItems: accepted.mediaItems,
+    upCount: 0,
+    downCount: 0,
+    vote: null,
+    bookmarked: false,
+    viewsCount: 0,
+    viewed: false,
+    comments: [],
+    adjusted: false,
+    telegramMessageId: accepted.messageId,
+    rawPulled: false,
+    postedAtMs: accepted.postedAtMs,
+    editorialVerdict: accepted.editorialVerdict,
+    polisherMode: accepted.polisherMode,
+    polisherDirective: accepted.polisherDirective,
+    storyThreadId: accepted.storyThreadId,
+    memoryId: accepted.memoryId,
+  };
 }
 
 function persistStoryMemories() {
@@ -1170,8 +1241,28 @@ async function processDueScheduledDraftsOnServer(): Promise<number> {
         persistStoryMemories();
       });
 
+      const removedPostIds = [nextDraft.sourcePostId].filter(
+        (id): id is string => Boolean(id && id.trim())
+      );
+      const removedSet = new Set(removedPostIds);
+      const nextDeletedIds =
+        removedPostIds.length > 0
+          ? Array.from(
+              new Set([...(sharedWorkspaceState.deletedPostIds ?? []), ...removedPostIds])
+            ).slice(-300)
+          : sharedWorkspaceState.deletedPostIds;
+
       sharedWorkspaceState = {
         ...sharedWorkspaceState,
+        posts:
+          removedSet.size > 0
+            ? sharedWorkspaceState.posts.filter((p) => !removedSet.has(p.id))
+            : sharedWorkspaceState.posts,
+        rawQueue:
+          removedSet.size > 0
+            ? (sharedWorkspaceState.rawQueue ?? []).filter((q) => !removedSet.has(q.id))
+            : sharedWorkspaceState.rawQueue,
+        deletedPostIds: nextDeletedIds,
         drafts: sharedWorkspaceState.drafts.map((d) =>
           d.id === nextDraft.id
             ? {
@@ -1437,6 +1528,12 @@ app.get('/api/workspace/state', async (req, res) => {
     ok: true,
     workspace: {
       ...sharedWorkspaceState,
+      posts: sharedWorkspaceState.posts.filter((p) => !p.publishedToChannelAt),
+      rawQueue: sanitizeRawQueue(sharedWorkspaceState.rawQueue ?? [], {
+        deletedPostIds: sharedWorkspaceState.deletedPostIds,
+        existingPostIds: sharedWorkspaceState.posts.map((p) => p.id),
+      }),
+      drafts: sanitizeDraftQueue(sharedWorkspaceState.drafts),
       admins: sanitizeAdminsForRole(sharedWorkspaceState.admins, caller.role),
     },
   });
@@ -1905,6 +2002,7 @@ type ChannelPollResult = {
   channelHandle: string;
   verified: boolean;
   posts: PulledTelegramPost[];
+  rawQueue?: QueuedRawPost[];
   latestMessageId: number | null;
   checkedCount?: number;
   filteredCount?: number;
@@ -2430,6 +2528,331 @@ const handleCronRefresh: express.RequestHandler = async (req, res) => {
 
 app.route('/api/telegram/cron-refresh').get(handleCronRefresh).post(handleCronRefresh);
 
+async function intakeSingleChannelToRawQueue(
+  cleanChannel: string,
+  cursor?: IncomingPostCursor,
+  options?: { bypassCache?: boolean }
+): Promise<ChannelPollResult> {
+  const pool = getSyncedGeminiPool();
+  const rawResult = await fetchRawChannelPoll(cleanChannel, {
+    bypassCache: options?.bypassCache,
+  });
+  const checkedCount = rawResult.posts.length;
+  if (!rawResult.available || rawResult.posts.length === 0) {
+    return {
+      ...rawResult,
+      posts: [],
+      rawQueue: sharedWorkspaceState.rawQueue ?? [],
+      checkedCount,
+      filteredCount: 0,
+      aiWarning: pool.getStatus(),
+    };
+  }
+
+  const deletedIds = sharedWorkspaceState.deletedPostIds ?? [];
+  const deletedSet = new Set(deletedIds);
+  const existingPostIds = sharedWorkspaceState.posts.map((p) => p.id);
+  const existingPostSet = new Set(existingPostIds);
+
+  const filteredPosts = filterIncomingPostsSinceAdded(rawResult.posts, cursor).filter(
+    (post) => !deletedSet.has(post.id) && !existingPostSet.has(post.id)
+  );
+
+  const nonAdCandidates: PulledTelegramPost[] = [];
+  let immediateAdRejected = 0;
+  for (const post of filteredPosts) {
+    const normalizedText = normalizeCustomEmojiText(post.originalText ?? post.text ?? '').trim();
+    if (isPureAdOrEmptyPost(normalizedText, post.mediaItems.length)) {
+      immediateAdRejected += 1;
+      continue;
+    }
+    nonAdCandidates.push(post);
+  }
+
+  if (nonAdCandidates.length > 0) {
+    const enqueued = enqueueRawPosts(sharedWorkspaceState.rawQueue ?? [], nonAdCandidates, {
+      deletedPostIds: deletedIds,
+      existingPostIds,
+      paused: pool.isPaused(),
+    });
+    if (enqueued.addedCount > 0) {
+      sharedWorkspaceState = {
+        ...sharedWorkspaceState,
+        rawQueue: enqueued.queue,
+        updatedAt: Date.now(),
+      };
+      persistWorkspaceState();
+    }
+  }
+
+  return {
+    ...rawResult,
+    paused: pool.isPaused(),
+    posts: [],
+    rawQueue: sharedWorkspaceState.rawQueue ?? [],
+    checkedCount,
+    filteredCount: filteredPosts.length,
+    rejectedCount: immediateAdRejected,
+    aiWarning: pool.getStatus(),
+  };
+}
+
+let queueProcessMutex: Promise<void> = Promise.resolve();
+
+function withQueueProcessLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = queueProcessMutex;
+  let release!: () => void;
+  queueProcessMutex = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return prev
+    .catch(() => {})
+    .then(fn)
+    .finally(() => release());
+}
+
+async function processNextRawQueueItemOnServer(targetPostId?: string | null): Promise<{
+  outcome: 'empty' | 'paused' | 'accepted' | 'rejected' | 'halted';
+  processedPostId?: string;
+  acceptedPost?: PulledTelegramPost;
+  newsPost?: NewsPost;
+  rawQueue: QueuedRawPost[];
+  aiWarning: GeminiPoolStatus;
+}> {
+  return withQueueProcessLock(async () => {
+    const pool = getSyncedGeminiPool();
+    const currentQueue = sanitizeRawQueue(sharedWorkspaceState.rawQueue ?? [], {
+      deletedPostIds: sharedWorkspaceState.deletedPostIds,
+      existingPostIds: sharedWorkspaceState.posts.map((p) => p.id),
+    });
+
+  if (currentQueue.length !== (sharedWorkspaceState.rawQueue?.length ?? 0)) {
+    sharedWorkspaceState = {
+      ...sharedWorkspaceState,
+      rawQueue: currentQueue,
+    };
+    persistWorkspaceState();
+  }
+
+  if (currentQueue.length === 0) {
+    return {
+      outcome: 'empty',
+      rawQueue: [],
+      aiWarning: pool.getStatus(),
+    };
+  }
+
+  if (pool.isPaused()) {
+    const pausedQueue = currentQueue.map((q) => ({ ...q, status: 'paused' as const }));
+    sharedWorkspaceState = {
+      ...sharedWorkspaceState,
+      rawQueue: pausedQueue,
+      updatedAt: Date.now(),
+    };
+    persistWorkspaceState();
+    return {
+      outcome: 'paused',
+      rawQueue: pausedQueue,
+      aiWarning: pool.getStatus(),
+    };
+  }
+
+  const targetItem = targetPostId
+    ? currentQueue.find((item) => item.id === targetPostId)
+    : currentQueue[0];
+  if (!targetItem) {
+    return {
+      outcome: 'empty',
+      rawQueue: currentQueue,
+      aiWarning: pool.getStatus(),
+    };
+  }
+
+  // Mark item processing immediately
+  sharedWorkspaceState = {
+    ...sharedWorkspaceState,
+    rawQueue: (sharedWorkspaceState.rawQueue ?? []).map((q) =>
+      q.id === targetItem.id ? { ...q, status: 'processing', lastError: null } : q
+    ),
+  };
+
+  const activeWatermark =
+    sharedWorkspaceState.publisherConfig.targetChannel.trim() || DEFAULT_TARGET_CHANNEL;
+  const pulledCandidate = queuedRawPostToPulled(targetItem);
+
+  let pipelineOutcome!: Awaited<ReturnType<typeof processUpcomingPostsPipeline>>;
+  await withMemoryVerdictLock(async () => {
+    pipelineOutcome = await processUpcomingPostsPipeline({
+      rawPosts: [pulledCandidate],
+      options: {
+        maxPosts: 1,
+        maxProcessCount: 1,
+        perPostTimeoutMs: process.env.VERCEL ? 25_000 : 65_000,
+        batchBudgetMs: process.env.VERCEL ? 25_000 : 70_000,
+        requireAiCompletion: true,
+        shouldAbortBatch: () => getSyncedGeminiPool().isPaused(),
+        isPureAdOrEmptyFn: (text, mediaCount) => isPureAdOrEmptyPost(text, mediaCount),
+      },
+      checkRedundancy: async (post) => {
+        const verdict = await runConsistencyVerdictAgent({
+          pool,
+          memories: storyMemories,
+          candidate: {
+            postId: post.id,
+            channelHandle: post.channelHandle,
+            channelName: post.channelName,
+            messageId: post.messageId,
+            originalText: post.text.trim(),
+            excludeMemoryIds: [post.id],
+          },
+        });
+        if (verdict.aiWarning?.paused) {
+          syncAiPauseToWorkspace(verdict.aiWarning);
+        }
+        return verdict;
+      },
+      translatePost: async (rawOriginal, post) =>
+        translatePostWithEditorialSkill(rawOriginal, {
+          skipCoherenceAudit: true,
+          hasMedia: Boolean(post && post.mediaItems.length > 0),
+        }),
+      auditCoherence: async ({ amharicText, sourceText, englishText }) => {
+        const audited = await runCoherenceAuditAgent({
+          pool,
+          amharicText,
+          sourceText,
+          englishText,
+          preserveFormatting: false,
+        });
+        if (audited.aiWarning?.paused) {
+          syncAiPauseToWorkspace(audited.aiWarning);
+        }
+        return audited;
+      },
+      polishFinal: async ({ amharicText, sourceText, verdict }) => {
+        const polished = await runFinalJournalistAgent({
+          pool,
+          amharicText,
+          sourceText,
+          watermarkHandle: activeWatermark,
+          polisherMode: verdict.polisherMode,
+          polisherDirective: verdict.polisherDirective,
+          skipCoherenceAudit: true,
+        });
+        if (polished.aiWarning?.paused) {
+          syncAiPauseToWorkspace(polished.aiWarning);
+        }
+        return polished;
+      },
+      onPostAccepted: ({ post, verdict, memory, englishText, polishedAmharic }) => {
+        const memId = post.memoryId || `mem-${post.id}`;
+        const reportedSources = memory?.reportedBy ?? [];
+        const rawOrig = (post.originalText ?? '').trim();
+        storyMemories = recordStoryMemory(storyMemories, {
+          id: memId,
+          postId: post.id,
+          storyKey: verdict.storyKey,
+          storyThreadId: verdict.storyThreadId,
+          createdAt: post.postedAtMs || Date.now(),
+          channelHandle: normalizeChannelKey(post.channelHandle),
+          channelName: post.channelName,
+          messageId: post.messageId,
+          summary:
+            memory?.summary ||
+            englishText?.slice(0, 320) ||
+            rawOrig.slice(0, 320),
+          entities: memory?.entities ?? [],
+          claims: memory?.claims ?? [],
+          reportedBy: reportedSources,
+          sourceKind: memory ? normalizeMemorySourceKind(memory.sourceKind) : 'other',
+          confirmationCount: verdict.confirmationStage || 1,
+          confirmedSources: reportedSources,
+          originalText: rawOrig || polishedAmharic,
+          englishText,
+          amharicText: polishedAmharic,
+          publishedToChannel: false,
+        });
+        persistStoryMemories();
+      },
+    });
+  });
+
+  const nextStatus = pool.getStatus();
+  if (nextStatus.paused) {
+    syncAiPauseToWorkspace(nextStatus);
+  }
+
+  if (pipelineOutcome.posts.length > 0) {
+    const accepted = pipelineOutcome.posts[0];
+    const newsPost = pulledPostToServerNewsPost(accepted);
+    const updatedQueue = removeQueuedRawPost(sharedWorkspaceState.rawQueue ?? [], targetItem.id);
+    const existsInFeed = sharedWorkspaceState.posts.some((p) => p.id === newsPost.id);
+    sharedWorkspaceState = {
+      ...sharedWorkspaceState,
+      posts: existsInFeed
+        ? sharedWorkspaceState.posts.map((p) => (p.id === newsPost.id ? newsPost : p))
+        : [newsPost, ...sharedWorkspaceState.posts].slice(0, 120),
+      rawQueue: updatedQueue,
+      updatedAt: Date.now(),
+    };
+    persistWorkspaceState();
+    return {
+      outcome: 'accepted',
+      processedPostId: targetItem.id,
+      acceptedPost: accepted,
+      newsPost,
+      rawQueue: updatedQueue,
+      aiWarning: nextStatus,
+    };
+  }
+
+  if (pipelineOutcome.consistencyRejectedCount > 0 || pipelineOutcome.adOrEmptyRejectedCount > 0) {
+    const updatedQueue = removeQueuedRawPost(sharedWorkspaceState.rawQueue ?? [], targetItem.id);
+    const nextDeleted = Array.from(
+      new Set([...(sharedWorkspaceState.deletedPostIds ?? []), targetItem.id])
+    ).slice(-300);
+    sharedWorkspaceState = {
+      ...sharedWorkspaceState,
+      rawQueue: updatedQueue,
+      deletedPostIds: nextDeleted,
+      updatedAt: Date.now(),
+    };
+    persistWorkspaceState();
+    return {
+      outcome: 'rejected',
+      processedPostId: targetItem.id,
+      rawQueue: updatedQueue,
+      aiWarning: nextStatus,
+    };
+  }
+
+  const nextQueueStatus: QueuedRawPost['status'] = nextStatus.paused ? 'paused' : 'queued';
+  const retainedQueue = (sharedWorkspaceState.rawQueue ?? []).map((q) =>
+    q.id === targetItem.id
+      ? {
+          ...q,
+          status: nextQueueStatus,
+          lastError: nextStatus.paused
+            ? 'Paused while waiting for Gemini capacity'
+            : 'Retrying processing on next pass',
+        }
+      : q
+  );
+  sharedWorkspaceState = {
+    ...sharedWorkspaceState,
+    rawQueue: retainedQueue,
+    updatedAt: Date.now(),
+  };
+  persistWorkspaceState();
+  return {
+    outcome: 'halted',
+    processedPostId: targetItem.id,
+    rawQueue: retainedQueue,
+    aiWarning: nextStatus,
+  };
+  });
+}
+
 app.post('/api/telegram/refresh', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   try {
@@ -2443,12 +2866,24 @@ app.post('/api/telegram/refresh', async (req, res) => {
       rawChannels.length > 0 ? rawChannels : Array.from(cursorMap.keys()),
       50
     );
+    const intakeOnly = Boolean(req.body?.intakeOnly);
 
-    const sharedBatchBudgetMs = process.env.VERCEL ? 7_500 : 18_000;
-    const results =
-      targets.length > 0 && !pool.isPaused()
-        ? await pollTargetsSequentiallyOrBounded(targets, cursorMap, sharedBatchBudgetMs)
-        : [];
+    let results: ChannelPollResult[] = [];
+    if (intakeOnly) {
+      if (targets.length > 0 && !pool.isPaused()) {
+        results = await Promise.all(
+          targets.map((channel) =>
+            intakeSingleChannelToRawQueue(channel, cursorMap.get(channel), { bypassCache: true })
+          )
+        );
+      }
+    } else {
+      const sharedBatchBudgetMs = process.env.VERCEL ? 7_500 : 18_000;
+      results =
+        targets.length > 0 && !pool.isPaused()
+          ? await pollTargetsSequentiallyOrBounded(targets, cursorMap, sharedBatchBudgetMs)
+          : [];
+    }
 
     const status =
       targets.length > 0 ? getMtprotoStatusSnapshot() : await getMtprotoStatus();
@@ -2467,6 +2902,7 @@ app.post('/api/telegram/refresh', async (req, res) => {
       sessionConfigured: status.sessionConfigured,
       error: status.error,
       aiWarning: pool.getStatus(),
+      rawQueue: sharedWorkspaceState.rawQueue ?? [],
       results,
     });
   } finally {
@@ -2474,6 +2910,66 @@ app.post('/api/telegram/refresh', async (req, res) => {
       await releaseServerlessMtprotoClient();
     }
   }
+});
+
+app.post('/api/telegram/queue/process', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  await syncSharedStateFromRemote(req, res);
+  const caller = verifyWorkspaceCaller(req);
+  if (!caller.ok) {
+    res.status(caller.statusCode).json({ ok: false, error: caller.error });
+    return;
+  }
+  if (caller.role === 'admin' && caller.muted) {
+    res.status(403).json({ ok: false, error: 'Read-only admin cannot process queued posts.' });
+    return;
+  }
+
+  const targetPostId =
+    typeof req.body?.postId === 'string' && req.body.postId.trim()
+      ? req.body.postId.trim()
+      : null;
+
+  const outcome = await processNextRawQueueItemOnServer(targetPostId);
+  res.json({
+    ok: true,
+    ...outcome,
+  });
+});
+
+app.post('/api/telegram/queue/remove', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  await syncSharedStateFromRemote(req, res);
+  const caller = verifyWorkspaceCaller(req);
+  if (!caller.ok) {
+    res.status(caller.statusCode).json({ ok: false, error: caller.error });
+    return;
+  }
+  if (caller.role === 'admin' && caller.muted) {
+    res.status(403).json({ ok: false, error: 'Read-only admin cannot remove queued posts.' });
+    return;
+  }
+  const postId = typeof req.body?.postId === 'string' ? req.body.postId.trim() : '';
+  if (!postId) {
+    res.status(400).json({ ok: false, error: 'postId is required.' });
+    return;
+  }
+  const nextQueue = removeQueuedRawPost(sharedWorkspaceState.rawQueue ?? [], postId);
+  const nextDeleted = Array.from(
+    new Set([...(sharedWorkspaceState.deletedPostIds ?? []), postId])
+  ).slice(-300);
+  sharedWorkspaceState = {
+    ...sharedWorkspaceState,
+    rawQueue: nextQueue,
+    deletedPostIds: nextDeleted,
+    updatedAt: Date.now(),
+  };
+  persistWorkspaceState();
+  res.json({
+    ok: true,
+    rawQueue: nextQueue,
+    deletedPostIds: nextDeleted,
+  });
 });
 
 app.get('/api/telegram/poll', async (req, res) => {
@@ -3240,25 +3736,13 @@ app.post('/api/ai/journalist-polish', async (req, res) => {
     persistStoryMemories();
   });
 
+  const linkedDraft = draftId
+    ? sharedWorkspaceState.drafts.find((d) => d.id === draftId)
+    : undefined;
+  removePublishedPostsFromServerWorkspace([postId, linkedDraft?.sourcePostId]);
+
   sharedWorkspaceState = {
     ...sharedWorkspaceState,
-    posts: postId
-      ? sharedWorkspaceState.posts.map((p) =>
-          p.id === postId
-            ? {
-                ...p,
-                amharicText: polished.polishedText,
-                adjusted: true,
-                publishedToChannelAt: publishedAt,
-                publishedChannelHandle: resolvedChatId,
-                publishedTelegramMessageId: pubResult.messageId ?? null,
-                editorialVerdict: verdict.verdict,
-                polisherMode: effectiveMode,
-                storyThreadId: verdict.storyThreadId,
-              }
-            : p
-        )
-      : sharedWorkspaceState.posts,
     drafts: draftId
       ? sharedWorkspaceState.drafts.map((d) =>
           d.id === draftId
@@ -3516,20 +4000,10 @@ app.post('/api/telegram/publish', async (req, res) => {
     persistStoryMemories();
   });
 
+  removePublishedPostsFromServerWorkspace([postId, linkedDraft?.sourcePostId]);
+
   sharedWorkspaceState = {
     ...sharedWorkspaceState,
-    posts: postId
-      ? sharedWorkspaceState.posts.map((p) =>
-          p.id === postId
-            ? {
-                ...p,
-                publishedToChannelAt: publishedAt,
-                publishedChannelHandle: resolvedChatId,
-                publishedTelegramMessageId: result.messageId ?? null,
-              }
-            : p
-        )
-      : sharedWorkspaceState.posts,
     drafts: draftId
       ? sharedWorkspaceState.drafts.map((d) =>
           d.id === draftId
@@ -3615,6 +4089,35 @@ app.post('/api/ai/agent', async (req, res) => {
   const pool = getSyncedGeminiPool();
   const excludeIds = [postId, sourcePostId].filter((id): id is string => Boolean(id && id.trim()));
 
+  const alreadyPolished = Boolean(req.body?.alreadyPolished);
+
+  const normalizeDraftCompare = (value: string) =>
+    value
+      .replace(/(?:\n\s*@[a-zA-Z0-9_]{3,64})+\s*$/g, '')
+      .trim()
+      .replace(/\s+/g, ' ')
+      .toLowerCase();
+  const incomingDraftKey = normalizeDraftCompare(amharicText || sourceText);
+  const existingDuplicateDraft = sharedWorkspaceState.drafts.find(
+    (d) =>
+      (excludeIds.length > 0 && d.sourcePostId && excludeIds.includes(d.sourcePostId)) ||
+      (d.status !== 'published' &&
+        incomingDraftKey.length >= 24 &&
+        normalizeDraftCompare(d.amharicText || d.sourceText || '') === incomingDraftKey)
+  );
+  if (existingDuplicateDraft) {
+    res.json({
+      ok: true,
+      rejected: true,
+      tool: 'rejected_duplicate',
+      verdict: 'reject_duplicate',
+      published: false,
+      reason: 'Duplicate post already in Drafts queue.',
+      aiWarning: pool.getStatus(),
+    });
+    return;
+  }
+
   // Isolated Agent 2 Consistency & Weekly Memory Verdict Check BEFORE routing or publishing
   const verdict = await withMemoryVerdictLock(async () =>
     runConsistencyVerdictAgent({
@@ -3665,8 +4168,11 @@ app.post('/api/ai/agent', async (req, res) => {
     hasTargetChannel: Boolean(targetChannel && getEffectiveBotToken()),
     averageViews,
     postViewsCount,
-    pendingDraftsCount: sharedWorkspaceState.drafts.filter((d) => d.status !== 'published').length,
+    pendingDraftsCount: sanitizeDraftQueue(sharedWorkspaceState.drafts).filter(
+      (d) => d.status !== 'published'
+    ).length,
     defaultGapMinutes: sharedWorkspaceState.publisherConfig.defaultGapMinutes || 120,
+    preserveAmharicText: alreadyPolished,
   });
 
   if (decision.aiWarning?.paused) {
@@ -3684,7 +4190,6 @@ app.post('/api/ai/agent', async (req, res) => {
 
   // Execute autonomous channel publish ONLY when autonomousPostEnabled === true
   if (decision.tool === 'publish_post' && autonomousPostEnabled && targetChannel) {
-    const alreadyPolished = Boolean(req.body?.alreadyPolished);
     const polished = alreadyPolished
       ? {
           ok: true,
@@ -3738,6 +4243,8 @@ app.post('/api/ai/agent', async (req, res) => {
         });
         persistStoryMemories();
       });
+
+      removePublishedPostsFromServerWorkspace([postId, sourcePostId]);
 
       sharedWorkspaceState = {
         ...sharedWorkspaceState,

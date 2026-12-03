@@ -21,6 +21,7 @@ interface TopBarProps {
 const TAB_TITLES: Record<NavTab, string> = {
   feed: 'Home',
   explore: 'Explore',
+  queue: 'Queue',
   drafts: 'Drafts',
   sources: 'Telegram',
   profile: 'Profile',

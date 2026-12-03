@@ -99,6 +99,7 @@ export function normalizePersistedAppState(raw: unknown): PersistedAppState {
       admins: Array.isArray(rawWs.admins) ? rawWs.admins : emptyWs.admins,
       channels: Array.isArray(rawWs.channels) ? rawWs.channels : emptyWs.channels,
       posts: Array.isArray(rawWs.posts) ? rawWs.posts : emptyWs.posts,
+      rawQueue: Array.isArray(rawWs.rawQueue) ? rawWs.rawQueue : emptyWs.rawQueue,
       drafts: Array.isArray(rawWs.drafts) ? rawWs.drafts : emptyWs.drafts,
       publisherConfig:
         rawWs.publisherConfig && typeof rawWs.publisherConfig === 'object'

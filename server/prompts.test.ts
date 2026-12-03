@@ -156,6 +156,13 @@ test('stripUnrelatedBottomAds removes betting/casino sponsor lines and keeps rea
     stripUnrelatedBottomAds(input),
     '🚨 Breaking: Manchester United are searching for a new sporting director.\nJason Wilcox left on Tuesday.'
   );
+
+  const inlineSponsor =
+    '🗣️ Toby Alderweireld: "ትክክል ብትሆንም እንኳ ዝም በል!" 💧 Rainbet.com the #1 Non-KYC Crypto Casino & Sportsbook @rainbetcom';
+  assert.equal(
+    stripUnrelatedBottomAds(inlineSponsor),
+    '🗣️ Toby Alderweireld: "ትክክል ብትሆንም እንኳ ዝም በል!"'
+  );
 });
 
 test('isPureAdOrEmptyPost rejects empty posts and pure casino/betting promos while keeping news posts', () => {

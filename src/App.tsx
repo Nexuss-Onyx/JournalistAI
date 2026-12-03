@@ -24,6 +24,8 @@ import type {
   NewsPost,
   PinnedMessageInfo,
   PublisherConfig,
+  PulledTelegramPost,
+  QueuedRawPost,
   TelegramAuthStatusResponse,
   TelegramChannel,
   TelegramPollResponse,
@@ -84,12 +86,20 @@ import { MobileBottomNav } from './components/MobileBottomNav';
 import { ChannelsView } from './components/ChannelsView';
 import { DraftsView } from './components/DraftsView';
 import { ExploreView } from './components/ExploreView';
+import { QueueView } from './components/QueueView';
 import { ProfileView } from './components/ProfileView';
 import { InvitationGate } from './components/InvitationGate';
 import { TelegramSessionGate } from './components/TelegramSessionGate';
 import { BrandMark } from './components/BrandMark';
 import {
+  removePublishedPostFromFeed,
+  removeQueuedRawPost,
+  sanitizeRawQueue,
+} from './utils/rawQueueLogic';
+import {
   mergeWorkspaceStates,
+  sanitizeAdminsForRole,
+  sanitizeDraftQueue,
   shouldShowTelegramSessionNotice,
   type SharedWorkspaceState,
 } from './utils/workspaceSync';
@@ -114,6 +124,7 @@ const STORAGE_KEY_GROUP_MSGS = 'journalist_ai_group_msgs_v2';
 const STORAGE_KEY_INVITE_SESSION = 'journalist_ai_invite_session_v1';
 const STORAGE_KEY_PUBLISHER = 'journalist_ai_publisher_v1';
 const STORAGE_KEY_DELETED_POST_IDS = 'journalist_ai_deleted_posts_v1';
+const STORAGE_KEY_RAW_QUEUE = 'journalist_ai_raw_queue_v1';
 const DEFAULT_TARGET_CHANNEL = '@united_editor';
 const POLL_INTERVAL_MS = 20_000;
 
@@ -145,10 +156,23 @@ function loadInitialPosts(): NewsPost[] {
     if (!raw) return INITIAL_POSTS;
     const parsed = JSON.parse(raw) as NewsPost[];
     return Array.isArray(parsed)
-      ? parsed.filter((p) => !(p.rawPulled && !p.amharicText?.trim()))
+      ? parsed.filter(
+          (p) => !p.publishedToChannelAt && !(p.rawPulled && !p.amharicText?.trim())
+        )
       : INITIAL_POSTS;
   } catch {
     return INITIAL_POSTS;
+  }
+}
+
+function loadInitialRawQueue(): QueuedRawPost[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_RAW_QUEUE);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as QueuedRawPost[];
+    return Array.isArray(parsed) ? sanitizeRawQueue(parsed) : [];
+  } catch {
+    return [];
   }
 }
 
@@ -157,7 +181,7 @@ function loadInitialDrafts(): DraftPost[] {
     const raw = localStorage.getItem(STORAGE_KEY_DRAFTS);
     if (!raw) return INITIAL_DRAFTS;
     const parsed = JSON.parse(raw) as DraftPost[];
-    return Array.isArray(parsed) ? parsed : INITIAL_DRAFTS;
+    return Array.isArray(parsed) ? sanitizeDraftQueue(parsed) : INITIAL_DRAFTS;
   } catch {
     return INITIAL_DRAFTS;
   }
@@ -322,6 +346,9 @@ export default function App() {
   const isOwnerSession = canManageAdmins(inviteSession?.role);
 
   const [posts, setPosts] = useState<NewsPost[]>(loadInitialPosts);
+  const [rawQueue, setRawQueue] = useState<QueuedRawPost[]>(loadInitialRawQueue);
+  const [processingQueuePostId, setProcessingQueuePostId] = useState<string | null>(null);
+  const [drainingRawQueue, setDrainingRawQueue] = useState(false);
   const [drafts, setDrafts] = useState<DraftPost[]>(loadInitialDrafts);
   const [publisherConfig, setPublisherConfig] = useState<PublisherConfig>(
     loadInitialPublisherConfig
@@ -380,6 +407,7 @@ export default function App() {
 
   const feedTopRef = useRef<HTMLDivElement>(null);
   const postsRef = useRef<NewsPost[]>(posts);
+  const rawQueueRef = useRef<QueuedRawPost[]>(rawQueue);
   const deletedPostIdsRef = useRef<string[]>(deletedPostIds);
   const draftsRef = useRef<DraftPost[]>(drafts);
   const publisherConfigRef = useRef<PublisherConfig>(publisherConfig);
@@ -393,7 +421,7 @@ export default function App() {
     >
   >(new Map());
   const inFlightScheduledDraftsRef = useRef<Set<string>>(new Set());
-  const autoRoutedPostIdsRef = useRef<Set<string>>(new Set());
+  const queueDrainBusyRef = useRef(false);
   const lastPollAtRef = useRef<number>(0);
   const lastLocalMutationAtRef = useRef<number>(0);
   const lastPushedUpdatedAtRef = useRef<number>(0);
@@ -405,6 +433,7 @@ export default function App() {
   operationsPausedRef.current = isOperationsPaused;
 
   postsRef.current = posts;
+  rawQueueRef.current = rawQueue;
   deletedPostIdsRef.current = deletedPostIds;
   draftsRef.current = drafts;
   publisherConfigRef.current = publisherConfig;
@@ -429,6 +458,14 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [posts]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_RAW_QUEUE, JSON.stringify(rawQueue));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [rawQueue]);
 
   useEffect(() => {
     try {
@@ -648,6 +685,7 @@ export default function App() {
           (remote.admins && remote.admins.length > 0) ||
             (remote.channels && remote.channels.length > 0) ||
             (remote.posts && remote.posts.length > 0) ||
+            (remote.rawQueue && remote.rawQueue.length > 0) ||
             (remote.deletedPostIds && remote.deletedPostIds.length > 0) ||
             (remote.drafts && remote.drafts.length > 0) ||
             remote.publisherConfig?.targetChannel ||
@@ -671,6 +709,7 @@ export default function App() {
               admins,
               channels: channelsRef.current,
               posts: postsRef.current,
+              rawQueue: rawQueueRef.current,
               drafts,
               publisherConfig: publisherConfigRef.current,
               adminGroup,
@@ -708,15 +747,27 @@ export default function App() {
             deletedPostIdsRef.current = nextDeletedIds;
             setDeletedPostIds(nextDeletedIds);
           }
-          if (merged.posts.length > 0 || nextDeletedIds.length > 0) {
+          if (
+            merged.posts.length > 0 ||
+            nextDeletedIds.length > 0 ||
+            (!localIsNewer && remote.posts !== undefined)
+          ) {
             const sanitizedPosts = merged.posts.filter(
-              (p) => !(p.rawPulled && !p.amharicText?.trim())
+              (p) => !p.publishedToChannelAt && !(p.rawPulled && !p.amharicText?.trim())
             );
             postsRef.current = sanitizedPosts;
             setPosts(sanitizedPosts);
           }
+          if (!queueDrainBusyRef.current) {
+            const nextQueue = sanitizeRawQueue(merged.rawQueue ?? [], {
+              deletedPostIds: nextDeletedIds,
+              existingPostIds: merged.posts.map((p) => p.id),
+            });
+            rawQueueRef.current = nextQueue;
+            setRawQueue(nextQueue);
+          }
           if (merged.drafts.length > 0) {
-            setDrafts(merged.drafts);
+            setDrafts(sanitizeDraftQueue(merged.drafts));
           }
           if (merged.publisherConfig) {
             setPublisherConfig(merged.publisherConfig);
@@ -1073,6 +1124,16 @@ export default function App() {
           ids.add(Math.floor(post.telegramMessageId));
         }
       }
+      for (const queued of rawQueueRef.current) {
+        if (queued.channelId !== channelId) continue;
+        if (
+          typeof queued.messageId === 'number' &&
+          Number.isFinite(queued.messageId) &&
+          queued.messageId >= 0
+        ) {
+          ids.add(Math.floor(queued.messageId));
+        }
+      }
       const cleanHandle = channelHandle.replace(/^@+/, '').trim().toLowerCase();
       if (cleanHandle) {
         const prefix = `tg-${cleanHandle}-`;
@@ -1144,11 +1205,6 @@ export default function App() {
             deletedPostIds: deletedPostIdsRef.current,
           });
 
-          const previousIds = new Set([
-            ...postsRef.current.map((p) => p.id),
-            ...pendingPostsRef.current.map((p) => p.id),
-          ]);
-
           addedCount = merged.addedCount;
 
           if (
@@ -1163,13 +1219,6 @@ export default function App() {
             if (merged.addedCount > 0) {
               lastLocalMutationAtRef.current = Date.now();
               setLastMonitoredEventAt(Date.now());
-              const newlyAdded = [...merged.posts, ...merged.pendingPosts].filter(
-                (p) => !previousIds.has(p.id) && !autoRoutedPostIdsRef.current.has(p.id)
-              );
-              for (const incomingPost of newlyAdded) {
-                autoRoutedPostIdsRef.current.add(incomingPost.id);
-                void routeIncomingPostWithAgent(incomingPost);
-              }
             }
           }
         }
@@ -1230,8 +1279,232 @@ export default function App() {
 
       return addedCount;
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     [handleGeminiStatusUpdate, getChannelSkipMessageIds]
+  );
+
+  const syncRawQueueFromServer = useCallback((serverQueue: QueuedRawPost[] | undefined) => {
+    if (!Array.isArray(serverQueue)) return;
+    const existingIds = [
+      ...postsRef.current.map((p) => p.id),
+      ...pendingPostsRef.current.map((p) => p.id),
+    ];
+    const clean = sanitizeRawQueue(serverQueue, {
+      deletedPostIds: deletedPostIdsRef.current,
+      existingPostIds: existingIds,
+    });
+    rawQueueRef.current = clean;
+    setRawQueue(clean);
+  }, []);
+
+  const emitAcceptedQueuePostToFeed = useCallback((accepted: PulledTelegramPost) => {
+    const merged = applyPolledMessages({
+      existingPosts: postsRef.current,
+      pendingPosts: pendingPostsRef.current,
+      incoming: [accepted],
+      isScrolledDown: isScrolledDownRef.current,
+      deletedPostIds: deletedPostIdsRef.current,
+    });
+
+    if (
+      merged.addedCount > 0 ||
+      merged.posts !== postsRef.current ||
+      merged.pendingPosts !== pendingPostsRef.current
+    ) {
+      postsRef.current = merged.posts;
+      pendingPostsRef.current = merged.pendingPosts;
+      setPosts(merged.posts);
+      setPendingNewPosts(merged.pendingPosts);
+      if (merged.addedCount > 0) {
+        lastLocalMutationAtRef.current = Date.now();
+        setLastMonitoredEventAt(Date.now());
+      }
+    }
+
+    const nextChannels = channelsRef.current.map((ch) => {
+      if (ch.id !== accepted.channelId) return ch;
+      const msgId = Math.floor(accepted.messageId);
+      const currentBase =
+        typeof ch.baselineMessageId === 'number' && Number.isFinite(ch.baselineMessageId)
+          ? Math.floor(ch.baselineMessageId)
+          : null;
+      if (currentBase !== null && currentBase >= msgId) return ch;
+      return { ...ch, baselineMessageId: msgId };
+    });
+    channelsRef.current = nextChannels;
+    setChannels(nextChannels);
+  }, []);
+
+  const applyIntakeRefreshMetadata = useCallback(
+    (data: TelegramRefreshResponse) => {
+      if (data.aiWarning) {
+        handleGeminiStatusUpdate(data.aiWarning);
+      }
+      if (Array.isArray(data.rawQueue)) {
+        syncRawQueueFromServer(data.rawQueue);
+      }
+      if (!Array.isArray(data.results) || data.results.length === 0) return;
+
+      let channelsChanged = false;
+      const nextChannels = channelsRef.current.map((ch) => {
+        if (!ch.active) return ch;
+        const cleanHandle = ch.handle.replace(/^@+/, '').trim().toLowerCase();
+        const resItem = data.results.find(
+          (r) => ch.id === `ch-${r.channel}` || cleanHandle === r.channel
+        );
+        if (!resItem) return ch;
+
+        const hasBaseline =
+          typeof ch.baselineMessageId === 'number' &&
+          Number.isFinite(ch.baselineMessageId) &&
+          ch.baselineMessageId >= 0;
+        const maxQueuedForChannel = (data.rawQueue ?? [])
+          .filter((q) => q.channelId === ch.id && typeof q.messageId === 'number')
+          .reduce((max, q) => Math.max(max, Math.floor(q.messageId)), -1);
+        const latestMsg =
+          typeof resItem.latestMessageId === 'number' &&
+          Number.isFinite(resItem.latestMessageId) &&
+          resItem.latestMessageId >= 0
+            ? Math.floor(resItem.latestMessageId)
+            : null;
+
+        let nextBaseline = ch.baselineMessageId;
+        if (!hasBaseline && !resItem.paused && latestMsg !== null) {
+          nextBaseline = latestMsg;
+        } else if (hasBaseline) {
+          const baselineNum = Math.floor(ch.baselineMessageId as number);
+          const candidateMax =
+            maxQueuedForChannel > baselineNum
+              ? maxQueuedForChannel
+              : (resItem.filteredCount ?? 0) === 0 && latestMsg !== null && latestMsg > baselineNum
+                ? latestMsg
+                : baselineNum;
+          if (candidateMax > baselineNum) {
+            nextBaseline = candidateMax;
+          }
+        }
+
+        const nameChanged = Boolean(resItem.channelName && resItem.channelName !== ch.name);
+        const verifiedChanged = Boolean(resItem.verified && !ch.verified);
+        const baselineChanged = nextBaseline !== ch.baselineMessageId;
+        if (!nameChanged && !verifiedChanged && !baselineChanged) {
+          return ch;
+        }
+        channelsChanged = true;
+        return {
+          ...ch,
+          name: resItem.channelName || ch.name,
+          verified: resItem.verified || ch.verified,
+          baselineMessageId: nextBaseline,
+        };
+      });
+
+      if (channelsChanged) {
+        lastLocalMutationAtRef.current = Date.now();
+        channelsRef.current = nextChannels;
+        setChannels(nextChannels);
+      }
+    },
+    [handleGeminiStatusUpdate, syncRawQueueFromServer]
+  );
+
+  const drainRawQueue = useCallback(
+    async (options?: { maxItems?: number; targetPostId?: string }): Promise<{
+      processedCount: number;
+      acceptedCount: number;
+      paused: boolean;
+    }> => {
+      if (operationsPausedRef.current || !inviteCodeRef.current) {
+        return { processedCount: 0, acceptedCount: 0, paused: operationsPausedRef.current };
+      }
+      if (queueDrainBusyRef.current) {
+        return { processedCount: 0, acceptedCount: 0, paused: false };
+      }
+      if (rawQueueRef.current.length === 0 && !options?.targetPostId) {
+        return { processedCount: 0, acceptedCount: 0, paused: false };
+      }
+
+      queueDrainBusyRef.current = true;
+      setDrainingRawQueue(true);
+      const maxItems = options?.targetPostId ? 1 : (options?.maxItems ?? 12);
+      let processedCount = 0;
+      let acceptedCount = 0;
+      let pausedOutcome = false;
+
+      try {
+        while (processedCount < maxItems) {
+          if (operationsPausedRef.current) {
+            pausedOutcome = true;
+            break;
+          }
+          const nextItemId = options?.targetPostId || rawQueueRef.current[0]?.id;
+          if (!nextItemId) break;
+
+          setProcessingQueuePostId(nextItemId);
+          const response = await fetch('/api/telegram/queue/process', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-invite-code': inviteCodeRef.current,
+            },
+            cache: 'no-store',
+            body: JSON.stringify(
+              options?.targetPostId ? { postId: options.targetPostId } : { postId: nextItemId }
+            ),
+          });
+          if (!response.ok) break;
+
+          const data = (await response.json()) as {
+            ok?: boolean;
+            outcome?: 'empty' | 'paused' | 'accepted' | 'rejected' | 'halted';
+            processedPostId?: string;
+            acceptedPost?: PulledTelegramPost;
+            rawQueue?: QueuedRawPost[];
+            aiWarning?: GeminiWarningStatus | null;
+          };
+
+          if (data.aiWarning) {
+            handleGeminiStatusUpdate(data.aiWarning);
+          }
+
+          if (data.outcome === 'accepted' && data.acceptedPost) {
+            emitAcceptedQueuePostToFeed(data.acceptedPost);
+            acceptedCount += 1;
+          } else if (data.outcome === 'rejected' && data.processedPostId) {
+            const nextDeleted = Array.from(
+              new Set([...deletedPostIdsRef.current, data.processedPostId])
+            ).slice(-300);
+            deletedPostIdsRef.current = nextDeleted;
+            setDeletedPostIds(nextDeleted);
+          }
+
+          if (Array.isArray(data.rawQueue)) {
+            syncRawQueueFromServer(data.rawQueue);
+          }
+
+          processedCount += 1;
+
+          if (
+            data.outcome === 'empty' ||
+            data.outcome === 'paused' ||
+            data.outcome === 'halted'
+          ) {
+            if (data.outcome === 'paused') pausedOutcome = true;
+            break;
+          }
+
+          if (options?.targetPostId) break;
+        }
+      } catch {
+        // Leave remaining queued raw items untouched in Queue for retry
+      } finally {
+        setProcessingQueuePostId(null);
+        setDrainingRawQueue(false);
+        queueDrainBusyRef.current = false;
+      }
+
+      return { processedCount, acceptedCount, paused: pausedOutcome };
+    },
+    [emitAcceptedQueuePostToFeed, handleGeminiStatusUpdate, syncRawQueueFromServer]
   );
 
   const pollTelegramChannel = useCallback(
@@ -1357,17 +1630,13 @@ export default function App() {
 
   const canAccessApp = Boolean(inviteSession) && !sessionChecking;
 
-  // 20s polling engine + live SSE trigger + visibility/focus catch-up (auto-stops when operations paused)
-  useEffect(() => {
-    if (!canAccessApp || isOperationsPaused) return;
-
-    let cancelled = false;
-
-    async function pollAllActiveChannels(options?: { refresh?: boolean }) {
-      if (operationsPausedRef.current || cancelled) return;
-      const targets = getPollTargetUsernames(channelsRef.current);
-      if (targets.length === 0) return;
-
+  // 20s polling engine + live SSE trigger + visibility/focus catch-up (accumulates into Queue, then processes into Feed)
+  const intakeChannelsToQueue = useCallback(
+    async (
+      targets: string[],
+      options?: { drain?: boolean; signal?: AbortSignal }
+    ): Promise<TelegramRefreshResponse | null> => {
+      if (operationsPausedRef.current || targets.length === 0) return null;
       lastPollAtRef.current = Date.now();
       const channelCursors = targets.map((target) => {
         const matched = channelsRef.current.find(
@@ -1392,47 +1661,57 @@ export default function App() {
           skipMessageIds: skipMessageIds.length > 0 ? skipMessageIds : null,
         };
       });
-      const cursorByChannel = new Map<string, IncomingPostCursor>(
-        channelCursors.map((entry) => [
-          entry.channel,
-          {
-            afterMessageId: entry.afterMessageId,
-            sinceMs: entry.sinceMs,
-            skipMessageIds: entry.skipMessageIds,
-          },
-        ])
-      );
+
+      const res = await fetch('/api/telegram/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        cache: 'no-store',
+        signal: options?.signal,
+        body: JSON.stringify({
+          channels: targets,
+          channelCursors,
+          intakeOnly: true,
+        }),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as TelegramRefreshResponse;
+      applyIntakeRefreshMetadata(data);
+      setLastSyncedAt(data.lastSyncedAt || new Date().toISOString());
+      if (options?.drain !== false && !operationsPausedRef.current) {
+        void drainRawQueue({ maxItems: 10 });
+      }
+      return data;
+    },
+    [getChannelSkipMessageIds, applyIntakeRefreshMetadata, drainRawQueue]
+  );
+
+  useEffect(() => {
+    if (!canAccessApp || isOperationsPaused) return;
+
+    let cancelled = false;
+
+    async function pollAllActiveChannels() {
+      if (operationsPausedRef.current || cancelled) return;
+      const targets = getPollTargetUsernames(channelsRef.current);
+      if (targets.length === 0) {
+        if (rawQueueRef.current.length > 0) {
+          void drainRawQueue({ maxItems: 10 });
+        }
+        return;
+      }
 
       try {
-        const res = await fetch('/api/telegram/refresh', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          cache: 'no-store',
-          body: JSON.stringify({ channels: targets, channelCursors }),
-        });
-        if (res.ok && !cancelled) {
-          const data = (await res.json()) as TelegramRefreshResponse;
-          if (data.aiWarning) {
-            handleGeminiStatusUpdate(data.aiWarning);
-          }
-          if (Array.isArray(data.results)) {
-            for (const item of data.results) {
-              const override = cursorByChannel.get(item.channel);
-              applyPollPayload(
-                item,
-                override ? { cursorOverride: override } : undefined
-              );
-            }
-          }
-          setLastSyncedAt(data.lastSyncedAt || new Date().toISOString());
+        const data = await intakeChannelsToQueue(targets, { drain: false });
+        if (!cancelled && data && !operationsPausedRef.current) {
+          await drainRawQueue({ maxItems: 10 });
           return;
         }
       } catch {
-        // Fallback below only if refresh endpoint fails and not paused
+        // Fallback below only if intake refresh fails and not paused
       }
 
       if (!cancelled && !operationsPausedRef.current && targets.length === 1) {
-        await pollTelegramChannel(targets[0], options);
+        await pollTelegramChannel(targets[0], { refresh: true });
         if (!cancelled) {
           setLastSyncedAt(new Date().toISOString());
         }
@@ -1447,12 +1726,12 @@ export default function App() {
       if (!shouldTriggerImmediatePoll(lastPollAtRef.current, Date.now(), 3000)) {
         return;
       }
-      void pollAllActiveChannels({ refresh: true });
+      void pollAllActiveChannels();
     }
 
-    void pollAllActiveChannels({ refresh: true });
+    void pollAllActiveChannels();
     const timer = window.setInterval(() => {
-      void pollAllActiveChannels({ refresh: true });
+      void pollAllActiveChannels();
     }, POLL_INTERVAL_MS);
 
     document.addEventListener('visibilitychange', handleWakeSync);
@@ -1480,7 +1759,7 @@ export default function App() {
           // Ignore malformed event payload
         }
         if (shouldTriggerImmediatePoll(lastPollAtRef.current, Date.now(), 5000)) {
-          void pollAllActiveChannels({ refresh: true });
+          void pollAllActiveChannels();
         }
       });
       eventSource.addEventListener('telegram_update', (evt) => {
@@ -1505,14 +1784,7 @@ export default function App() {
           : activeTargets.filter((target) => updatedChannels.includes(target));
 
         if (targetsToRefresh.length > 0) {
-          lastPollAtRef.current = Date.now();
-          void Promise.all(
-            targetsToRefresh.map((t) => pollTelegramChannel(t, { refresh: true }))
-          ).then(() => {
-            if (!cancelled) {
-              setLastSyncedAt(new Date().toISOString());
-            }
-          });
+          void intakeChannelsToQueue(targetsToRefresh, { drain: true }).catch(() => {});
         }
       });
     }
@@ -1531,9 +1803,8 @@ export default function App() {
     isOperationsPaused,
     activeChannelKeys,
     pollTelegramChannel,
-    applyPollPayload,
-    getChannelSkipMessageIds,
-    handleGeminiStatusUpdate,
+    intakeChannelsToQueue,
+    drainRawQueue,
   ]);
 
   const exploreCounts = useMemo(() => computeExploreCounts(posts), [posts]);
@@ -1788,20 +2059,29 @@ export default function App() {
         botIsAdmin: true,
         lastPublishedAt: sentAt,
       }));
-      if (params.postId) {
+      const linkedDraft = params.draftId
+        ? draftsRef.current.find((d) => d.id === params.draftId)
+        : undefined;
+      const removeIds = [params.postId, linkedDraft?.sourcePostId].filter(
+        (id): id is string => Boolean(id && id.trim())
+      );
+      if (removeIds.length > 0) {
         lastLocalMutationAtRef.current = sentAt;
-        setPosts((prev) =>
-          prev.map((p) =>
-            p.id === params.postId
-              ? {
-                  ...p,
-                  publishedToChannelAt: sentAt,
-                  publishedChannelHandle: resolvedChatId,
-                  publishedTelegramMessageId: data.messageId ?? null,
-                }
-              : p
-          )
-        );
+        const cleaned = removePublishedPostFromFeed({
+          posts: postsRef.current,
+          pendingPosts: pendingPostsRef.current,
+          deletedPostIds: deletedPostIdsRef.current,
+          postIds: removeIds,
+        });
+        postsRef.current = cleaned.posts;
+        pendingPostsRef.current = cleaned.pendingPosts;
+        deletedPostIdsRef.current = cleaned.deletedPostIds;
+        setPosts(cleaned.posts);
+        setPendingNewPosts(cleaned.pendingPosts);
+        setDeletedPostIds(cleaned.deletedPostIds);
+        if (commentPostId && removeIds.includes(commentPostId)) {
+          setCommentPostId(null);
+        }
       }
       if (params.draftId) {
         setDrafts((prev) =>
@@ -1971,7 +2251,8 @@ export default function App() {
       });
       const data = (await response.json()) as {
         ok?: boolean;
-        tool?: 'draft_post' | 'schedule_draft' | 'publish_post';
+        rejected?: boolean;
+        tool?: 'draft_post' | 'schedule_draft' | 'publish_post' | 'rejected_duplicate';
         published?: boolean;
         publishedAt?: number;
         amharicText?: string;
@@ -1981,15 +2262,37 @@ export default function App() {
         aiWarning?: GeminiWarningStatus | null;
       };
       handleGeminiStatusUpdate(data.aiWarning);
-      if (!response.ok || !data.ok) {
-        return { ok: false, error: data.error || 'AI agent failed.' };
+      if (!response.ok || !data.ok || data.rejected || data.tool === 'rejected_duplicate') {
+        return {
+          ok: false,
+          error: data.reason || data.error || 'Duplicate or invalid post was not queued.',
+        };
       }
 
       if (data.tool === 'publish_post' && data.published) {
+        const sentAt = data.publishedAt ?? Date.now();
         setPublisherConfig((prev) => ({
           ...prev,
-          lastPublishedAt: data.publishedAt ?? Date.now(),
+          lastPublishedAt: sentAt,
         }));
+        const linkedDraft = currentDraft.editingDraftId
+          ? draftsRef.current.find((d) => d.id === currentDraft.editingDraftId)
+          : undefined;
+        if (linkedDraft?.sourcePostId) {
+          lastLocalMutationAtRef.current = sentAt;
+          const cleaned = removePublishedPostFromFeed({
+            posts: postsRef.current,
+            pendingPosts: pendingPostsRef.current,
+            deletedPostIds: deletedPostIdsRef.current,
+            postIds: [linkedDraft.sourcePostId],
+          });
+          postsRef.current = cleaned.posts;
+          pendingPostsRef.current = cleaned.pendingPosts;
+          deletedPostIdsRef.current = cleaned.deletedPostIds;
+          setPosts(cleaned.posts);
+          setPendingNewPosts(cleaned.pendingPosts);
+          setDeletedPostIds(cleaned.deletedPostIds);
+        }
         if (currentDraft.editingDraftId) {
           setDrafts((prev) => removeDraft(prev, currentDraft.editingDraftId!));
         }
@@ -2039,104 +2342,6 @@ export default function App() {
       };
     } catch {
       return { ok: false, error: 'Network error calling AI publishing agent.' };
-    }
-  }
-
-  async function routeIncomingPostWithAgent(incomingPost: NewsPost) {
-    if (!canWrite || !inviteSession?.code || operationsPausedRef.current) return;
-    const cfg = publisherConfigRef.current;
-    const alreadyQueued = draftsRef.current.some((d) => d.sourcePostId === incomingPost.id);
-    if (alreadyQueued) return;
-
-    const amharicBody = incomingPost.amharicText.trim() || incomingPost.originalText.trim();
-    if (!amharicBody) return;
-
-    // Only auto-invoke agent on incoming posts when autonomousPostEnabled is ON,
-    // OR when a destination channel is already configured so drafts queue cleanly
-    if (!cfg.autonomousPostEnabled && !cfg.targetChannel.trim()) {
-      return;
-    }
-
-    try {
-      const response = await fetch('/api/ai/agent', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-invite-code': inviteSession.code,
-        },
-        body: JSON.stringify({
-          postId: incomingPost.id,
-          sourceHandle: incomingPost.sourceHandle,
-          sourceName: incomingPost.sourceName,
-          polisherMode: incomingPost.polisherMode,
-          polisherDirective: incomingPost.polisherDirective,
-          alreadyPolished: true,
-          amharicText: incomingPost.amharicText,
-          sourceText: incomingPost.originalText,
-          instruction: cfg.scheduleInstruction,
-          autonomousPostEnabled: cfg.autonomousPostEnabled,
-          targetChannel: cfg.targetChannel,
-          mediaItems: incomingPost.mediaItems ?? [],
-          averageViews: computeFeedAverageViews(postsRef.current),
-          postViewsCount: incomingPost.viewsCount,
-        }),
-      });
-      if (!response.ok) return;
-      const data = (await response.json()) as {
-        ok?: boolean;
-        tool?: 'draft_post' | 'schedule_draft' | 'publish_post';
-        published?: boolean;
-        publishedAt?: number;
-        amharicText?: string;
-        scheduledFor?: number | null;
-        reason?: string;
-        aiWarning?: GeminiWarningStatus | null;
-      };
-      handleGeminiStatusUpdate(data.aiWarning);
-      if (!data.ok) return;
-
-      if (data.tool === 'publish_post' && data.published) {
-        setPublisherConfig((prev) => ({
-          ...prev,
-          lastPublishedAt: data.publishedAt ?? Date.now(),
-        }));
-        showTransientChannelNotice(
-          `AI Agent auto-posted incoming dispatch to ${cfg.targetChannel}.`
-        );
-        return;
-      }
-
-      const queuedDraft: DraftPost = {
-        id: `draft-${incomingPost.id}`,
-        sourceText: incomingPost.originalText,
-        amharicText: data.amharicText || amharicBody,
-        sourceName: incomingPost.sourceName,
-        sourceHandle: incomingPost.sourceHandle,
-        mediaItems: incomingPost.mediaItems ?? [],
-        updatedAt: Date.now(),
-        timestampLabel: incomingPost.timestamp,
-        status: data.tool === 'schedule_draft' ? 'scheduled' : 'draft',
-        scheduledFor: data.tool === 'schedule_draft' ? (data.scheduledFor ?? null) : null,
-        pacingReason: data.reason,
-        sourcePostId: incomingPost.id,
-        sourceViewsCount: incomingPost.viewsCount,
-      };
-      setDrafts((prev) => {
-        if (prev.some((d) => d.sourcePostId === incomingPost.id)) return prev;
-        const next = upsertDraft(prev, queuedDraft);
-        if (data.tool === 'schedule_draft') {
-          return computeLogicalDraftSchedule({
-            drafts: next,
-            posts: postsRef.current,
-            instruction: cfg.scheduleInstruction,
-            lastPublishedAt: cfg.lastPublishedAt,
-            defaultGapMinutes: cfg.defaultGapMinutes,
-          }).drafts;
-        }
-        return next;
-      });
-    } catch {
-      // Ignore transient auto-routing network errors
     }
   }
 
@@ -2250,10 +2455,37 @@ export default function App() {
       };
       handleGeminiStatusUpdate(data.aiWarning);
 
-      if (data.polishedText) {
+      if (data.published) {
+        const publishedAt = data.publishedAt ?? Date.now();
+        lastLocalMutationAtRef.current = publishedAt;
+        const cleaned = removePublishedPostFromFeed({
+          posts: postsRef.current,
+          pendingPosts: pendingPostsRef.current,
+          deletedPostIds: deletedPostIdsRef.current,
+          postIds: [post.id],
+        });
+        postsRef.current = cleaned.posts;
+        pendingPostsRef.current = cleaned.pendingPosts;
+        deletedPostIdsRef.current = cleaned.deletedPostIds;
+        setPosts(cleaned.posts);
+        setPendingNewPosts(cleaned.pendingPosts);
+        setDeletedPostIds(cleaned.deletedPostIds);
+        if (commentPostId === post.id) {
+          setCommentPostId(null);
+        }
+        setPublisherConfig((prev) => ({
+          ...prev,
+          targetChannel: data.chatId || targetChannel,
+          channelVerified: true,
+          botIsAdmin: true,
+          lastPublishedAt: publishedAt,
+        }));
+        showTransientChannelNotice(
+          `Polished & posted to ${data.chatId || targetChannel}.`
+        );
+      } else if (data.polishedText) {
         const updatedAt = Date.now();
         lastLocalMutationAtRef.current = updatedAt;
-        const resolvedChatId = data.chatId || targetChannel;
         setPosts((prev) =>
           prev.map((p) =>
             p.id === post.id
@@ -2261,34 +2493,17 @@ export default function App() {
                   ...p,
                   amharicText: data.polishedText!,
                   adjusted: true,
-                  ...(data.published
-                    ? {
-                        publishedToChannelAt: data.publishedAt ?? updatedAt,
-                        publishedChannelHandle: resolvedChatId,
-                        publishedTelegramMessageId: data.messageId ?? null,
-                      }
-                    : {}),
                 }
               : p
           )
         );
-      }
-
-      if (data.published) {
-        setPublisherConfig((prev) => ({
-          ...prev,
-          targetChannel: data.chatId || targetChannel,
-          channelVerified: true,
-          botIsAdmin: true,
-          lastPublishedAt: data.publishedAt ?? Date.now(),
-        }));
-        showTransientChannelNotice(
-          `Polished & posted to ${data.chatId || targetChannel}.`
-        );
-      } else if (data.ok && data.polishedText) {
-        showTransientChannelNotice(
-          `Polished into human ${targetChannel} format.`
-        );
+        if (data.ok) {
+          showTransientChannelNotice(
+            `Polished into human ${targetChannel} format.`
+          );
+        } else {
+          showTransientChannelNotice(data.error || 'Could not polish post.');
+        }
       } else {
         showTransientChannelNotice(data.error || 'Could not polish post.');
       }
@@ -2370,6 +2585,24 @@ export default function App() {
           botIsAdmin: true,
           lastPublishedAt: sentAt,
         }));
+        const linkedDraft = currentDraft.editingDraftId
+          ? draftsRef.current.find((d) => d.id === currentDraft.editingDraftId)
+          : undefined;
+        if (linkedDraft?.sourcePostId) {
+          lastLocalMutationAtRef.current = sentAt;
+          const cleaned = removePublishedPostFromFeed({
+            posts: postsRef.current,
+            pendingPosts: pendingPostsRef.current,
+            deletedPostIds: deletedPostIdsRef.current,
+            postIds: [linkedDraft.sourcePostId],
+          });
+          postsRef.current = cleaned.posts;
+          pendingPostsRef.current = cleaned.pendingPosts;
+          deletedPostIdsRef.current = cleaned.deletedPostIds;
+          setPosts(cleaned.posts);
+          setPendingNewPosts(cleaned.pendingPosts);
+          setDeletedPostIds(cleaned.deletedPostIds);
+        }
         if (currentDraft.editingDraftId) {
           setDrafts((prev) =>
             prev.map((d) =>
@@ -2494,7 +2727,10 @@ export default function App() {
     channelsRef.current = nextChannels;
     setChannels(nextChannels);
     if (toggled && !toggled.active && !operationsPausedRef.current) {
-      void pollTelegramChannel(toggled.handle, { refresh: true });
+      const clean = toggled.handle.replace(/^@+/, '').trim().toLowerCase();
+      if (clean) {
+        void intakeChannelsToQueue([clean], { drain: true }).catch(() => {});
+      }
     }
   }
 
@@ -2534,7 +2770,10 @@ export default function App() {
       channelsRef.current = outcome.channels;
       setChannels(outcome.channels);
       if (!operationsPausedRef.current) {
-        void pollTelegramChannel(nextChannel.handle, { refresh: true });
+        const clean = nextChannel.handle.replace(/^@+/, '').trim().toLowerCase();
+        if (clean) {
+          void intakeChannelsToQueue([clean], { drain: true }).catch(() => {});
+        }
       }
     }
     return { added: outcome.added, error: outcome.error };
@@ -2914,6 +3153,44 @@ export default function App() {
     showTransientChannelNotice,
   ]);
 
+  const handleRemoveQueuedItem = useCallback(
+    async (postId: string) => {
+      if (!canWrite || !inviteSession?.code) return;
+      lastLocalMutationAtRef.current = Date.now();
+      const optimisticQueue = removeQueuedRawPost(rawQueueRef.current, postId);
+      const nextDeleted = Array.from(new Set([...deletedPostIdsRef.current, postId])).slice(-300);
+      rawQueueRef.current = optimisticQueue;
+      deletedPostIdsRef.current = nextDeleted;
+      setRawQueue(optimisticQueue);
+      setDeletedPostIds(nextDeleted);
+      try {
+        const res = await fetch('/api/telegram/queue/remove', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-invite-code': inviteSession.code,
+          },
+          body: JSON.stringify({ postId }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as {
+            rawQueue?: QueuedRawPost[];
+            deletedPostIds?: string[];
+          };
+          if (Array.isArray(data.deletedPostIds)) {
+            deletedPostIdsRef.current = data.deletedPostIds;
+            setDeletedPostIds(data.deletedPostIds);
+          }
+          syncRawQueueFromServer(data.rawQueue);
+        }
+      } catch {
+        // Keep optimistic removal locally
+      }
+      showTransientChannelNotice('Removed raw post from Queue');
+    },
+    [inviteSession?.code, syncRawQueueFromServer, showTransientChannelNotice]
+  );
+
   const handleManualRefresh = useCallback(async () => {
     if (isRefreshing) return;
     if (operationsPausedRef.current) {
@@ -2930,42 +3207,6 @@ export default function App() {
     quickPollTimersRef.current = [];
 
     const targets = getPollTargetUsernames(channelsRef.current);
-    const channelCursors = targets.map((target) => {
-      const matched = channelsRef.current.find(
-        (ch) =>
-          ch.id === `ch-${target}` ||
-          ch.handle.replace(/^@+/, '').trim().toLowerCase() === target
-      );
-      if (!matched) {
-        return {
-          channel: target,
-          afterMessageId: null,
-          sinceMs: null,
-          skipMessageIds: null,
-        };
-      }
-      const cursor = computeManualRefreshCursor({
-        channel: matched,
-      });
-      const skipMessageIds = getChannelSkipMessageIds(matched.id, matched.handle);
-      return {
-        channel: target,
-        afterMessageId: cursor.afterMessageId ?? null,
-        sinceMs: cursor.sinceMs ?? null,
-        skipMessageIds: skipMessageIds.length > 0 ? skipMessageIds : null,
-      };
-    });
-    const cursorByChannel = new Map<string, IncomingPostCursor>(
-      channelCursors.map((entry) => [
-        entry.channel,
-        {
-          afterMessageId: entry.afterMessageId,
-          sinceMs: entry.sinceMs,
-          skipMessageIds: entry.skipMessageIds,
-        },
-      ])
-    );
-
     const controller =
       typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timeoutId = controller
@@ -2979,39 +3220,20 @@ export default function App() {
     let pausedDuringRefresh = false;
 
     try {
-      const response = await fetch('/api/telegram/refresh', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        cache: 'no-store',
+      const data = await intakeChannelsToQueue(targets, {
+        drain: false,
         signal: controller?.signal,
-        body: JSON.stringify({ channels: targets, channelCursors }),
       });
-      if (response.ok) {
+      if (data) {
         handledViaRefreshEndpoint = true;
-        const data = (await response.json()) as TelegramRefreshResponse;
-        lastPollAtRef.current = Date.now();
-        if (data.aiWarning) {
-          handleGeminiStatusUpdate(data.aiWarning);
-        }
         if (data.paused || data.aiWarning?.paused) {
           pausedDuringRefresh = true;
         }
         if (Array.isArray(data.results)) {
           for (const item of data.results) {
-            if (item.available) {
-              availableCount += 1;
-            } else {
-              unavailableCount += 1;
-            }
-            const override = cursorByChannel.get(item.channel);
-            addedTotal += applyPollPayload(
-              item,
-              override ? { cursorOverride: override } : undefined
-            );
+            if (item.available) availableCount += 1;
+            else unavailableCount += 1;
           }
-        }
-        if (data.lastSyncedAt) {
-          setLastSyncedAt(data.lastSyncedAt);
         }
         setTelegramStatus((prev) => ({
           ...prev,
@@ -3031,6 +3253,11 @@ export default function App() {
         } else {
           void fetchSessionStatus(false);
         }
+        if (!pausedDuringRefresh && !operationsPausedRef.current) {
+          const drained = await drainRawQueue({ maxItems: 10 });
+          addedTotal += drained.acceptedCount;
+          if (drained.paused) pausedDuringRefresh = true;
+        }
       }
     } catch {
       // Fall back to regular single-channel polls below if needed
@@ -3040,12 +3267,7 @@ export default function App() {
 
     if (!handledViaRefreshEndpoint && targets.length > 0 && !operationsPausedRef.current) {
       const fallbackOutcomes = await Promise.all(
-        targets.map((target) =>
-          pollTelegramChannel(target, {
-            refresh: true,
-            cursorOverride: cursorByChannel.get(target),
-          })
-        )
+        targets.map((target) => pollTelegramChannel(target, { refresh: true }))
       );
       lastPollAtRef.current = Date.now();
       for (const outcome of fallbackOutcomes) {
@@ -3057,7 +3279,7 @@ export default function App() {
       setLastSyncedAt(new Date().toISOString());
     }
 
-    if (targets.length === 0) {
+    if (targets.length === 0 && rawQueueRef.current.length === 0) {
       showTransientChannelNotice('Add a Telegram channel first to listen for posts.');
     } else if (pausedDuringRefresh || operationsPausedRef.current) {
       showTransientChannelNotice(
@@ -3065,7 +3287,7 @@ export default function App() {
       );
     } else if (addedTotal > 0) {
       showTransientChannelNotice(
-        addedTotal === 1 ? 'Fetched 1 new post' : `Fetched ${addedTotal} new posts`
+        addedTotal === 1 ? 'Processed 1 new post to Feed' : `Processed ${addedTotal} new posts to Feed`
       );
     } else if (unavailableCount > 0 && availableCount === 0) {
       showTransientChannelNotice(
@@ -3073,6 +3295,8 @@ export default function App() {
           ? 'Could not reach target channel(s).'
           : 'Target unavailable via public preview. Connect MTProto in Profile if private.'
       );
+    } else if (rawQueueRef.current.length > 0) {
+      showTransientChannelNotice(`${rawQueueRef.current.length} raw post(s) in Queue`);
     } else {
       showTransientChannelNotice(
         targets.length === 1
@@ -3085,10 +3309,9 @@ export default function App() {
   }, [
     isRefreshing,
     telegramStatus.connected,
-    applyPollPayload,
+    intakeChannelsToQueue,
+    drainRawQueue,
     pollTelegramChannel,
-    getChannelSkipMessageIds,
-    handleGeminiStatusUpdate,
     fetchSessionStatus,
     showTransientChannelNotice,
   ]);
@@ -3204,6 +3427,7 @@ export default function App() {
           onOpenCompose={() => {
             if (canWrite) setComposeOpen(true);
           }}
+          queueCount={rawQueue.length}
           draftCount={drafts.length}
           channelCount={activeChannelCount}
           adminCount={admins.length}
@@ -3437,6 +3661,23 @@ export default function App() {
               }}
               onVerifyTargetChannel={handleVerifyTargetChannel}
               onToggleAutonomousPost={handleToggleAutonomousPost}
+            />
+          ) : activeTab === 'queue' ? (
+            <QueueView
+              items={rawQueue}
+              processingPostId={processingQueuePostId}
+              drainingAll={drainingRawQueue}
+              operationsPaused={isOperationsPaused}
+              readOnly={isReadOnly}
+              onProcessItem={(postId) => {
+                void drainRawQueue({ targetPostId: postId });
+              }}
+              onProcessAll={() => {
+                void drainRawQueue({ maxItems: 50 });
+              }}
+              onRemoveItem={(postId) => {
+                void handleRemoveQueuedItem(postId);
+              }}
             />
           ) : activeTab === 'drafts' ? (
             <DraftsView
@@ -3692,6 +3933,7 @@ export default function App() {
       <MobileBottomNav
         activeTab={activeTab}
         onSelectTab={handleSelectTab}
+        queueCount={rawQueue.length}
         draftCount={drafts.length}
         channelCount={activeChannelCount}
         adminCount={admins.length}

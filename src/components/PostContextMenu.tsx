@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import {
+  CalendarClock,
   ChevronDown,
   Copy,
-  FilePenLine,
   Languages,
   Plus,
   Send,
@@ -322,8 +322,8 @@ export function PostContextMenu({
                   }}
                   className="w-full px-3 py-2 rounded-xl flex items-center gap-3 text-left text-xs font-medium text-neutral-700 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-900 transition-colors cursor-pointer whitespace-nowrap"
                 >
-                  <FilePenLine className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
-                  <span>Save to Drafts</span>
+                  <CalendarClock className="w-3.5 h-3.5 text-neutral-500 shrink-0" />
+                  <span>Schedule for channel</span>
                 </button>
               )}
 

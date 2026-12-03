@@ -6,9 +6,10 @@ import {
   mergeWorkspaceStates,
   resolveEffectiveTelegramSession,
   sanitizeAdminsForRole,
+  sanitizeDraftQueue,
   shouldShowTelegramSessionNotice,
 } from './workspaceSync';
-import type { TelegramUserProfile } from '../types';
+import type { DraftPost, TelegramUserProfile } from '../types';
 
 test('sanitizeAdminsForRole exposes invitationCode only to owner', () => {
   const admins: TelegramUserProfile[] = [
@@ -348,13 +349,13 @@ test('mergeWorkspaceStates never rolls channel baselineMessageId backwards or do
   assert.equal(merged.posts[0].amharicText, 'የተተረጎመ ፖስት።');
 });
 
-test('mergeWorkspaceStates preserves publishedToChannelAt metadata when merging post updates', () => {
+test('mergeWorkspaceStates removes posts published to Telegram channel and strips processed/deleted items from rawQueue', () => {
   const base = mergeWorkspaceStates(
     createEmptyWorkspaceState(),
     {
       posts: [
         {
-          id: 'p-sent',
+          id: 'p-live',
           channelId: 'ch-1',
           sourceName: 'Source',
           sourceHandle: '@src',
@@ -370,31 +371,126 @@ test('mergeWorkspaceStates preserves publishedToChannelAt metadata when merging 
           viewed: true,
           comments: [],
           adjusted: false,
+        },
+        {
+          id: 'p-sent',
+          channelId: 'ch-1',
+          sourceName: 'Source',
+          sourceHandle: '@src',
+          verified: true,
+          timestamp: '1m',
+          amharicText: 'የወጣ ዜና።',
+          originalText: 'Sent News.',
+          upCount: 0,
+          downCount: 0,
+          vote: null,
+          bookmarked: false,
+          viewsCount: 10,
+          viewed: true,
+          comments: [],
+          adjusted: false,
           publishedToChannelAt: 1_700_000_500_000,
           publishedChannelHandle: '@united_editor',
           publishedTelegramMessageId: 42,
         },
       ],
-    },
-    { preferIncomingCollections: true }
-  );
-
-  const merged = mergeWorkspaceStates(
-    base,
-    {
-      posts: [
+      rawQueue: [
         {
-          ...base.posts[0],
-          publishedToChannelAt: undefined,
-          publishedChannelHandle: undefined,
-          publishedTelegramMessageId: undefined,
+          id: 'p-live',
+          messageId: 10,
+          channelId: 'ch-1',
+          channelName: 'Source',
+          channelHandle: '@src',
+          verified: true,
+          originalText: 'News.',
+          mediaItems: [],
+          postedAtMs: 1000,
+          timestamp: '1m',
+          queuedAt: 1000,
+          status: 'queued',
+        },
+        {
+          id: 'p-waiting',
+          messageId: 11,
+          channelId: 'ch-1',
+          channelName: 'Source',
+          channelHandle: '@src',
+          verified: true,
+          originalText: 'Still raw in queue',
+          mediaItems: [],
+          postedAtMs: 2000,
+          timestamp: 'now',
+          queuedAt: 2000,
+          status: 'queued',
         },
       ],
     },
     { preferIncomingCollections: true }
   );
 
-  assert.equal(merged.posts[0].publishedToChannelAt, 1_700_000_500_000);
-  assert.equal(merged.posts[0].publishedChannelHandle, '@united_editor');
-  assert.equal(merged.posts[0].publishedTelegramMessageId, 42);
+  assert.deepEqual(base.posts.map((p) => p.id), ['p-live']);
+  assert.deepEqual((base.rawQueue ?? []).map((q) => q.id), ['p-waiting']);
 });
+
+test('sanitizeDraftQueue drops duplicate-rejection cards and deduplicates pending drafts while keeping distinct/published ones', () => {
+  const baseDraft = (overrides: Partial<DraftPost>): DraftPost => ({
+    id: 'draft-1',
+    sourceText: 'Joel Glazer bought a property in Palm Beach.',
+    amharicText: 'ጆኤል ግሌዘር በፓም ቢች ግቢ ገዛ።\n\n@united_editor\n@united_editor',
+    sourceName: 'MUFC Source',
+    sourceHandle: '@tg_mufc',
+    mediaItems: [],
+    updatedAt: 1_700_000_000_000,
+    timestampLabel: '2m',
+    status: 'scheduled',
+    scheduledFor: 1_700_000_100_000,
+    pacingReason: 'Ready for next 2h slot',
+    ...overrides,
+  });
+
+  const input: DraftPost[] = [
+    baseDraft({
+      id: 'draft-rejected',
+      pacingReason: 'Exact same post already recorded from @tg_mufc this week.',
+    }),
+    baseDraft({
+      id: 'draft-dupe-source-1',
+      sourcePostId: 'post-99',
+      amharicText: 'ኦቨን ሃርግሪቭስ ስለ ዩናይትድ አስተያየት ሰጠ።\n\n@united_editor\n@united_editor',
+    }),
+    baseDraft({
+      id: 'draft-dupe-source-2',
+      sourcePostId: 'post-99',
+      amharicText: 'ኦቨን ሃርግሪቭስ ስለ ዩናይትድ አስተያየት ሰጠ (ሌላ ቅጂ)።',
+    }),
+    baseDraft({
+      id: 'draft-body-1',
+      sourcePostId: 'post-100',
+      amharicText: 'ብሩኖ ፈርናንዴዝ ከኤፍኤ ቅጣት ነፃ ሆኗል።\n\n@united_editor\n@united_editor',
+    }),
+    baseDraft({
+      id: 'draft-body-2',
+      sourcePostId: 'post-101',
+      amharicText: 'ብሩኖ ፈርናንዴዝ ከኤፍኤ ቅጣት ነፃ ሆኗል።',
+    }),
+    baseDraft({
+      id: 'draft-published-1',
+      sourcePostId: 'post-200',
+      status: 'published',
+      amharicText: 'ቀድሞ የወጣ ዜና ስለ ማንቸስተር ዩናይትድ ዝውውር።',
+    }),
+    baseDraft({
+      id: 'draft-published-2',
+      sourcePostId: 'post-201',
+      status: 'published',
+      amharicText: 'ቀድሞ የወጣ ዜና ስለ ማንቸስተር ዩናይትድ ዝውውር።',
+    }),
+  ];
+
+  const clean = sanitizeDraftQueue(input);
+  assert.deepEqual(
+    clean.map((d) => d.id),
+    ['draft-dupe-source-1', 'draft-body-1', 'draft-published-1', 'draft-published-2']
+  );
+});
+

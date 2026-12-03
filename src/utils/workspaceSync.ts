@@ -6,16 +6,19 @@ import type {
   NewsPost,
   PinnedMessageInfo,
   PublisherConfig,
+  QueuedRawPost,
   TelegramChannel,
   TelegramUserProfile,
 } from '../types.js';
 import { ensureAdminsHaveInvitationCodes } from './profileLogic.js';
 import { createDefaultPublisherConfig } from './publishingLogic.js';
+import { sanitizeRawQueue } from './rawQueueLogic.js';
 
 export interface SharedWorkspaceState {
   admins: TelegramUserProfile[];
   channels: TelegramChannel[];
   posts: NewsPost[];
+  rawQueue?: QueuedRawPost[];
   drafts: DraftPost[];
   publisherConfig: PublisherConfig;
   adminGroup: AdminGroupConfig;
@@ -37,6 +40,7 @@ export function createEmptyWorkspaceState(): SharedWorkspaceState {
     admins: [],
     channels: [],
     posts: [],
+    rawQueue: [],
     drafts: [],
     publisherConfig: createDefaultPublisherConfig(),
     adminGroup: { name: 'Admins Group', avatarUrl: null, pinnedMessage: null },
@@ -158,6 +162,53 @@ function mergePostsById(primary: NewsPost[], secondary: NewsPost[]): NewsPost[] 
   return result;
 }
 
+const REJECTED_DUPLICATE_REASON_RE =
+  /^(?:Exact same post already recorded\b|Duplicate (?:post|story|of)\b|Redundant(?:\s+(?:duplicate|source))?\b|Rejected as redundant)/i;
+
+function normalizeDraftDedupBody(text: string): string {
+  return text
+    .replace(/(?:\n\s*@[a-zA-Z0-9_]{3,64})+\s*$/g, '')
+    .trim()
+    .replace(/\s+/g, ' ')
+    .toLowerCase();
+}
+
+/**
+ * Removes any draft accidentally queued with a redundancy-rejection reason and
+ * deduplicates duplicate pending drafts sharing the same sourcePostId or body.
+ */
+export function sanitizeDraftQueue(drafts: DraftPost[]): DraftPost[] {
+  if (!Array.isArray(drafts) || drafts.length === 0) return [];
+  const seenIds = new Set<string>();
+  const seenSourcePostIds = new Set<string>();
+  const seenPendingBodies = new Set<string>();
+  const clean: DraftPost[] = [];
+
+  for (const draft of drafts) {
+    if (!draft || typeof draft.id !== 'string' || seenIds.has(draft.id)) continue;
+    if (
+      typeof draft.pacingReason === 'string' &&
+      REJECTED_DUPLICATE_REASON_RE.test(draft.pacingReason.trim())
+    ) {
+      continue;
+    }
+    if (draft.sourcePostId) {
+      if (seenSourcePostIds.has(draft.sourcePostId)) continue;
+      seenSourcePostIds.add(draft.sourcePostId);
+    }
+    if (draft.status !== 'published') {
+      const bodyKey = normalizeDraftDedupBody(draft.amharicText || draft.sourceText || '');
+      if (bodyKey.length >= 24) {
+        if (seenPendingBodies.has(bodyKey)) continue;
+        seenPendingBodies.add(bodyKey);
+      }
+    }
+    seenIds.add(draft.id);
+    clean.push(draft);
+  }
+  return clean;
+}
+
 export function mergeWorkspaceStates(
   base: SharedWorkspaceState,
   incoming: Partial<SharedWorkspaceState>,
@@ -207,14 +258,26 @@ export function mergeWorkspaceStates(
   ).filter(
     (post) =>
       !deletedPostSet.has(post.id) &&
+      !post.publishedToChannelAt &&
       !(post.rawPulled && !post.amharicText.trim())
   );
 
-  const nextDrafts = Array.isArray(incoming.drafts)
+  const rawNextDrafts = Array.isArray(incoming.drafts)
     ? preferIncoming
       ? incoming.drafts
       : mergeById(incoming.drafts, base.drafts)
     : base.drafts;
+  const nextDrafts = sanitizeDraftQueue(rawNextDrafts);
+
+  const rawNextQueue = Array.isArray(incoming.rawQueue)
+    ? preferIncoming
+      ? incoming.rawQueue
+      : mergeById(incoming.rawQueue, base.rawQueue ?? [])
+    : (base.rawQueue ?? []);
+  const nextRawQueue = sanitizeRawQueue(rawNextQueue, {
+    deletedPostIds: nextDeletedPostIds,
+    existingPostIds: nextPosts.map((p) => p.id),
+  });
 
   const nextPublisherConfig: PublisherConfig =
     incoming.publisherConfig && typeof incoming.publisherConfig === 'object'
@@ -266,6 +329,7 @@ export function mergeWorkspaceStates(
     admins: nextAdmins,
     channels: nextChannels,
     posts: nextPosts.slice(0, 120),
+    rawQueue: nextRawQueue,
     drafts: nextDrafts,
     publisherConfig: nextPublisherConfig,
     adminGroup: nextAdminGroup,

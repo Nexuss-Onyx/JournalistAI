@@ -769,16 +769,19 @@ export function ComposeModal({
                   </button>
                 )}
 
-                <button
-                  type="button"
-                  disabled={!draft.amharicText.trim() && !draft.sourceText.trim()}
-                  onClick={() => onPublishPost(draft)}
-                  title="Publish to app feed"
-                  className="h-10 px-5 rounded-full bg-neutral-950 text-white dark:bg-white dark:text-black text-xs font-semibold flex items-center gap-2 disabled:opacity-35 hover:opacity-85 transition-opacity cursor-pointer"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  <span>Publish</span>
-                </button>
+                {!draft.editingDraftId && (
+                  <button
+                    type="button"
+                    disabled={!draft.amharicText.trim() && !draft.sourceText.trim()}
+                    onClick={() => onPublishPost(draft)}
+                    title="Publish to Journalist AI feed"
+                    data-testid="compose-publish-feed-btn"
+                    className="h-10 px-5 rounded-full bg-neutral-950 text-white dark:bg-white dark:text-black text-xs font-semibold flex items-center gap-2 disabled:opacity-35 hover:opacity-85 transition-opacity cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    <span>Publish</span>
+                  </button>
+                )}
               </div>
             </>
           )}

@@ -294,12 +294,12 @@ export function DraftsView({
             <FilePenLine className="w-5 h-5" />
           </div>
           <p className="text-sm font-medium text-neutral-900 dark:text-neutral-100">
-            No saved drafts
+            No channel drafts queued
           </p>
           <p className="text-xs text-neutral-500 mt-1 max-w-xs">
             {readOnly
-              ? 'Read-only permission active. Saved drafts can only be edited when unmuted.'
-              : 'Save any dispatch as a draft to send it directly to your channel or schedule it in logical order.'}
+              ? 'Read-only permission active. Channel drafts can only be edited when unmuted.'
+              : `Drafts are strictly for posting or scheduling dispatches to ${publisherConfig.targetChannel || '@united_editor'} on Telegram.`}
           </p>
           {!readOnly && (
             <button

@@ -118,6 +118,7 @@ export async function runPublisherAgent(params: {
   postViewsCount: number;
   pendingDraftsCount: number;
   defaultGapMinutes: number;
+  preserveAmharicText?: boolean;
 }): Promise<AgentToolDecision> {
   const effectiveText = params.amharicText.trim() || params.sourceText.trim();
   const parsedHint = parseScheduleInstruction(params.instruction, params.defaultGapMinutes);
@@ -239,7 +240,9 @@ export async function runPublisherAgent(params: {
         : 'draft_post';
 
     const returnedText =
-      typeof args.amharicText === 'string' && args.amharicText.trim()
+      !params.preserveAmharicText &&
+      typeof args.amharicText === 'string' &&
+      args.amharicText.trim()
         ? args.amharicText.trim()
         : effectiveText;
     const returnedGap =

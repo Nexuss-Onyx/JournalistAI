@@ -1,5 +1,5 @@
 import React from 'react';
-import { Home, Search, FilePenLine, Send, Plus, User } from 'lucide-react';
+import { Home, Search, ListOrdered, FilePenLine, Send, Plus, User } from 'lucide-react';
 import type { NavTab, TelegramUserProfile } from '../types';
 import { BrandMark, ProfileAvatar } from './BrandMark';
 
@@ -7,6 +7,7 @@ interface DesktopNavRailProps {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
   onOpenCompose: () => void;
+  queueCount: number;
   draftCount: number;
   channelCount: number;
   adminCount: number;
@@ -18,6 +19,7 @@ export function DesktopNavRail({
   activeTab,
   onSelectTab,
   onOpenCompose,
+  queueCount,
   draftCount,
   channelCount,
   adminCount,
@@ -32,6 +34,7 @@ export function DesktopNavRail({
   }[] = [
     { id: 'feed', label: 'Feed', Icon: Home },
     { id: 'explore', label: 'Explore', Icon: Search },
+    { id: 'queue', label: 'Queue', Icon: ListOrdered, count: queueCount },
     { id: 'drafts', label: 'Drafts', Icon: FilePenLine, count: draftCount },
     { id: 'sources', label: 'Telegram', Icon: Send, count: channelCount },
     { id: 'profile', label: 'Profile', Icon: User, count: adminCount },

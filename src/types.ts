@@ -1,6 +1,6 @@
 export type PostCategory = 'All' | 'World' | 'Tech' | 'Economy' | 'Culture';
 
-export type NavTab = 'feed' | 'explore' | 'drafts' | 'sources' | 'profile';
+export type NavTab = 'feed' | 'explore' | 'queue' | 'drafts' | 'sources' | 'profile';
 
 export type ExploreFilter = 'liked' | 'disliked' | 'bookmarked' | null;
 
@@ -83,6 +83,23 @@ export interface PulledTelegramPost {
   memoryId?: string;
 }
 
+export interface QueuedRawPost {
+  id: string;
+  messageId: number;
+  channelId: string;
+  channelName: string;
+  channelHandle: string;
+  verified: boolean;
+  originalText: string;
+  mediaItems: MediaItem[];
+  forwardedFrom?: string;
+  postedAtMs: number;
+  timestamp: string;
+  queuedAt: number;
+  status?: 'queued' | 'processing' | 'paused';
+  lastError?: string | null;
+}
+
 export interface GeminiWarningStatus {
   model?: string;
   configured: boolean;
@@ -119,6 +136,7 @@ export interface TelegramPollResponse {
   channelHandle: string;
   verified: boolean;
   posts: PulledTelegramPost[];
+  rawQueue?: QueuedRawPost[];
   latestMessageId: number | null;
   checkedCount?: number;
   filteredCount?: number;
@@ -137,6 +155,7 @@ export interface TelegramRefreshResponse {
   sessionConfigured?: boolean;
   error?: string | null;
   aiWarning?: GeminiWarningStatus | null;
+  rawQueue?: QueuedRawPost[];
   results: TelegramPollResponse[];
 }
 

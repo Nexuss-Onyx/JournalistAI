@@ -1,10 +1,11 @@
 import React from 'react';
-import { Home, FilePenLine, Send, User } from 'lucide-react';
+import { Home, ListOrdered, FilePenLine, Send, User } from 'lucide-react';
 import type { NavTab } from '../types';
 
 interface MobileBottomNavProps {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
+  queueCount: number;
   draftCount: number;
   channelCount: number;
   adminCount: number;
@@ -13,6 +14,7 @@ interface MobileBottomNavProps {
 export function MobileBottomNav({
   activeTab,
   onSelectTab,
+  queueCount,
   draftCount,
   channelCount,
   adminCount,
@@ -24,6 +26,7 @@ export function MobileBottomNav({
     badge?: number;
   }[] = [
     { id: 'feed', label: 'Mobile Feed', Icon: Home },
+    { id: 'queue', label: 'Mobile Queue', Icon: ListOrdered, badge: queueCount },
     { id: 'drafts', label: 'Mobile Drafts', Icon: FilePenLine, badge: draftCount },
     { id: 'sources', label: 'Mobile Telegram Sources', Icon: Send, badge: channelCount },
     { id: 'profile', label: 'Mobile Profile', Icon: User, badge: adminCount },
@@ -33,7 +36,7 @@ export function MobileBottomNav({
     <nav
       aria-label="Mobile navigation"
       data-testid="mobile-bottom-nav"
-      className="md:hidden fixed bottom-0 left-0 right-0 z-30 min-h-[52px] pb-[env(safe-area-inset-bottom)] bg-white/95 dark:bg-black/95 backdrop-blur-md border-t border-neutral-200 dark:border-neutral-900 grid grid-cols-4"
+      className="md:hidden fixed bottom-0 left-0 right-0 z-30 min-h-[52px] pb-[env(safe-area-inset-bottom)] bg-white/95 dark:bg-black/95 backdrop-blur-md border-t border-neutral-200 dark:border-neutral-900 grid grid-cols-5"
     >
       {items.map(({ id, label, Icon, badge }) => {
         const isActive = activeTab === id;
