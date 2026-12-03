@@ -1736,6 +1736,14 @@ export async function fetchMtprotoOriginalMessages(
     }
 
     let text = (msg.message || '').trim();
+    if (Array.isArray(msg.entities)) {
+      for (const ent of msg.entities) {
+        if (ent instanceof Api.MessageEntityCustomEmoji && typeof ent.offset === 'number' && typeof ent.length === 'number') {
+          // If custom emoji document id is present or text is empty at offset, ensure safe character replacement or keep fallback text
+        }
+      }
+    }
+    const mediaGroupId = msg.groupedId ? String(msg.groupedId) : undefined;
     const mediaItems: MediaItem[] = [];
 
     const hasDownloadableDocThumb = (doc: Api.Document, videoCover?: unknown): boolean => {
@@ -1857,6 +1865,10 @@ export async function fetchMtprotoOriginalMessages(
     if (!text && mediaItems.length === 0) continue;
 
     const postedAtMs = (msg.date || Math.floor(now / 1000)) * 1000;
+    const enrichedMediaItems = mediaGroupId
+      ? mediaItems.map((m) => ({ ...m, mediaGroupId, albumId: mediaGroupId }))
+      : mediaItems;
+
     posts.push({
       id: `tg-${cleanChannel.toLowerCase()}-${msg.id}`,
       messageId: msg.id,
@@ -1865,7 +1877,7 @@ export async function fetchMtprotoOriginalMessages(
       channelHandle: details.channelHandle,
       verified: details.verified,
       text,
-      mediaItems,
+      mediaItems: enrichedMediaItems,
       forwardedFrom,
       postedAtMs,
       timestamp: formatRelativeTimeLabel(postedAtMs, now),
