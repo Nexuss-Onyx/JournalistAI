@@ -25,6 +25,8 @@ interface ExploreViewProps {
   posts: NewsPost[];
   channels: TelegramChannel[];
   selectedChannelId: string | null;
+  sendingPostIds?: Set<string>;
+  targetChannelLabel?: string;
   readOnly?: boolean;
   onSelectChannel: (channelId: string | null) => void;
   onVote: (postId: string, direction: 'up' | 'down') => void;
@@ -57,6 +59,8 @@ export function ExploreView({
   posts,
   channels,
   selectedChannelId,
+  sendingPostIds,
+  targetChannelLabel = '@united_editor',
   readOnly = false,
   onSelectChannel,
   onVote,
@@ -284,6 +288,8 @@ export function ExploreView({
               key={post.id}
               post={post}
               readOnly={readOnly}
+              sendingToChannel={sendingPostIds?.has(post.id)}
+              targetChannelLabel={targetChannelLabel}
               onVote={onVote}
               onOpenComments={onOpenComments}
               onToggleBookmark={onToggleBookmark}

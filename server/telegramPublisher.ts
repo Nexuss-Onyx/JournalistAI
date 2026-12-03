@@ -236,7 +236,7 @@ export async function resolveMediaItemForUpload(
     return {};
   }
 
-  if (url.startsWith('/api/telegram/avatar?')) {
+  if (url.startsWith('/api/telegram/avatar?') || url.startsWith('/api/telegram/avatar-proxy?')) {
     try {
       const parsed = new URL(`http://localhost${url}`);
       const targetUrl = parsed.searchParams.get('url');
@@ -253,6 +253,44 @@ export async function resolveMediaItemForUpload(
   }
 
   return {};
+}
+
+export async function downloadExternalMediaAsBinary(
+  externalUrl: string,
+  index: number,
+  fallbackType: 'image' | 'video' = 'image'
+): Promise<ResolvedBinaryMedia | null> {
+  if (!externalUrl.startsWith('https://')) return null;
+  try {
+    const response = await fetch(externalUrl, {
+      headers: {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        Referer: 'https://t.me/',
+      },
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!response.ok) return null;
+    const contentType =
+      response.headers.get('content-type')?.split(';')[0].trim() ||
+      (fallbackType === 'video' ? 'video/mp4' : 'image/jpeg');
+    const arrayBuffer = await response.arrayBuffer();
+    if (!arrayBuffer || arrayBuffer.byteLength === 0) return null;
+    const ext = contentType.includes('png')
+      ? 'png'
+      : contentType.includes('webp')
+        ? 'webp'
+        : contentType.includes('mp4') || fallbackType === 'video'
+          ? 'mp4'
+          : 'jpg';
+    return {
+      buffer: Buffer.from(arrayBuffer),
+      contentType,
+      filename: `ext_${index}.${ext}`,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function publishToTelegramChannel(params: {
@@ -334,6 +372,23 @@ export async function publishToTelegramChannel(params: {
         [fieldName]: single.resolved.externalUrl,
         ...(caption ? { caption } : {}),
       });
+      if ((!res.ok || !res.result) && single.resolved.externalUrl) {
+        const downloaded = await downloadExternalMediaAsBinary(
+          single.resolved.externalUrl,
+          0,
+          single.item.type
+        );
+        if (downloaded) {
+          const form = new FormData();
+          form.append('chat_id', normalized.chatId);
+          if (caption) form.append('caption', caption);
+          const blob = new Blob([new Uint8Array(downloaded.buffer)], {
+            type: downloaded.contentType,
+          });
+          form.append(fieldName, blob, downloaded.filename);
+          res = await callTelegramBotApi<{ message_id: number }>(params.botToken, method, form);
+        }
+      }
     }
 
     if (!res.ok || !res.result) {
@@ -355,32 +410,64 @@ export async function publishToTelegramChannel(params: {
   }
 
   // Multi-media album (2-10 items)
-  const form = new FormData();
-  form.append('chat_id', normalized.chatId);
-  const mediaArray = sendableMedia.map((entry, idx) => {
-    const type = entry.item.type === 'video' ? 'video' : 'photo';
-    let mediaRef = entry.resolved.externalUrl ?? '';
-    if (entry.resolved.binary) {
-      const attachKey = `file_${idx}`;
-      const blob = new Blob([new Uint8Array(entry.resolved.binary.buffer)], {
-        type: entry.resolved.binary.contentType,
-      });
-      form.append(attachKey, blob, entry.resolved.binary.filename);
-      mediaRef = `attach://${attachKey}`;
-    }
-    return {
-      type,
-      media: mediaRef,
-      ...(idx === 0 && caption ? { caption } : {}),
-    };
-  });
-  form.append('media', JSON.stringify(mediaArray));
+  const buildMediaGroupForm = (
+    items: Array<{
+      item: MediaItem;
+      resolved: { externalUrl?: string; binary?: ResolvedBinaryMedia };
+    }>
+  ) => {
+    const form = new FormData();
+    form.append('chat_id', normalized.chatId);
+    const mediaArray = items.map((entry, idx) => {
+      const type = entry.item.type === 'video' ? 'video' : 'photo';
+      let mediaRef = entry.resolved.externalUrl ?? '';
+      if (entry.resolved.binary) {
+        const attachKey = `file_${idx}`;
+        const blob = new Blob([new Uint8Array(entry.resolved.binary.buffer)], {
+          type: entry.resolved.binary.contentType,
+        });
+        form.append(attachKey, blob, entry.resolved.binary.filename);
+        mediaRef = `attach://${attachKey}`;
+      }
+      return {
+        type,
+        media: mediaRef,
+        ...(idx === 0 && caption ? { caption } : {}),
+      };
+    });
+    form.append('media', JSON.stringify(mediaArray));
+    return form;
+  };
 
-  const groupRes = await callTelegramBotApi<Array<{ message_id: number }>>(
+  let groupRes = await callTelegramBotApi<Array<{ message_id: number }>>(
     params.botToken,
     'sendMediaGroup',
-    form
+    buildMediaGroupForm(sendableMedia)
   );
+
+  if (
+    (!groupRes.ok || !groupRes.result || groupRes.result.length === 0) &&
+    sendableMedia.some((entry) => !entry.resolved.binary && Boolean(entry.resolved.externalUrl))
+  ) {
+    const hydratedMedia = await Promise.all(
+      sendableMedia.map(async (entry, idx) => {
+        if (entry.resolved.binary || !entry.resolved.externalUrl) return entry;
+        const downloaded = await downloadExternalMediaAsBinary(
+          entry.resolved.externalUrl,
+          idx,
+          entry.item.type
+        );
+        return downloaded ? { ...entry, resolved: { binary: downloaded } } : entry;
+      })
+    );
+    if (hydratedMedia.some((entry) => Boolean(entry.resolved.binary))) {
+      groupRes = await callTelegramBotApi<Array<{ message_id: number }>>(
+        params.botToken,
+        'sendMediaGroup',
+        buildMediaGroupForm(hydratedMedia)
+      );
+    }
+  }
 
   if (!groupRes.ok || !groupRes.result || groupRes.result.length === 0) {
     return { ok: false, error: groupRes.description || 'Failed to publish media album to Telegram.' };

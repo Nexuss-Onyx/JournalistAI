@@ -101,7 +101,7 @@ export function ChannelsView({
   const pendingKeysRef = useRef<Set<string>>(new Set());
   const activeBatchControllersRef = useRef<Set<AbortController>>(new Set());
 
-  const [destInput, setDestInput] = useState(publisherConfig.targetChannel);
+  const [destInput, setDestInput] = useState(publisherConfig.targetChannel || '@united_editor');
   const [verifyingDest, setVerifyingDest] = useState(false);
   const [destFeedback, setDestFeedback] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -115,7 +115,7 @@ export function ChannelsView({
   }, [channels]);
 
   useEffect(() => {
-    setDestInput(publisherConfig.targetChannel);
+    setDestInput(publisherConfig.targetChannel || '@united_editor');
   }, [publisherConfig.targetChannel]);
 
   useEffect(() => {
@@ -456,8 +456,8 @@ export function ChannelsView({
               </div>
               <p className="text-xs text-neutral-500 mt-0.5 leading-relaxed">
                 {botStatus.configured
-                  ? 'Destination channel for direct sends, scheduled queue pacing, and autonomous AI posts.'
-                  : 'Configure TELEGRAM_BOT_TOKEN in Secrets to enable live Telegram channel posting.'}
+                  ? `Connected via ${botStatus.username || '@journalistairobot'} for direct sends, scheduled queue pacing, and autonomous AI posts to ${publisherConfig.targetChannel || '@united_editor'}.`
+                  : `Default target: ${publisherConfig.targetChannel || '@united_editor'}. Add TELEGRAM_BOT_TOKEN in Secrets to connect @journalistairobot for live posting.`}
               </p>
             </div>
           </div>

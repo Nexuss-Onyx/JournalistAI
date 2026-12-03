@@ -667,16 +667,20 @@ export function ComposeModal({
                         setSendingChannel(false);
                       }
                     }}
-                    title={targetChannel ? `Send directly to ${targetChannel}` : 'Send to Telegram channel'}
+                    title={`Send directly to ${targetChannel?.trim() || '@united_editor'}`}
                     data-testid="compose-send-channel-btn"
                     className="h-10 px-4 rounded-full border border-neutral-950 dark:border-white text-neutral-950 dark:text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-35 hover:bg-neutral-100 dark:hover:bg-neutral-900 transition-colors cursor-pointer"
                   >
                     {sendingChannel ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                     ) : (
-                      <Send className="w-3.5 h-3.5" />
+                      <Send className="w-3.5 h-3.5 shrink-0" />
                     )}
-                    <span>{sendingChannel ? 'Sending' : 'Channel'}</span>
+                    <span className="max-w-[140px] truncate">
+                      {sendingChannel
+                        ? 'Sending...'
+                        : `Post to ${targetChannel?.trim() || '@united_editor'}`}
+                    </span>
                   </button>
                 )}
 
@@ -684,6 +688,7 @@ export function ComposeModal({
                   type="button"
                   disabled={!draft.amharicText.trim() && !draft.sourceText.trim()}
                   onClick={() => onPublishPost(draft)}
+                  title="Publish to app feed"
                   className="h-10 px-5 rounded-full bg-neutral-950 text-white dark:bg-white dark:text-black text-xs font-semibold flex items-center gap-2 disabled:opacity-35 hover:opacity-85 transition-opacity cursor-pointer"
                 >
                   <Send className="w-3.5 h-3.5" />

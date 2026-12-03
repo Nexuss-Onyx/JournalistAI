@@ -8,7 +8,10 @@ import {
   ThumbsDown,
   BarChart2,
   Bookmark,
+  CheckCircle2,
+  Loader2,
   MoreHorizontal,
+  Send,
   Sparkles,
 } from 'lucide-react';
 import type { NewsPost } from '../types';
@@ -25,6 +28,8 @@ import { PostContextMenu } from './PostContextMenu';
 interface PostCardProps {
   post: NewsPost;
   readOnly?: boolean;
+  sendingToChannel?: boolean;
+  targetChannelLabel?: string;
   onVote: (postId: string, direction: 'up' | 'down') => void;
   onOpenComments: (postId: string) => void;
   onToggleBookmark: (postId: string) => void;
@@ -39,6 +44,8 @@ interface PostCardProps {
 export function PostCard({
   post,
   readOnly = false,
+  sendingToChannel = false,
+  targetChannelLabel = '@united_editor',
   onVote,
   onOpenComments,
   onToggleBookmark,
@@ -298,9 +305,9 @@ export function PostCard({
             </div>
           )}
 
-          {/* Action Row: Comment (Instagram AI Sheet), Thumbs Up, Thumbs Down, Views, Bookmark */}
+          {/* Action Row: Comment (Instagram AI Sheet), Thumbs Up, Thumbs Down, Views, Send, Bookmark */}
           <div className="mt-2.5 -ml-2 flex items-center justify-between text-neutral-500 dark:text-neutral-500">
-            <div className="flex items-center gap-1 sm:gap-3">
+            <div className="flex items-center gap-0.5 sm:gap-2.5">
               {/* Comment / Instruct AI */}
               <button
                 type="button"
@@ -380,7 +387,46 @@ export function PostCard({
               </span>
             </div>
 
-            <div className="flex items-center">
+            <div className="flex items-center gap-0.5">
+              {!readOnly && onSendPostToChannel && (
+                <button
+                  type="button"
+                  disabled={sendingToChannel}
+                  onClick={() => onSendPostToChannel(post)}
+                  data-testid={`post-send-channel-${post.id}`}
+                  aria-label={
+                    post.publishedToChannelAt
+                      ? `Re-send post to ${post.publishedChannelHandle || targetChannelLabel}`
+                      : `Send post to ${targetChannelLabel}`
+                  }
+                  title={
+                    post.publishedToChannelAt
+                      ? `Sent to ${post.publishedChannelHandle || targetChannelLabel} · Click to re-send`
+                      : `Post to ${targetChannelLabel}`
+                  }
+                  className={`h-8 px-2.5 rounded-full flex items-center gap-1.5 text-xs font-medium transition-colors cursor-pointer disabled:opacity-55 ${
+                    post.publishedToChannelAt
+                      ? 'bg-neutral-100 text-neutral-900 dark:bg-neutral-900 dark:text-neutral-100 hover:bg-neutral-200 dark:hover:bg-neutral-800'
+                      : 'text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-900 hover:text-neutral-950 dark:hover:text-white'
+                  }`}
+                >
+                  {sendingToChannel ? (
+                    <Loader2 className="w-[15px] h-[15px] animate-spin shrink-0" />
+                  ) : post.publishedToChannelAt ? (
+                    <CheckCircle2 className="w-[15px] h-[15px] shrink-0" strokeWidth={2} />
+                  ) : (
+                    <Send className="w-[15px] h-[15px] shrink-0" strokeWidth={1.85} />
+                  )}
+                  <span className="text-[11px] font-medium whitespace-nowrap">
+                    {sendingToChannel
+                      ? 'Sending'
+                      : post.publishedToChannelAt
+                        ? 'Sent'
+                        : 'Send'}
+                  </span>
+                </button>
+              )}
+
               <button
                 type="button"
                 disabled={readOnly}
@@ -428,6 +474,11 @@ export function PostCard({
         canInstructAi={!readOnly}
         canSendToDraft={!readOnly && Boolean(onSendPostToDraft)}
         canSendToChannel={!readOnly && Boolean(onSendPostToChannel)}
+        sendToChannelLabel={
+          post.publishedToChannelAt
+            ? `Re-send to ${post.publishedChannelHandle || targetChannelLabel}`
+            : `Send to ${targetChannelLabel}`
+        }
         onClose={() => setContextCoords(null)}
         onSelectReaction={(emoji) => onReactPost?.(post.id, emoji)}
         onCopy={() => onCopyPost?.(post)}

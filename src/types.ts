@@ -47,6 +47,9 @@ export interface NewsPost {
   telegramMessageId?: number;
   rawPulled?: boolean;
   postedAtMs?: number;
+  publishedToChannelAt?: number;
+  publishedChannelHandle?: string;
+  publishedTelegramMessageId?: number | null;
 }
 
 export interface PulledTelegramPost {

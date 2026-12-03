@@ -348,4 +348,53 @@ test('mergeWorkspaceStates never rolls channel baselineMessageId backwards or do
   assert.equal(merged.posts[0].amharicText, 'የተተረጎመ ፖስት።');
 });
 
+test('mergeWorkspaceStates preserves publishedToChannelAt metadata when merging post updates', () => {
+  const base = mergeWorkspaceStates(
+    createEmptyWorkspaceState(),
+    {
+      posts: [
+        {
+          id: 'p-sent',
+          channelId: 'ch-1',
+          sourceName: 'Source',
+          sourceHandle: '@src',
+          verified: true,
+          timestamp: '1m',
+          amharicText: 'ዜና።',
+          originalText: 'News.',
+          upCount: 0,
+          downCount: 0,
+          vote: null,
+          bookmarked: false,
+          viewsCount: 10,
+          viewed: true,
+          comments: [],
+          adjusted: false,
+          publishedToChannelAt: 1_700_000_500_000,
+          publishedChannelHandle: '@united_editor',
+          publishedTelegramMessageId: 42,
+        },
+      ],
+    },
+    { preferIncomingCollections: true }
+  );
 
+  const merged = mergeWorkspaceStates(
+    base,
+    {
+      posts: [
+        {
+          ...base.posts[0],
+          publishedToChannelAt: undefined,
+          publishedChannelHandle: undefined,
+          publishedTelegramMessageId: undefined,
+        },
+      ],
+    },
+    { preferIncomingCollections: true }
+  );
+
+  assert.equal(merged.posts[0].publishedToChannelAt, 1_700_000_500_000);
+  assert.equal(merged.posts[0].publishedChannelHandle, '@united_editor');
+  assert.equal(merged.posts[0].publishedTelegramMessageId, 42);
+});

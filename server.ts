@@ -699,16 +699,15 @@ app.post('/api/telegram/user', async (req, res) => {
   });
 });
 
+const DEFAULT_TARGET_CHANNEL = (
+  process.env.TELEGRAM_TARGET_CHANNEL || '@united_editor'
+).trim();
+
 const registeredInvites = new Map<string, TelegramUserProfile>();
 let invitesInitialized = false;
 let sharedWorkspaceState: SharedWorkspaceState = sharedSessionStore.loadSync().workspace;
-if (
-  process.env.TELEGRAM_TARGET_CHANNEL &&
-  !sharedWorkspaceState.publisherConfig.targetChannel
-) {
-  sharedWorkspaceState.publisherConfig = createDefaultPublisherConfig(
-    process.env.TELEGRAM_TARGET_CHANNEL
-  );
+if (!sharedWorkspaceState.publisherConfig.targetChannel) {
+  sharedWorkspaceState.publisherConfig = createDefaultPublisherConfig(DEFAULT_TARGET_CHANNEL);
 }
 if (sharedWorkspaceState.admins.length > 0) {
   syncRegisteredInvitesFromAdmins(sharedWorkspaceState.admins);
@@ -806,9 +805,53 @@ let runtimeBotTokenOverride: string | null = null;
 let cachedBotProfile: { token: string; profile: TelegramBotProfile; cachedAt: number } | null = null;
 let schedulerBusy = false;
 let lastSchedulerCheckAt = 0;
+let lastAutoChannelVerifyAt = 0;
 
 function getEffectiveBotToken(): string {
-  return (runtimeBotTokenOverride || process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  return (
+    runtimeBotTokenOverride ||
+    process.env.TELEGRAM_BOT_TOKEN ||
+    process.env.TELEGRAM_BOT_API_TOKEN ||
+    process.env.BOT_TOKEN ||
+    ''
+  ).trim();
+}
+
+async function autoVerifyTargetChannelIfNeeded(): Promise<void> {
+  const token = getEffectiveBotToken();
+  const targetChannel = (
+    sharedWorkspaceState.publisherConfig.targetChannel || DEFAULT_TARGET_CHANNEL
+  ).trim();
+  if (!token || !targetChannel) return;
+  if (
+    sharedWorkspaceState.publisherConfig.channelVerified &&
+    sharedWorkspaceState.publisherConfig.botIsAdmin &&
+    sharedWorkspaceState.publisherConfig.targetChannel
+  ) {
+    return;
+  }
+  const now = Date.now();
+  if (now - lastAutoChannelVerifyAt < 30_000) return;
+  lastAutoChannelVerifyAt = now;
+
+  try {
+    const verified = await verifyBotChannelAccess(token, targetChannel);
+    const nextConfig = {
+      ...sharedWorkspaceState.publisherConfig,
+      targetChannel: verified.chatId || targetChannel,
+      channelTitle: verified.title || targetChannel,
+      channelVerified: Boolean(verified.ok),
+      botIsAdmin: Boolean(verified.botIsAdmin),
+    };
+    sharedWorkspaceState = {
+      ...sharedWorkspaceState,
+      publisherConfig: nextConfig,
+      updatedAt: Date.now(),
+    };
+    persistWorkspaceState();
+  } catch {
+    // Ignore transient Telegram verification failures
+  }
 }
 
 async function resolveCachedBotProfile(): Promise<{
@@ -820,7 +863,7 @@ async function resolveCachedBotProfile(): Promise<{
   const token = getEffectiveBotToken();
   const source = runtimeBotTokenOverride
     ? 'runtime'
-    : process.env.TELEGRAM_BOT_TOKEN?.trim()
+    : token
       ? 'env'
       : 'none';
   if (!token) {
@@ -2563,13 +2606,20 @@ app.post('/api/ai/adjust', async (req, res) => {
 app.get('/api/telegram/bot/status', async (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const info = await resolveCachedBotProfile();
+  if (info.configured && info.bot) {
+    await autoVerifyTargetChannelIfNeeded();
+  }
   res.json({
     ok: true,
     configured: info.configured,
     source: info.source,
     bot: info.bot,
     error: info.error ?? null,
-    publisherConfig: sharedWorkspaceState.publisherConfig,
+    publisherConfig: {
+      ...sharedWorkspaceState.publisherConfig,
+      targetChannel:
+        sharedWorkspaceState.publisherConfig.targetChannel || DEFAULT_TARGET_CHANNEL,
+    },
   });
 });
 
@@ -2697,7 +2747,8 @@ app.post('/api/telegram/publish', async (req, res) => {
 
   const targetChannel =
     (typeof req.body?.targetChannel === 'string' && req.body.targetChannel.trim()) ||
-    sharedWorkspaceState.publisherConfig.targetChannel.trim();
+    sharedWorkspaceState.publisherConfig.targetChannel.trim() ||
+    DEFAULT_TARGET_CHANNEL;
   if (!targetChannel) {
     res.status(400).json({
       ok: false,
@@ -2709,6 +2760,7 @@ app.post('/api/telegram/publish', async (req, res) => {
   const text = typeof req.body?.text === 'string' ? req.body.text : '';
   const mediaItems: MediaItem[] = Array.isArray(req.body?.mediaItems) ? req.body.mediaItems : [];
   const draftId = typeof req.body?.draftId === 'string' ? req.body.draftId : null;
+  const postId = typeof req.body?.postId === 'string' ? req.body.postId : null;
 
   const result = await publishToTelegramChannel({
     botToken: token,
@@ -2724,8 +2776,21 @@ app.post('/api/telegram/publish', async (req, res) => {
   }
 
   const publishedAt = Date.now();
+  const resolvedChatId = result.chatId ?? targetChannel;
   sharedWorkspaceState = {
     ...sharedWorkspaceState,
+    posts: postId
+      ? sharedWorkspaceState.posts.map((p) =>
+          p.id === postId
+            ? {
+                ...p,
+                publishedToChannelAt: publishedAt,
+                publishedChannelHandle: resolvedChatId,
+                publishedTelegramMessageId: result.messageId ?? null,
+              }
+            : p
+        )
+      : sharedWorkspaceState.posts,
     drafts: draftId
       ? sharedWorkspaceState.drafts.map((d) =>
           d.id === draftId
@@ -2740,7 +2805,9 @@ app.post('/api/telegram/publish', async (req, res) => {
       : sharedWorkspaceState.drafts,
     publisherConfig: {
       ...sharedWorkspaceState.publisherConfig,
-      targetChannel,
+      targetChannel: resolvedChatId,
+      channelVerified: true,
+      botIsAdmin: true,
       lastPublishedAt: publishedAt,
     },
     updatedAt: publishedAt,
@@ -2750,7 +2817,7 @@ app.post('/api/telegram/publish', async (req, res) => {
   res.json({
     ok: true,
     messageId: result.messageId ?? null,
-    chatId: result.chatId ?? targetChannel,
+    chatId: resolvedChatId,
     publishedAt,
   });
 });

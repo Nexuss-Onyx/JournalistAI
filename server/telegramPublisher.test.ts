@@ -43,4 +43,24 @@ test('resolveMediaItemForUpload handles MTProto proxy paths and external https U
   );
   assert.ok(mtproto.binary);
   assert.equal(mtproto.binary.filename, 'tg_55_0.jpg');
+
+  const avatarProxy = await resolveMediaItemForUpload(
+    {
+      id: 'm3',
+      type: 'image',
+      url: '/api/telegram/avatar-proxy?url=https%3A%2F%2Fcdn4.telesco.pe%2Ffile%2Fphoto.jpg',
+    },
+    1
+  );
+  assert.equal(avatarProxy.externalUrl, 'https://cdn4.telesco.pe/file/photo.jpg');
+
+  const avatarDirect = await resolveMediaItemForUpload(
+    {
+      id: 'm4',
+      type: 'video',
+      url: '/api/telegram/avatar?url=https%3A%2F%2Fcdn4.telesco.pe%2Ffile%2Fclip.mp4',
+    },
+    2
+  );
+  assert.equal(avatarDirect.externalUrl, 'https://cdn4.telesco.pe/file/clip.mp4');
 });

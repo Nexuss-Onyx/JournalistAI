@@ -106,13 +106,33 @@ function preserveHigherChannelBaseline(
 
 function pickPreferredPost(preferred: NewsPost, fallback?: NewsPost): NewsPost {
   if (!fallback) return preferred;
-  if (fallback.adjusted && !preferred.adjusted) return fallback;
-  if (preferred.adjusted && !fallback.adjusted) return preferred;
+  let winner = preferred;
+  if (fallback.adjusted && !preferred.adjusted) {
+    winner = fallback;
+  } else if (preferred.adjusted && !fallback.adjusted) {
+    winner = preferred;
+  } else {
+    const prefTranslated = !preferred.rawPulled && Boolean(preferred.amharicText.trim());
+    const fallTranslated = !fallback.rawPulled && Boolean(fallback.amharicText.trim());
+    if (fallTranslated && !prefTranslated) {
+      winner = fallback;
+    }
+  }
 
-  const prefTranslated = !preferred.rawPulled && Boolean(preferred.amharicText.trim());
-  const fallTranslated = !fallback.rawPulled && Boolean(fallback.amharicText.trim());
-  if (fallTranslated && !prefTranslated) return fallback;
-  return preferred;
+  const other = winner === preferred ? fallback : preferred;
+  if (
+    other.publishedToChannelAt &&
+    (!winner.publishedToChannelAt || other.publishedToChannelAt > winner.publishedToChannelAt)
+  ) {
+    return {
+      ...winner,
+      publishedToChannelAt: other.publishedToChannelAt,
+      publishedChannelHandle: other.publishedChannelHandle ?? winner.publishedChannelHandle,
+      publishedTelegramMessageId:
+        other.publishedTelegramMessageId ?? winner.publishedTelegramMessageId,
+    };
+  }
+  return winner;
 }
 
 function mergePostsById(primary: NewsPost[], secondary: NewsPost[]): NewsPost[] {

@@ -114,6 +114,7 @@ const STORAGE_KEY_GROUP_MSGS = 'journalist_ai_group_msgs_v2';
 const STORAGE_KEY_INVITE_SESSION = 'journalist_ai_invite_session_v1';
 const STORAGE_KEY_PUBLISHER = 'journalist_ai_publisher_v1';
 const STORAGE_KEY_DELETED_POST_IDS = 'journalist_ai_deleted_posts_v1';
+const DEFAULT_TARGET_CHANNEL = '@united_editor';
 const POLL_INTERVAL_MS = 20_000;
 
 const LEGACY_SEEDED_STORAGE_KEYS = [
@@ -283,14 +284,18 @@ function loadInitialDirectPins(): Record<string, PinnedMessageInfo | null> {
 function loadInitialPublisherConfig(): PublisherConfig {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_PUBLISHER);
-    if (!raw) return createDefaultPublisherConfig();
+    if (!raw) return createDefaultPublisherConfig(DEFAULT_TARGET_CHANNEL);
     const parsed = JSON.parse(raw) as Partial<PublisherConfig>;
-    return {
-      ...createDefaultPublisherConfig(),
+    const merged = {
+      ...createDefaultPublisherConfig(DEFAULT_TARGET_CHANNEL),
       ...parsed,
     };
+    return {
+      ...merged,
+      targetChannel: merged.targetChannel?.trim() ? merged.targetChannel : DEFAULT_TARGET_CHANNEL,
+    };
   } catch {
-    return createDefaultPublisherConfig();
+    return createDefaultPublisherConfig(DEFAULT_TARGET_CHANNEL);
   }
 }
 
@@ -353,6 +358,7 @@ export default function App() {
   const [geminiWarning, setGeminiWarning] = useState<GeminiWarningStatus | null>(null);
   const [dismissedGeminiWarningAt, setDismissedGeminiWarningAt] = useState<number | null>(null);
   const [pauseTogglePending, setPauseTogglePending] = useState(false);
+  const [sendingPostIds, setSendingPostIds] = useState<Set<string>>(() => new Set());
   const [channelToast, setChannelToast] = useState<string | null>(null);
   const [telegramStatus, setTelegramStatus] = useState<{
     connected: boolean;
@@ -1031,7 +1037,11 @@ export default function App() {
           username: data.bot?.username ?? null,
           firstName: data.bot?.firstName ?? null,
         });
-        if (data.publisherConfig?.targetChannel && !publisherConfigRef.current.targetChannel) {
+        if (
+          data.publisherConfig?.targetChannel &&
+          (!publisherConfigRef.current.targetChannel ||
+            (data.publisherConfig.channelVerified && !publisherConfigRef.current.channelVerified))
+        ) {
           setPublisherConfig((prev) => ({
             ...prev,
             ...data.publisherConfig,
@@ -1729,14 +1739,19 @@ export default function App() {
     text: string;
     mediaItems: DraftPost['mediaItems'];
     draftId?: string;
-  }): Promise<{ ok: boolean; messageId?: number | null; error?: string }> {
+    postId?: string;
+  }): Promise<{
+    ok: boolean;
+    messageId?: number | null;
+    chatId?: string;
+    publishedAt?: number;
+    error?: string;
+  }> {
     if (!canWrite || !inviteSession?.code) {
       return { ok: false, error: 'Read-only permission active.' };
     }
-    const targetChannel = publisherConfigRef.current.targetChannel.trim();
-    if (!targetChannel) {
-      return { ok: false, error: 'Set a destination channel first in the Telegram tab.' };
-    }
+    const targetChannel =
+      publisherConfigRef.current.targetChannel.trim() || DEFAULT_TARGET_CHANNEL;
     try {
       const response = await fetch('/api/telegram/publish', {
         method: 'POST',
@@ -1749,11 +1764,13 @@ export default function App() {
           mediaItems: params.mediaItems,
           targetChannel,
           draftId: params.draftId ?? null,
+          postId: params.postId ?? null,
         }),
       });
       const data = (await response.json()) as {
         ok?: boolean;
         messageId?: number | null;
+        chatId?: string;
         publishedAt?: number;
         error?: string;
       };
@@ -1761,10 +1778,29 @@ export default function App() {
         return { ok: false, error: data.error || 'Failed to publish to Telegram channel.' };
       }
       const sentAt = data.publishedAt ?? Date.now();
+      const resolvedChatId = data.chatId || targetChannel;
       setPublisherConfig((prev) => ({
         ...prev,
+        targetChannel: resolvedChatId,
+        channelVerified: true,
+        botIsAdmin: true,
         lastPublishedAt: sentAt,
       }));
+      if (params.postId) {
+        lastLocalMutationAtRef.current = sentAt;
+        setPosts((prev) =>
+          prev.map((p) =>
+            p.id === params.postId
+              ? {
+                  ...p,
+                  publishedToChannelAt: sentAt,
+                  publishedChannelHandle: resolvedChatId,
+                  publishedTelegramMessageId: data.messageId ?? null,
+                }
+              : p
+          )
+        );
+      }
       if (params.draftId) {
         setDrafts((prev) =>
           prev.map((d) =>
@@ -1779,7 +1815,12 @@ export default function App() {
           )
         );
       }
-      return { ok: true, messageId: data.messageId ?? null };
+      return {
+        ok: true,
+        messageId: data.messageId ?? null,
+        chatId: resolvedChatId,
+        publishedAt: sentAt,
+      };
     } catch {
       return { ok: false, error: 'Network error while posting to Telegram channel.' };
     }
@@ -2116,18 +2157,36 @@ export default function App() {
   }
 
   async function handleSendPostToChannel(post: NewsPost) {
-    if (!canWrite) return;
+    if (!canWrite || sendingPostIds.has(post.id)) return;
     const text = post.amharicText.trim() || post.originalText.trim();
-    const res = await publishDraftOrTextToChannel({
-      text,
-      mediaItems: post.mediaItems ?? [],
+    if (!text && (post.mediaItems?.length ?? 0) === 0) {
+      showTransientChannelNotice('Post has no text or media to send.');
+      return;
+    }
+    setSendingPostIds((prev) => {
+      const next = new Set(prev);
+      next.add(post.id);
+      return next;
     });
-    if (res.ok) {
-      showTransientChannelNotice(
-        `Posted to ${publisherConfigRef.current.targetChannel || 'Telegram channel'}.`
-      );
-    } else {
-      showTransientChannelNotice(res.error || 'Could not post to channel.');
+    try {
+      const res = await publishDraftOrTextToChannel({
+        text,
+        mediaItems: post.mediaItems ?? [],
+        postId: post.id,
+      });
+      if (res.ok) {
+        showTransientChannelNotice(
+          `Posted to ${res.chatId || publisherConfigRef.current.targetChannel || DEFAULT_TARGET_CHANNEL}.`
+        );
+      } else {
+        showTransientChannelNotice(res.error || 'Could not post to channel.');
+      }
+    } finally {
+      setSendingPostIds((prev) => {
+        const next = new Set(prev);
+        next.delete(post.id);
+        return next;
+      });
     }
   }
 
@@ -3110,6 +3169,8 @@ export default function App() {
               posts={visiblePosts}
               channels={channelsWithCounts}
               selectedChannelId={selectedChannelId}
+              sendingPostIds={sendingPostIds}
+              targetChannelLabel={publisherConfig.targetChannel || DEFAULT_TARGET_CHANNEL}
               readOnly={isReadOnly}
               onSelectChannel={setSelectedChannelId}
               onVote={handleVote}
@@ -3279,6 +3340,8 @@ export default function App() {
                       key={post.id}
                       post={post}
                       readOnly={isReadOnly}
+                      sendingToChannel={sendingPostIds.has(post.id)}
+                      targetChannelLabel={publisherConfig.targetChannel || DEFAULT_TARGET_CHANNEL}
                       onVote={handleVote}
                       onOpenComments={setCommentPostId}
                       onToggleBookmark={handleToggleBookmark}
@@ -3342,7 +3405,7 @@ export default function App() {
       <ComposeModal
         open={composeOpen && canWrite}
         draft={composerDraft}
-        targetChannel={publisherConfig.targetChannel}
+        targetChannel={publisherConfig.targetChannel || DEFAULT_TARGET_CHANNEL}
         autonomousPostEnabled={publisherConfig.autonomousPostEnabled}
         onChangeDraft={setComposerDraft}
         onResetDraft={() => setComposerDraft(EMPTY_COMPOSER_DRAFT)}
