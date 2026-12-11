@@ -878,6 +878,7 @@ export async function runAgiAutonomousDirector(params: {
   botIsAdmin: boolean;
   mtprotoConnected: boolean;
   nowMs?: number;
+  preVerifiedCandidates?: AgiCandidateItem[];
 }): Promise<AgiDirectorResult> {
   const nowMs = params.nowMs ?? Date.now();
   const temporal = getTemporalContext(nowMs, {
@@ -892,11 +893,13 @@ export async function runAgiAutonomousDirector(params: {
     memories: weekMemories,
     temporal,
   });
-  const candidates = buildCandidatePool({
-    posts: params.posts,
-    drafts: params.drafts,
-    nowMs,
-  });
+  const candidates =
+    params.preVerifiedCandidates ??
+    buildCandidatePool({
+      posts: params.posts,
+      drafts: params.drafts,
+      nowMs,
+    });
   const averageViews = computeFeedAverageViews(params.posts);
   const effectiveLastPublished = Math.max(
     params.lastPublishedAt ?? 0,

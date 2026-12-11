@@ -14,6 +14,7 @@ export interface TranslationMemoryMetadata {
   summary: string;
   entities: string[];
   claims: string[];
+  uniqueMarkers?: string[];
   reportedBy: string[];
   sourceKind: string;
   storyKey: string;

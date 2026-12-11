@@ -31,6 +31,11 @@ export interface LoadedAgiAdminPrompts {
   skillGuide: string;
 }
 
+export interface LoadedPreAgiVerdictPrompts {
+  systemPrompt: string;
+  skillGuide: string;
+}
+
 const FALLBACK_SYSTEM_PROMPT =
   'You are a strict bilingual Ethiopian sports translator-journalist. First reject pure ads or empty noise and strip unrelated bottom sponsor lines. Stage 1: translate completely and line by line into natural native football English (resolving all names and idioms accurately in English first). Stage 2: translate ONLY from that clean English into very natural, everyday conversational Ethiopian Amharic—casual simple singular he/she verbs (e.g. ቢያደርገውም / ብታደርገውም, ጽፏል, አለ), NEVER stiff honorific plurals like ቢያደርጉትም—preserving exact meaning, line breaks, and direct 1st/2nd person inside quotes. Always put spaces between first and last names (e.g. ማውሪሲዮ ፖቼቲኖ, ፋብሪዝዮ ሮማኖ, ሳሙኤል ላክኸርስት), never chop or stutter words, and output pure Ethiopic script with zero foreign glyphs.';
 
@@ -61,15 +66,23 @@ const FALLBACK_AGI_ADMIN_SYSTEM =
 const FALLBACK_AGI_ADMIN_SKILL =
   'Temporal ground first using BOTH EAT (UTC+3) and Ethiopian local clock (6:00 AM = 12:00 ጠዋት, 12:45 PM = 6:45 ቀን, 6:00 PM = 12:00 ምሽት, 12:00 AM = 6:00 ሌሊት) plus post age. Check full 7-day storyMemories for zero duplicates. Breaking/official/lineup/full-time -> post_now in active hours. Lunch (11:30 AM-2:30 PM EAT / 5:30 ጠዋት-8:30 ቀን) -> features/transfers/analysis; Tonight (6:00 PM-11:59 PM EAT / 12:00-5:59 ምሽት) -> prime quotes/match/blockbusters; Midnight-opening -> hold non-urgent items for next opening slot.';
 
+const FALLBACK_PRE_AGI_VERDICT_SYSTEM =
+  'You are the Dedicated Pre-AGI Loop Memory, Correctness & Deduplication Verdict Agent sitting strictly BEFORE the AGI Channel Director across all 18 monitored channels. Verify that every processed post has a uniquely expressible summary, structured metadata, exact postedAt timestamp, and explicit pointer to its original post (originalPostRef). Inspect matched memories AND their pointed-to original posts to verify: (1) whether the candidate is REALLY a duplicate across any of the 18 channels (reject_duplicate / reject_redundant_source), and (2) whether the processed post is factually accurate against its originalText (reject_factual_error if distorted).';
+
+const FALLBACK_PRE_AGI_VERDICT_SKILL =
+  'Compare summary, claims, uniqueMarkers, entities, reportedBy, postedAtIso, and full originalText of pointed-to original posts. Reject cross-channel duplicates and 3rd+ source echoes before AGI Director ever sees them; approve brand-new stories, 2nd-source confirmations (confirm_short / confirm_with_new_detail), and distinct coach quote continuations (link_continuation) if factually correct.';
+
 let cachedPrompts: LoadedEditorialPrompts | null = null;
 let cachedFinalJournalistPrompts: LoadedFinalJournalistPrompts | null = null;
 let cachedConsistencyVerdictPrompts: LoadedConsistencyVerdictPrompts | null = null;
 let cachedCoherenceAuditorPrompts: LoadedCoherenceAuditorPrompts | null = null;
 let cachedAgiAdminPrompts: LoadedAgiAdminPrompts | null = null;
+let cachedPreAgiVerdictPrompts: LoadedPreAgiVerdictPrompts | null = null;
 
 function resolvePromptFile(fileName: string): string | null {
   const candidates = [
     path.resolve(__dirname, '../prompts', fileName),
+    path.resolve(__dirname, 'prompts', fileName),
     path.resolve(process.cwd(), 'prompts', fileName),
   ];
   for (const candidate of candidates) {
@@ -230,6 +243,29 @@ export function buildAgiAdminSystemInstruction(targetChannel = '@united_editor')
   const { systemPrompt, skillGuide } = loadAgiAdminPrompts();
   const handle = normalizeWatermarkHandle(targetChannel);
   return `${systemPrompt}\n\n---\n\n${skillGuide}\n\n---\n\nActive Destination Channel: \`${handle}\``;
+}
+
+export function loadPreAgiVerdictPrompts(
+  forceReload = false
+): LoadedPreAgiVerdictPrompts {
+  if (cachedPreAgiVerdictPrompts && !forceReload) {
+    return cachedPreAgiVerdictPrompts;
+  }
+
+  const systemPrompt =
+    resolvePromptFile('pre-agi-verdict-system-prompt.md') ||
+    FALLBACK_PRE_AGI_VERDICT_SYSTEM;
+  const skillGuide =
+    resolvePromptFile('pre-agi-verdict-skill.md') ||
+    FALLBACK_PRE_AGI_VERDICT_SKILL;
+
+  cachedPreAgiVerdictPrompts = { systemPrompt, skillGuide };
+  return cachedPreAgiVerdictPrompts;
+}
+
+export function buildPreAgiVerdictSystemInstruction(): string {
+  const { systemPrompt, skillGuide } = loadPreAgiVerdictPrompts();
+  return `${systemPrompt}\n\n---\n\n${skillGuide}`;
 }
 
 export function normalizeWatermarkHandle(handle?: string): string {

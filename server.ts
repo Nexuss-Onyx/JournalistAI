@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
@@ -65,6 +66,7 @@ import {
   stripUnrelatedBottomAds,
 } from './server/prompts.js';
 import {
+  buildCandidatePool,
   getTemporalContext,
   runAgiAutonomousDirector,
   toAgiDecisionRecord,
@@ -94,6 +96,11 @@ import {
   type PolisherMode,
 } from './server/consistencyAgent.js';
 import {
+  runPreAgiCandidateVerification,
+  runPreAgiVerificationLoop,
+} from './server/preAgiVerdictAgent.js';
+import {
+  buildOriginalPostPointer,
   getCurrentWeekMemories,
   normalizeChannelKey,
   normalizeMemorySourceKind,
@@ -144,6 +151,16 @@ import {
   extractCookieValue,
   sharedSessionStore,
 } from './server/sessionStore.js';
+import {
+  CLIENT_SESSION_COOKIE_NAME,
+  DEFAULT_COMPOSER_DRAFT,
+  wasmerStorage,
+  type ClientSessionRecord,
+} from './server/wasmerStorage.js';
+import {
+  buildEnvExportPreview,
+  generateDotEnvExport,
+} from './server/envExporter.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -314,7 +331,7 @@ async function translatePostWithEditorialSkill(
     '2) If it is real sports/football news, strip ONLY unrelated bottom sponsor/betting/casino footers or UI artifacts (`Show more`, `Show less`, `photo`, `post media`) while preserving legitimate news attribution/handles and opening emojis/labels.',
     '3) Detect `isEnglishSource`: true ONLY if the meaningful news body is already purely in English; false if Russian, Arabic, Persian/Farsi, Spanish, French, Italian, German, Portuguese, or mixed-language.',
     '4) Translate completely and line by line into crisp, idiomatic, native football English (`englishText`). Resolve ALL idioms and ALL person, journalist, player, coach, and club names accurately into standard English FIRST (e.g., Самуэль Лакхерст -> Samuel Luckhurst, Сэм Лакхерст -> Sam Luckhurst, Кэтрин Уолш -> Kathryn Walsh, Джейсон Уилкокс -> Jason Wilcox, Джон Чепмен -> John Chapman, Джейми Каррагер -> Jamie Carragher, Маурисио Почеттино -> Mauricio Pochettino). Keep every line break and keep direct quotes in exact 1st/2nd person inside "...".',
-    '5) Internal Memory Summary (for downstream weekly deduplication & linking only—NEVER put into the translated text): produce a crisp 2–3 sentence `memorySummary` detailing WHO said/did WHAT, WHICH journalist/outlet reported it (`reportedBy`), exact key facts (`memoryClaims`), normalized English `memoryEntities`, `sourceKind` (`breaking`, `transfer`, `coach_quote`, `pundit_quote`, `club_news`, `match_report`, `stat_milestone`, `opinion`, `other`), and a concise hyphenated `storyKey`.',
+    '5) Internal Memory Summary (for downstream weekly deduplication & linking only—NEVER put into the translated text): produce a crisp, uniquely expressible, non-vague 2–3 sentence `memorySummary` detailing exact WHO said/did WHAT, exact numbers/fees/scores/dates, WHICH journalist/outlet reported it (`reportedBy`), atomic facts (`memoryClaims`), distinctive markers (`uniqueMarkers`), normalized English `memoryEntities`, `sourceKind` (`breaking`, `transfer`, `coach_quote`, `pundit_quote`, `club_news`, `match_report`, `stat_milestone`, `opinion`, `other`), and a concise hyphenated `storyKey`.',
     `Faithfulness & line discipline: ${lengthInfo.guidance}`,
     `\nSource post:\n${cleanedSource}`,
   ].join('\n\n');
@@ -354,7 +371,7 @@ async function translatePostWithEditorialSkill(
           memorySummary: {
             type: Type.STRING,
             description:
-              'Rich internal 2-3 sentence factual English summary of the post (who, what claim/quote, which journalist/outlet, key figures/dates) for rolling weekly memory.',
+              'Uniquely expressible, non-vague 2-3 sentence factual English summary of the post (exact who, what specific event/claim/quote, which journalist/outlet, key figures/dates) for rolling weekly memory.',
           },
           memoryEntities: {
             type: Type.ARRAY,
@@ -365,6 +382,11 @@ async function translatePostWithEditorialSkill(
             type: Type.ARRAY,
             items: { type: Type.STRING },
             description: 'Short atomic factual claims or quote topics inside the post.',
+          },
+          uniqueMarkers: {
+            type: Type.ARRAY,
+            items: { type: Type.STRING },
+            description: 'Distinctive concrete anchors (fees, scores, contract years, dates, stat figures, or signature quote snippets) that uniquely identify this post.',
           },
           reportedBy: {
             type: Type.ARRAY,
@@ -389,6 +411,7 @@ async function translatePostWithEditorialSkill(
           'memorySummary',
           'memoryEntities',
           'memoryClaims',
+          'uniqueMarkers',
           'reportedBy',
           'sourceKind',
           'storyKey',
@@ -434,6 +457,7 @@ async function translatePostWithEditorialSkill(
         memorySummary?: string;
         memoryEntities?: unknown;
         memoryClaims?: unknown;
+        uniqueMarkers?: unknown;
         reportedBy?: unknown;
         sourceKind?: string;
         storyKey?: string;
@@ -460,6 +484,9 @@ async function translatePostWithEditorialSkill(
           : [],
         claims: Array.isArray(turn1.memoryClaims)
           ? turn1.memoryClaims.filter((c): c is string => typeof c === 'string' && c.trim().length > 0).slice(0, 10)
+          : [],
+        uniqueMarkers: Array.isArray(turn1.uniqueMarkers)
+          ? turn1.uniqueMarkers.filter((u): u is string => typeof u === 'string' && u.trim().length > 0).slice(0, 10)
           : [],
         reportedBy: normalizeSourceList(turn1.reportedBy),
         sourceKind: normalizeMemorySourceKind(turn1.sourceKind),
@@ -744,14 +771,26 @@ function ensureWatcherRunning() {
 const app = express();
 app.use(express.json({ limit: '25mb' }));
 
-app.get('/api/health', (_req, res) => {
+app.get('/api/health', async (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  res.json({ ok: true, status: 'healthy', timestamp: Date.now() });
+  await wasmerStorage.getPool().catch(() => null);
+  res.json({
+    ok: true,
+    status: 'healthy',
+    timestamp: Date.now(),
+    storage: wasmerStorage.getStatus(),
+  });
 });
 
 app.get('/api/status', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  res.json({ ok: true, service: 'JournalistAI', uptime: process.uptime(), timestamp: Date.now() });
+  res.json({
+    ok: true,
+    service: 'JournalistAI',
+    uptime: process.uptime(),
+    timestamp: Date.now(),
+    storage: wasmerStorage.getStatus(),
+  });
 });
 
 app.get('/api/telegram/status', async (req, res) => {
@@ -982,13 +1021,13 @@ function setOwnerSessionBackupCookie(
     `${TELEGRAM_BACKUP_COOKIE_NAME}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    isSecureRequest(req) ? 'SameSite=None' : 'SameSite=Lax',
     'Max-Age=2592000',
   ];
   if (isSecureRequest(req)) {
     attrs.push('Secure');
   }
-  res.setHeader('Set-Cookie', attrs.join('; '));
+  res.append('Set-Cookie', attrs.join('; '));
 }
 
 function clearOwnerSessionBackupCookie(req: express.Request, res: express.Response) {
@@ -996,13 +1035,67 @@ function clearOwnerSessionBackupCookie(req: express.Request, res: express.Respon
     `${TELEGRAM_BACKUP_COOKIE_NAME}=`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    isSecureRequest(req) ? 'SameSite=None' : 'SameSite=Lax',
     'Max-Age=0',
   ];
   if (isSecureRequest(req)) {
     attrs.push('Secure');
   }
-  res.setHeader('Set-Cookie', attrs.join('; '));
+  res.append('Set-Cookie', attrs.join('; '));
+}
+
+function setClientSessionCookie(
+  req: express.Request,
+  res: express.Response,
+  sessionId: string
+) {
+  const attrs = [
+    `${CLIENT_SESSION_COOKIE_NAME}=${encodeURIComponent(sessionId)}`,
+    'Path=/',
+    'HttpOnly',
+    isSecureRequest(req) ? 'SameSite=None' : 'SameSite=Lax',
+    'Max-Age=2592000',
+  ];
+  if (isSecureRequest(req)) {
+    attrs.push('Secure');
+  }
+  res.append('Set-Cookie', attrs.join('; '));
+}
+
+function clearClientSessionCookie(req: express.Request, res: express.Response) {
+  const attrs = [
+    `${CLIENT_SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    isSecureRequest(req) ? 'SameSite=None' : 'SameSite=Lax',
+    'Max-Age=0',
+  ];
+  if (isSecureRequest(req)) {
+    attrs.push('Secure');
+  }
+  res.append('Set-Cookie', attrs.join('; '));
+}
+
+function getClientSessionIdFromReq(req: express.Request): string {
+  return (extractCookieValue(req.headers.cookie, CLIENT_SESSION_COOKIE_NAME) || '').trim();
+}
+
+async function resolveClientSessionForReq(
+  req: express.Request
+): Promise<ClientSessionRecord | null> {
+  const cached = (req as express.Request & { resolvedClientSession?: ClientSessionRecord | null })
+    .resolvedClientSession;
+  if (cached !== undefined) {
+    return cached;
+  }
+  const sid = getClientSessionIdFromReq(req);
+  if (!sid) {
+    (req as express.Request & { resolvedClientSession?: ClientSessionRecord | null }).resolvedClientSession = null;
+    return null;
+  }
+  const session = await wasmerStorage.getClientSession(sid);
+  (req as express.Request & { resolvedClientSession?: ClientSessionRecord | null }).resolvedClientSession = session;
+  return session;
 }
 
 async function syncSharedStateFromRemote(
@@ -1019,10 +1112,6 @@ async function syncSharedStateFromRemote(
     if (sharedWorkspaceState.admins.length > 0) {
       syncRegisteredInvitesFromAdmins(sharedWorkspaceState.admins);
     }
-    const storeMemories = sharedSessionStore.getState().storyMemories ?? [];
-    if (storeMemories.length > 0) {
-      storyMemories = getCurrentWeekMemories([...storyMemories, ...storeMemories]);
-    }
     const remotePause = sharedWorkspaceState.aiOperationsPaused;
     if (
       remotePause &&
@@ -1037,6 +1126,13 @@ async function syncSharedStateFromRemote(
         geminiKeyPool.resumeOperations({ resetCooldowns: true });
       }
     }
+  }
+  const storeMemories = sharedSessionStore.getState().storyMemories ?? [];
+  if (storeMemories.length > 0 && (storyMemories.length === 0 || storeWs.updatedAt >= sharedWorkspaceState.updatedAt)) {
+    storyMemories = getCurrentWeekMemories([...storyMemories, ...storeMemories]);
+  }
+  if (req) {
+    await resolveClientSessionForReq(req);
   }
   if (req && res) {
     const rawToken = extractCookieValue(req.headers.cookie, TELEGRAM_BACKUP_COOKIE_NAME);
@@ -1168,37 +1264,60 @@ async function processDueScheduledDraftsOnServer(): Promise<number> {
     if (!bodyText) return 0;
 
     const pool = getSyncedGeminiPool();
-    const verdict = await withMemoryVerdictLock(async () =>
-      runConsistencyVerdictAgent({
+    const linkedSourcePost = nextDraft.sourcePostId
+      ? sharedWorkspaceState.posts.find((p) => p.id === nextDraft.sourcePostId)
+      : undefined;
+    const verification = await withMemoryVerdictLock(async () =>
+      runPreAgiCandidateVerification({
         pool,
         memories: storyMemories,
+        publishedDrafts: sharedWorkspaceState.drafts.filter((d) => d.status === 'published'),
+        sourcePost: linkedSourcePost,
+        sourceDraft: nextDraft,
+        nowMs: now,
         candidate: {
-          postId: nextDraft.sourcePostId ?? nextDraft.id,
-          channelHandle: nextDraft.sourceHandle,
-          channelName: nextDraft.sourceName,
-          originalText: nextDraft.sourceText || bodyText,
-          amharicText: bodyText,
-          excludeMemoryIds: [nextDraft.sourcePostId, nextDraft.id].filter(
-            (id): id is string => Boolean(id)
+          itemId: `draft:${nextDraft.id}`,
+          itemKind: 'draft',
+          rawId: nextDraft.id,
+          sourcePostId: nextDraft.sourcePostId,
+          sourceHandle: nextDraft.sourceHandle || '@united_editor',
+          sourceName: nextDraft.sourceName || 'Draft',
+          postedAtMs: linkedSourcePost?.postedAtMs ?? nextDraft.updatedAt ?? now,
+          ageMinutes: Math.max(
+            0,
+            Math.round((now - (linkedSourcePost?.postedAtMs ?? nextDraft.updatedAt ?? now)) / 60_000)
           ),
+          viewsCount: nextDraft.sourceViewsCount ?? 0,
+          amharicText: bodyText,
+          sourceText: nextDraft.sourceText || bodyText,
+          editorialVerdict: nextDraft.editorialVerdict,
+          storyThreadId: nextDraft.storyThreadId,
+          hasMedia: nextDraft.mediaItems.length > 0,
         },
       })
     );
 
-    if (!verdict.accepted) {
+    if (!verification.accepted) {
       const ignoredAt = Date.now();
+      const removedPostIds = [nextDraft.sourcePostId].filter(
+        (id): id is string => Boolean(id && id.trim())
+      );
       sharedWorkspaceState = {
         ...sharedWorkspaceState,
-        drafts: sharedWorkspaceState.drafts.map((d) =>
-          d.id === nextDraft.id
-            ? {
-                ...d,
-                status: 'draft',
-                scheduledFor: null,
-                pacingReason: `Ignored by Consistency Agent (${verdict.verdict}): ${verdict.reason}`,
-              }
-            : d
-        ),
+        posts:
+          removedPostIds.length > 0
+            ? sharedWorkspaceState.posts.filter((p) => !removedPostIds.includes(p.id))
+            : sharedWorkspaceState.posts,
+        drafts: sharedWorkspaceState.drafts.filter((d) => d.id !== nextDraft.id),
+        deletedDraftIds: Array.from(
+          new Set([...(sharedWorkspaceState.deletedDraftIds ?? []), nextDraft.id])
+        ).slice(-300),
+        deletedPostIds:
+          removedPostIds.length > 0
+            ? Array.from(
+                new Set([...(sharedWorkspaceState.deletedPostIds ?? []), ...removedPostIds])
+              ).slice(-300)
+            : sharedWorkspaceState.deletedPostIds,
         updatedAt: ignoredAt,
       };
       persistWorkspaceState();
@@ -1208,9 +1327,9 @@ async function processDueScheduledDraftsOnServer(): Promise<number> {
     const effectiveMode =
       nextDraft.polisherMode && nextDraft.polisherMode !== 'standard'
         ? (nextDraft.polisherMode as PolisherMode)
-        : verdict.polisherMode;
+        : verification.polisherMode;
     const effectiveDirective =
-      (nextDraft.polisherDirective || '').trim() || verdict.polisherDirective;
+      (nextDraft.polisherDirective || '').trim() || verification.polisherDirective;
 
     const polished = await runFinalJournalistAgent({
       pool,
@@ -1234,24 +1353,20 @@ async function processDueScheduledDraftsOnServer(): Promise<number> {
     if (result.ok) {
       const sentAt = Date.now();
       await withMemoryVerdictLock(async () => {
+        const baseMem = verification.enrichedMemory;
         storyMemories = recordStoryMemory(storyMemories, {
-          id: nextDraft.sourcePostId ? `mem-${nextDraft.sourcePostId}` : `mem-${nextDraft.id}`,
-          postId: nextDraft.sourcePostId ?? nextDraft.id,
-          storyKey: verdict.storyKey,
-          storyThreadId: nextDraft.storyThreadId || verdict.storyThreadId,
-          createdAt: sentAt,
-          channelHandle: normalizeChannelKey(nextDraft.sourceHandle || targetChannel),
-          channelName: nextDraft.sourceName,
-          summary: nextDraft.sourceText.slice(0, 320) || finalText.slice(0, 320),
-          entities: [],
-          claims: [],
-          reportedBy: [],
-          sourceKind: 'other',
-          confirmationCount: verdict.confirmationStage || 1,
-          confirmedSources: [],
-          originalText: nextDraft.sourceText || finalText,
+          ...baseMem,
           amharicText: finalText,
           publishedToChannel: true,
+          originalPostRef: buildOriginalPostPointer({
+            ...(baseMem.originalPostRef ?? {
+              postId: nextDraft.sourcePostId ?? nextDraft.id,
+              channelHandle: normalizeChannelKey(nextDraft.sourceHandle || targetChannel),
+              postedAtMs: linkedSourcePost?.postedAtMs ?? nextDraft.updatedAt ?? sentAt,
+            }),
+            publishedAtMs: sentAt,
+            publishedTelegramMessageId: result.messageId ?? null,
+          }),
         });
         persistStoryMemories();
       });
@@ -1333,6 +1448,31 @@ async function runAutonomousAgiCycleOnServer(options?: {
     const workingHours = getEffectiveWorkingHours(sharedWorkspaceState.publisherConfig);
     const mtprotoConnected = Boolean(getMtprotoStatusSnapshot().connected);
 
+    const rawCandidates = buildCandidatePool({
+      posts: sharedWorkspaceState.posts,
+      drafts: sharedWorkspaceState.drafts,
+      nowMs,
+    });
+
+    // Dedicated Pre-AGI Loop Verification Agent runs strictly BEFORE the AGI Director's verdict
+    const preAgiLoop = await withMemoryVerdictLock(async () => {
+      const result = await runPreAgiVerificationLoop({
+        pool,
+        candidates: rawCandidates,
+        storyMemories,
+        posts: sharedWorkspaceState.posts,
+        drafts: sharedWorkspaceState.drafts,
+        nowMs,
+      });
+      storyMemories = result.updatedMemories;
+      persistStoryMemories();
+      return result;
+    });
+
+    if (preAgiLoop.aiWarning?.paused) {
+      syncAiPauseToWorkspace(preAgiLoop.aiWarning);
+    }
+
     const director = await runAgiAutonomousDirector({
       pool,
       targetChannel,
@@ -1349,6 +1489,7 @@ async function runAutonomousAgiCycleOnServer(options?: {
       botIsAdmin: Boolean(sharedWorkspaceState.publisherConfig.botIsAdmin),
       mtprotoConnected,
       nowMs,
+      preVerifiedCandidates: preAgiLoop.approvedCandidates,
     });
 
     if (director.aiWarning?.paused) {
@@ -1364,6 +1505,36 @@ async function runAutonomousAgiCycleOnServer(options?: {
     const decisionRecords: AgiDecisionRecord[] = [];
     let publishedNowCount = 0;
     let lastPublishedAtNext = sharedWorkspaceState.publisherConfig.lastPublishedAt;
+
+    // Immediately drop & tombstone items rejected by the Pre-AGI Loop Verification Agent
+    for (const rejected of preAgiLoop.rejectedItems) {
+      const cand = rejected.candidate;
+      if (cand.itemKind === 'post') {
+        removedPostIds.push(cand.rawId);
+      } else {
+        removedDraftIds.push(cand.rawId);
+        if (cand.sourcePostId) {
+          removedPostIds.push(cand.sourcePostId);
+        }
+      }
+      decisionRecords.push(
+        toAgiDecisionRecord({
+          decision: {
+            itemId: cand.itemId,
+            itemKind: cand.itemKind,
+            action: 'skip_reject',
+            urgency: 'low',
+            preferredDaypart: 'off_hours',
+            scheduledForMs: null,
+            queueOrder: 0,
+            reasoning: `[Pre-AGI Verdict: ${rejected.verdict}] ${rejected.reason}`,
+          },
+          previewText: cand.amharicText || cand.sourceText,
+          executed: true,
+          decidedAt: nowMs,
+        })
+      );
+    }
 
     const watermarkTarget = targetChannel || DEFAULT_TARGET_CHANNEL;
     const expectedWatermark = normalizeWatermarkHandle(watermarkTarget);
@@ -1387,6 +1558,7 @@ async function runAutonomousAgiCycleOnServer(options?: {
       const existingDraft = decision.itemKind === 'draft' ? draftById.get(rawId) : undefined;
       if (!sourcePost && !existingDraft) continue;
 
+      const preVerification = preAgiLoop.verificationsByItemId.get(decision.itemId);
       const bodyText = (
         sourcePost?.amharicText ||
         existingDraft?.amharicText ||
@@ -1401,8 +1573,10 @@ async function runAutonomousAgiCycleOnServer(options?: {
       const sourceName = sourcePost?.sourceName || existingDraft?.sourceName || 'Channel';
       const sourcePostId = sourcePost?.id || existingDraft?.sourcePostId;
       const sourceViewsCount = sourcePost?.viewsCount ?? existingDraft?.sourceViewsCount;
-      const storyThreadId = sourcePost?.storyThreadId || existingDraft?.storyThreadId;
-      const editorialVerdict = sourcePost?.editorialVerdict || existingDraft?.editorialVerdict;
+      const storyThreadId =
+        preVerification?.storyThreadId || sourcePost?.storyThreadId || existingDraft?.storyThreadId;
+      const editorialVerdict =
+        preVerification?.verdict || sourcePost?.editorialVerdict || existingDraft?.editorialVerdict;
 
       if (!bodyText) continue;
 
@@ -1452,25 +1626,54 @@ async function runAutonomousAgiCycleOnServer(options?: {
             const memPostId = sourcePostId ?? existingDraft?.id ?? `agi-${nowMs}`;
 
             await withMemoryVerdictLock(async () => {
-              storyMemories = recordStoryMemory(storyMemories, {
-                id: `mem-${memPostId}`,
-                postId: memPostId,
-                storyKey: storyThreadId || memPostId,
-                storyThreadId: storyThreadId || memPostId,
-                createdAt: nowMs,
-                channelHandle: normalizeChannelKey(sourceHandle || watermarkTarget),
-                channelName: sourceName,
-                summary: (sourceText || finalText).slice(0, 320),
-                entities: [],
-                claims: [],
-                reportedBy: [],
-                sourceKind: decision.urgency === 'breaking' ? 'breaking' : 'club_news',
-                confirmationCount: 1,
-                confirmedSources: [],
-                originalText: sourceText || finalText,
-                amharicText: finalText,
-                publishedToChannel: true,
-              });
+              const richBase = preVerification?.enrichedMemory;
+              storyMemories = recordStoryMemory(
+                storyMemories,
+                richBase
+                  ? {
+                      ...richBase,
+                      amharicText: finalText,
+                      publishedToChannel: true,
+                      originalPostRef: buildOriginalPostPointer({
+                        ...(richBase.originalPostRef ?? {
+                          postId: memPostId,
+                          channelHandle: normalizeChannelKey(sourceHandle || watermarkTarget),
+                          postedAtMs: sourcePost?.postedAtMs ?? existingDraft?.updatedAt ?? nowMs,
+                        }),
+                        publishedAtMs: nowMs,
+                        publishedTelegramMessageId: pubResult.messageId ?? null,
+                      }),
+                    }
+                  : {
+                      id: `mem-${memPostId}`,
+                      postId: memPostId,
+                      storyKey: storyThreadId || memPostId,
+                      storyThreadId: storyThreadId || memPostId,
+                      createdAt: nowMs,
+                      postedAtMs: sourcePost?.postedAtMs ?? existingDraft?.updatedAt ?? nowMs,
+                      channelHandle: normalizeChannelKey(sourceHandle || watermarkTarget),
+                      channelName: sourceName,
+                      summary: (sourceText || finalText).slice(0, 320),
+                      entities: [],
+                      claims: [],
+                      reportedBy: [],
+                      sourceKind: decision.urgency === 'breaking' ? 'breaking' : 'club_news',
+                      confirmationCount: 1,
+                      confirmedSources: [],
+                      originalText: sourceText || finalText,
+                      amharicText: finalText,
+                      originalPostRef: buildOriginalPostPointer({
+                        postId: memPostId,
+                        channelHandle: normalizeChannelKey(sourceHandle || watermarkTarget),
+                        channelName: sourceName,
+                        messageId: sourcePost?.telegramMessageId ?? null,
+                        postedAtMs: sourcePost?.postedAtMs ?? existingDraft?.updatedAt ?? nowMs,
+                        publishedAtMs: nowMs,
+                        publishedTelegramMessageId: pubResult.messageId ?? null,
+                      }),
+                      publishedToChannel: true,
+                    }
+              );
               persistStoryMemories();
             });
 
@@ -1708,6 +1911,12 @@ function getCallerInviteCode(req: express.Request): string {
   if (typeof req.query?.code === 'string' && req.query.code.trim()) {
     return req.query.code.trim();
   }
+  const cookieSession = (
+    req as express.Request & { resolvedClientSession?: ClientSessionRecord | null }
+  ).resolvedClientSession;
+  if (cookieSession?.inviteCode) {
+    return cookieSession.inviteCode;
+  }
   return '';
 }
 
@@ -1866,6 +2075,182 @@ app.get('/api/invites/status', async (req, res) => {
   res.json({ ok: true, valid: true, unverifiedColdStart: true });
 });
 
+app.get('/api/client/bootstrap', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  await syncSharedStateFromRemote(req, res);
+  const existingSession = await resolveClientSessionForReq(req);
+
+  if (!existingSession) {
+    res.json({
+      ok: true,
+      inviteSession: null,
+      darkMode: true,
+      composerDraft: DEFAULT_COMPOSER_DRAFT,
+      storage: wasmerStorage.getStatus(),
+    });
+    return;
+  }
+
+  if (existingSession.role === 'owner' && existingSession.inviteCode === OWNER_INVITATION_CODE) {
+    res.json({
+      ok: true,
+      inviteSession: {
+        role: 'owner',
+        code: OWNER_INVITATION_CODE,
+        unlockedAt: existingSession.updatedAt,
+      },
+      darkMode: existingSession.darkMode,
+      composerDraft: existingSession.composerDraft,
+      storage: wasmerStorage.getStatus(),
+    });
+    return;
+  }
+
+  const normalized = existingSession.inviteCode.trim().toUpperCase();
+  const matchedAdmin =
+    registeredInvites.get(normalized) ??
+    sharedWorkspaceState.admins.find(
+      (a) => a.invitationCode?.trim().toUpperCase() === normalized
+    );
+
+  if (!matchedAdmin && invitesInitialized) {
+    await wasmerStorage.deleteClientSession(existingSession.sessionId);
+    clearClientSessionCookie(req, res);
+    res.json({
+      ok: true,
+      inviteSession: null,
+      darkMode: existingSession.darkMode,
+      composerDraft: existingSession.composerDraft,
+      storage: wasmerStorage.getStatus(),
+    });
+    return;
+  }
+
+  const safeAdmin = matchedAdmin
+    ? (() => {
+        const { invitationCode: _omitted, ...rest } = matchedAdmin;
+        return rest;
+      })()
+    : undefined;
+
+  res.json({
+    ok: true,
+    inviteSession: {
+      role: 'admin',
+      code: normalized,
+      unlockedAt: existingSession.updatedAt,
+      adminId: safeAdmin?.id ?? existingSession.adminId,
+      ...(safeAdmin ? { adminProfile: safeAdmin } : {}),
+    },
+    darkMode: existingSession.darkMode,
+    composerDraft: existingSession.composerDraft,
+    storage: wasmerStorage.getStatus(),
+  });
+});
+
+app.post('/api/client/preferences', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  await syncSharedStateFromRemote(req, res);
+  const existing = await resolveClientSessionForReq(req);
+  const caller = verifyWorkspaceCaller(req);
+  if (!existing && !caller.ok) {
+    res.status(401).json({ ok: false, error: 'Active session required.' });
+    return;
+  }
+
+  const sid = existing?.sessionId || getClientSessionIdFromReq(req) || `cs_${crypto.randomBytes(18).toString('hex')}`;
+  const patchDark = typeof req.body?.darkMode === 'boolean' ? req.body.darkMode : undefined;
+  const patchComposer =
+    req.body?.composerDraft && typeof req.body.composerDraft === 'object'
+      ? req.body.composerDraft
+      : undefined;
+
+  const updated = existing
+    ? await wasmerStorage.updateClientPreferences(sid, {
+        ...(patchDark !== undefined ? { darkMode: patchDark } : {}),
+        ...(patchComposer !== undefined ? { composerDraft: patchComposer } : {}),
+      })
+    : await wasmerStorage.upsertClientSession({
+        sessionId: sid,
+        inviteCode: getCallerInviteCode(req),
+        role: caller.ok ? caller.role : 'admin',
+        adminId: caller.ok && caller.role === 'admin' ? caller.admin.id : undefined,
+        darkMode: patchDark ?? true,
+        composerDraft: patchComposer ?? DEFAULT_COMPOSER_DRAFT,
+        updatedAt: Date.now(),
+      });
+
+  if (!existing) {
+    setClientSessionCookie(req, res, sid);
+  }
+
+  res.json({
+    ok: true,
+    darkMode: updated?.darkMode ?? true,
+    composerDraft: updated?.composerDraft ?? DEFAULT_COMPOSER_DRAFT,
+  });
+});
+
+app.post('/api/client/logout', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const sid = getClientSessionIdFromReq(req);
+  if (sid) {
+    await wasmerStorage.deleteClientSession(sid);
+  }
+  clearClientSessionCookie(req, res);
+  res.json({ ok: true });
+});
+
+app.post('/api/storage/media', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  await syncSharedStateFromRemote(req, res);
+  const caller = verifyWorkspaceCaller(req);
+  if (!caller.ok) {
+    res.status(caller.statusCode).json({ ok: false, error: caller.error });
+    return;
+  }
+  if (caller.role === 'admin' && caller.muted) {
+    res.status(403).json({ ok: false, error: 'Read-only admin cannot upload media.' });
+    return;
+  }
+
+  const dataUrl = typeof req.body?.dataUrl === 'string' ? req.body.dataUrl.trim() : '';
+  const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName.trim() : '';
+  const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/i);
+  if (!match) {
+    res.status(400).json({ ok: false, error: 'Valid base64 dataUrl is required.' });
+    return;
+  }
+  const mimeType = match[1].toLowerCase();
+  if (!mimeType.startsWith('image/') && !mimeType.startsWith('video/')) {
+    res.status(400).json({ ok: false, error: 'Only image and video uploads are supported.' });
+    return;
+  }
+  const buffer = Buffer.from(match[2], 'base64');
+  if (buffer.length === 0 || buffer.length > 18 * 1024 * 1024) {
+    res.status(400).json({ ok: false, error: 'Media payload exceeds 18MB limit.' });
+    return;
+  }
+
+  const saved = await wasmerStorage.saveMediaBuffer({
+    buffer,
+    mimeType,
+    originalName: fileName,
+  });
+  res.json({ ok: true, ...saved });
+});
+
+app.get('/api/media/stored/:fileName', async (req, res) => {
+  const file = await wasmerStorage.readMediaFile(req.params.fileName);
+  if (!file) {
+    res.status(404).end();
+    return;
+  }
+  res.setHeader('Content-Type', file.mimeType);
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  res.send(file.buffer);
+});
+
 app.post('/api/invites/verify', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   await syncSharedStateFromRemote(req, res);
@@ -1875,8 +2260,27 @@ app.post('/api/invites/verify', async (req, res) => {
     return;
   }
 
+  const existingSid = getClientSessionIdFromReq(req);
+  const existingSession = existingSid ? await wasmerStorage.getClientSession(existingSid) : null;
+  const sid = existingSid || `cs_${crypto.randomBytes(18).toString('hex')}`;
+
   if (rawCode === OWNER_INVITATION_CODE) {
-    res.json({ ok: true, role: 'owner' });
+    const saved = await wasmerStorage.upsertClientSession({
+      sessionId: sid,
+      inviteCode: OWNER_INVITATION_CODE,
+      role: 'owner',
+      darkMode: existingSession?.darkMode ?? true,
+      composerDraft: existingSession?.composerDraft ?? DEFAULT_COMPOSER_DRAFT,
+      updatedAt: Date.now(),
+    });
+    setClientSessionCookie(req, res, sid);
+    res.json({
+      ok: true,
+      role: 'owner',
+      code: OWNER_INVITATION_CODE,
+      darkMode: saved.darkMode,
+      composerDraft: saved.composerDraft,
+    });
     return;
   }
 
@@ -1888,7 +2292,24 @@ app.post('/api/invites/verify', async (req, res) => {
     );
   if (matchedAdmin) {
     const { invitationCode: _omitted, ...safeAdmin } = matchedAdmin;
-    res.json({ ok: true, role: 'admin', admin: safeAdmin });
+    const saved = await wasmerStorage.upsertClientSession({
+      sessionId: sid,
+      inviteCode: normalized,
+      role: 'admin',
+      adminId: matchedAdmin.id,
+      darkMode: existingSession?.darkMode ?? true,
+      composerDraft: existingSession?.composerDraft ?? DEFAULT_COMPOSER_DRAFT,
+      updatedAt: Date.now(),
+    });
+    setClientSessionCookie(req, res, sid);
+    res.json({
+      ok: true,
+      role: 'admin',
+      code: normalized,
+      admin: safeAdmin,
+      darkMode: saved.darkMode,
+      composerDraft: saved.composerDraft,
+    });
     return;
   }
 
@@ -1993,6 +2414,7 @@ app.get('/api/telegram/auth/status', async (req, res) => {
     sessionConfigured: status.sessionConfigured,
     storageMode: status.storageMode,
     hasEnvSession: status.hasEnvSession,
+    storage: wasmerStorage.getStatus(),
     lastSyncedAt,
     lastMonitoredEventAt: status.lastMonitoredEventAt,
     error: status.error,
@@ -2028,6 +2450,79 @@ app.post('/api/telegram/auth/wipe', async (req, res) => {
   await wipeTelegramSession();
   clearOwnerSessionBackupCookie(req, res);
   res.json({ ok: true, wiped: true });
+});
+
+function isSameOriginOrCustomHeaderPost(req: express.Request): boolean {
+  if (typeof req.headers['x-invite-code'] === 'string' && req.headers['x-invite-code'].trim()) {
+    return true;
+  }
+  if (typeof req.headers['x-requested-with'] === 'string' && req.headers['x-requested-with'].trim()) {
+    return true;
+  }
+  const origin = req.headers.origin;
+  const host = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().split(',')[0].trim();
+  if (typeof origin === 'string' && host) {
+    try {
+      return new URL(origin).host === host;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
+app.get('/api/owner/env-export/preview', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  await syncSharedStateFromRemote(req, res);
+  if (!requireOwnerInvite(req, res)) return;
+
+  const includeWasmerDefaults = req.query.includeWasmerDefaults !== 'false';
+  const includeRuntimeTelegramSession = req.query.includeRuntimeTelegramSession !== 'false';
+  const includeCustomEnvKeys = req.query.includeCustomEnvKeys !== 'false';
+
+  const preview = buildEnvExportPreview({
+    runtimeTelegramSession: getActiveSessionString(),
+    targetChannelFallback: sharedWorkspaceState.publisherConfig.targetChannel,
+    includeWasmerDefaults,
+    includeRuntimeTelegramSession,
+    includeCustomEnvKeys,
+  });
+
+  res.json({
+    ok: true,
+    ...preview,
+  });
+});
+
+app.post('/api/owner/env-export', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  await syncSharedStateFromRemote(req, res);
+  if (!requireOwnerInvite(req, res)) return;
+  if (!isSameOriginOrCustomHeaderPost(req)) {
+    res.status(403).json({ ok: false, error: 'Cross-origin export request rejected.' });
+    return;
+  }
+
+  const selectedKeys = Array.isArray(req.body?.selectedKeys)
+    ? req.body.selectedKeys.filter((item: unknown): item is string => typeof item === 'string')
+    : undefined;
+  const includeWasmerDefaults = req.body?.includeWasmerDefaults !== false;
+  const includeRuntimeTelegramSession = req.body?.includeRuntimeTelegramSession !== false;
+  const includeCustomEnvKeys = req.body?.includeCustomEnvKeys !== false;
+
+  const exported = generateDotEnvExport({
+    runtimeTelegramSession: getActiveSessionString(),
+    targetChannelFallback: sharedWorkspaceState.publisherConfig.targetChannel,
+    includeWasmerDefaults,
+    includeRuntimeTelegramSession,
+    includeCustomEnvKeys,
+    selectedKeys,
+  });
+
+  res.json({
+    ok: true,
+    ...exported,
+  });
 });
 
 app.post('/api/telegram/auth/send-code', async (req, res) => {
@@ -2568,6 +3063,36 @@ async function fetchSingleChannelPoll(
           }
           return verdict;
         },
+        checkPostTranslationRedundancy: async ({
+          post,
+          rawOriginal,
+          englishText,
+          memory,
+        }) => {
+          const verdict = await runConsistencyVerdictAgent({
+            pool,
+            memories: storyMemories,
+            candidate: {
+              postId: post.id,
+              channelHandle: post.channelHandle,
+              channelName: post.channelName,
+              messageId: post.messageId,
+              originalText: rawOriginal,
+              englishText,
+              memorySummary: memory?.summary,
+              entities: memory?.entities,
+              claims: memory?.claims,
+              reportedBy: memory?.reportedBy,
+              sourceKind: memory ? normalizeMemorySourceKind(memory.sourceKind) : 'other',
+              storyKey: memory?.storyKey,
+              excludeMemoryIds: [post.id],
+            },
+          });
+          if (verdict.aiWarning?.paused) {
+            syncAiPauseToWorkspace(verdict.aiWarning);
+          }
+          return verdict;
+        },
         translatePost: async (rawOriginal, post) =>
           translatePostWithEditorialSkill(rawOriginal, {
             skipCoherenceAudit: true,
@@ -2605,12 +3130,15 @@ async function fetchSingleChannelPoll(
           const memId = post.memoryId || `mem-${post.id}`;
           const reportedSources = memory?.reportedBy ?? [];
           const rawOrig = (post.originalText ?? '').trim();
+          const postedAtMs = post.postedAtMs || Date.now();
           storyMemories = recordStoryMemory(storyMemories, {
             id: memId,
             postId: post.id,
             storyKey: verdict.storyKey,
             storyThreadId: verdict.storyThreadId,
-            createdAt: post.postedAtMs || Date.now(),
+            createdAt: postedAtMs,
+            postedAtMs,
+            postedAtIso: new Date(postedAtMs).toISOString(),
             channelHandle: normalizeChannelKey(post.channelHandle),
             channelName: post.channelName,
             messageId: post.messageId,
@@ -2620,6 +3148,9 @@ async function fetchSingleChannelPoll(
               rawOrig.slice(0, 320),
             entities: memory?.entities ?? [],
             claims: memory?.claims ?? [],
+            ...(memory?.uniqueMarkers && memory.uniqueMarkers.length > 0
+              ? { uniqueMarkers: memory.uniqueMarkers }
+              : {}),
             reportedBy: reportedSources,
             sourceKind: memory ? normalizeMemorySourceKind(memory.sourceKind) : 'other',
             confirmationCount: verdict.confirmationStage || 1,
@@ -2627,6 +3158,14 @@ async function fetchSingleChannelPoll(
             originalText: rawOrig || polishedAmharic,
             englishText,
             amharicText: polishedAmharic,
+            originalPostRef: buildOriginalPostPointer({
+              postId: post.id,
+              channelHandle: post.channelHandle,
+              channelName: post.channelName,
+              messageId: post.messageId,
+              postedAtMs,
+              processedAtMs: Date.now(),
+            }),
             publishedToChannel: false,
           });
           persistStoryMemories();
@@ -3095,6 +3634,36 @@ async function processNextRawQueueItemOnServer(targetPostId?: string | null): Pr
         }
         return verdict;
       },
+      checkPostTranslationRedundancy: async ({
+        post,
+        rawOriginal,
+        englishText,
+        memory,
+      }) => {
+        const verdict = await runConsistencyVerdictAgent({
+          pool,
+          memories: storyMemories,
+          candidate: {
+            postId: post.id,
+            channelHandle: post.channelHandle,
+            channelName: post.channelName,
+            messageId: post.messageId,
+            originalText: rawOriginal,
+            englishText,
+            memorySummary: memory?.summary,
+            entities: memory?.entities,
+            claims: memory?.claims,
+            reportedBy: memory?.reportedBy,
+            sourceKind: memory ? normalizeMemorySourceKind(memory.sourceKind) : 'other',
+            storyKey: memory?.storyKey,
+            excludeMemoryIds: [post.id],
+          },
+        });
+        if (verdict.aiWarning?.paused) {
+          syncAiPauseToWorkspace(verdict.aiWarning);
+        }
+        return verdict;
+      },
       translatePost: async (rawOriginal, post) =>
         translatePostWithEditorialSkill(rawOriginal, {
           skipCoherenceAudit: true,
@@ -3132,12 +3701,15 @@ async function processNextRawQueueItemOnServer(targetPostId?: string | null): Pr
         const memId = post.memoryId || `mem-${post.id}`;
         const reportedSources = memory?.reportedBy ?? [];
         const rawOrig = (post.originalText ?? '').trim();
+        const postedAtMs = post.postedAtMs || Date.now();
         storyMemories = recordStoryMemory(storyMemories, {
           id: memId,
           postId: post.id,
           storyKey: verdict.storyKey,
           storyThreadId: verdict.storyThreadId,
-          createdAt: post.postedAtMs || Date.now(),
+          createdAt: postedAtMs,
+          postedAtMs,
+          postedAtIso: new Date(postedAtMs).toISOString(),
           channelHandle: normalizeChannelKey(post.channelHandle),
           channelName: post.channelName,
           messageId: post.messageId,
@@ -3147,6 +3719,9 @@ async function processNextRawQueueItemOnServer(targetPostId?: string | null): Pr
             rawOrig.slice(0, 320),
           entities: memory?.entities ?? [],
           claims: memory?.claims ?? [],
+          ...(memory?.uniqueMarkers && memory.uniqueMarkers.length > 0
+            ? { uniqueMarkers: memory.uniqueMarkers }
+            : {}),
           reportedBy: reportedSources,
           sourceKind: memory ? normalizeMemorySourceKind(memory.sourceKind) : 'other',
           confirmationCount: verdict.confirmationStage || 1,
@@ -3154,6 +3729,14 @@ async function processNextRawQueueItemOnServer(targetPostId?: string | null): Pr
           originalText: rawOrig || polishedAmharic,
           englishText,
           amharicText: polishedAmharic,
+          originalPostRef: buildOriginalPostPointer({
+            postId: post.id,
+            channelHandle: post.channelHandle,
+            channelName: post.channelName,
+            messageId: post.messageId,
+            postedAtMs,
+            processedAtMs: Date.now(),
+          }),
           publishedToChannel: false,
         });
         persistStoryMemories();
@@ -4104,23 +4687,49 @@ app.post('/api/ai/journalist-polish', async (req, res) => {
 
   await withMemoryVerdictLock(async () => {
     const targetMemPostId = postId ?? sourcePostId ?? draftId ?? `pub-${publishedAt}`;
+    const existingMem = storyMemories.find(
+      (m) =>
+        m.postId === targetMemPostId ||
+        m.id === `mem-${targetMemPostId}` ||
+        m.originalPostRef?.postId === targetMemPostId
+    );
+    const linkedPost = targetMemPostId
+      ? sharedWorkspaceState.posts.find((p) => p.id === targetMemPostId)
+      : undefined;
+    const postedAtMs = existingMem?.postedAtMs ?? linkedPost?.postedAtMs ?? publishedAt;
     storyMemories = recordStoryMemory(storyMemories, {
-      id: `mem-${targetMemPostId}`,
+      id: existingMem?.id ?? `mem-${targetMemPostId}`,
       postId: targetMemPostId,
-      storyKey: verdict.storyKey,
-      storyThreadId: verdict.storyThreadId,
-      createdAt: publishedAt,
-      channelHandle: normalizeChannelKey(sourceHandle || resolvedChatId),
-      channelName: sourceName,
-      summary: (sourceText || polished.polishedText).slice(0, 320),
-      entities: [],
-      claims: [],
-      reportedBy: [],
-      sourceKind: 'other',
-      confirmationCount: verdict.confirmationStage || 1,
-      confirmedSources: [],
-      originalText: sourceText || amharicText || polished.polishedText,
+      storyKey: existingMem?.storyKey ?? verdict.storyKey,
+      storyThreadId: existingMem?.storyThreadId ?? verdict.storyThreadId,
+      createdAt: existingMem?.createdAt ?? postedAtMs,
+      postedAtMs,
+      postedAtIso: new Date(postedAtMs).toISOString(),
+      channelHandle: existingMem?.channelHandle ?? normalizeChannelKey(sourceHandle || resolvedChatId),
+      channelName: existingMem?.channelName ?? sourceName,
+      messageId: existingMem?.messageId ?? linkedPost?.telegramMessageId ?? null,
+      summary: existingMem?.summary ?? (sourceText || polished.polishedText).slice(0, 320),
+      entities: existingMem?.entities ?? [],
+      claims: existingMem?.claims ?? [],
+      ...(existingMem?.uniqueMarkers ? { uniqueMarkers: existingMem.uniqueMarkers } : {}),
+      reportedBy: existingMem?.reportedBy ?? [],
+      sourceKind: existingMem?.sourceKind ?? 'other',
+      confirmationCount: Math.max(existingMem?.confirmationCount ?? 1, verdict.confirmationStage || 1),
+      confirmedSources: existingMem?.confirmedSources ?? [],
+      originalText: existingMem?.originalText || sourceText || amharicText || polished.polishedText,
+      englishText: existingMem?.englishText ?? linkedPost?.englishText,
       amharicText: polished.polishedText,
+      originalPostRef: buildOriginalPostPointer({
+        ...(existingMem?.originalPostRef ?? {
+          postId: targetMemPostId,
+          channelHandle: normalizeChannelKey(sourceHandle || resolvedChatId),
+          channelName: sourceName,
+          messageId: linkedPost?.telegramMessageId ?? null,
+          postedAtMs,
+        }),
+        publishedAtMs: publishedAt,
+        publishedTelegramMessageId: pubResult.messageId ?? null,
+      }),
       publishedToChannel: true,
     });
     persistStoryMemories();
@@ -4357,8 +4966,12 @@ app.post('/api/telegram/publish', async (req, res) => {
   await withMemoryVerdictLock(async () => {
     const targetMemPostId = postId ?? linkedDraft?.sourcePostId ?? draftId ?? `pub-${publishedAt}`;
     const existingMem = storyMemories.find(
-      (m) => m.postId === targetMemPostId || m.id === `mem-${targetMemPostId}`
+      (m) =>
+        m.postId === targetMemPostId ||
+        m.id === `mem-${targetMemPostId}` ||
+        m.originalPostRef?.postId === targetMemPostId
     );
+    const postedAtMs = existingMem?.postedAtMs ?? linkedPost?.postedAtMs ?? publishedAt;
     storyMemories = recordStoryMemory(storyMemories, {
       id: existingMem?.id ?? `mem-${targetMemPostId}`,
       postId: targetMemPostId,
@@ -4368,12 +4981,16 @@ app.post('/api/telegram/publish', async (req, res) => {
         linkedPost?.storyThreadId ??
         linkedDraft?.storyThreadId ??
         `thread-${normalizeStoryKey(undefined, text)}`,
-      createdAt: existingMem?.createdAt ?? publishedAt,
+      createdAt: existingMem?.createdAt ?? postedAtMs,
+      postedAtMs,
+      postedAtIso: new Date(postedAtMs).toISOString(),
       channelHandle: existingMem?.channelHandle ?? normalizeChannelKey(linkedPost?.sourceHandle || resolvedChatId),
       channelName: existingMem?.channelName ?? linkedPost?.sourceName,
+      messageId: existingMem?.messageId ?? linkedPost?.telegramMessageId ?? null,
       summary: existingMem?.summary ?? (linkedPost?.englishText || text).slice(0, 320),
       entities: existingMem?.entities ?? [],
       claims: existingMem?.claims ?? [],
+      ...(existingMem?.uniqueMarkers ? { uniqueMarkers: existingMem.uniqueMarkers } : {}),
       reportedBy: existingMem?.reportedBy ?? [],
       sourceKind: existingMem?.sourceKind ?? 'other',
       confirmationCount: existingMem?.confirmationCount ?? 1,
@@ -4385,6 +5002,17 @@ app.post('/api/telegram/publish', async (req, res) => {
         text,
       englishText: existingMem?.englishText ?? linkedPost?.englishText,
       amharicText: text,
+      originalPostRef: buildOriginalPostPointer({
+        ...(existingMem?.originalPostRef ?? {
+          postId: targetMemPostId,
+          channelHandle: normalizeChannelKey(linkedPost?.sourceHandle || resolvedChatId),
+          channelName: linkedPost?.sourceName,
+          messageId: linkedPost?.telegramMessageId ?? null,
+          postedAtMs,
+        }),
+        publishedAtMs: publishedAt,
+        publishedTelegramMessageId: result.messageId ?? null,
+      }),
       publishedToChannel: true,
     });
     persistStoryMemories();
@@ -4617,23 +5245,47 @@ app.post('/api/ai/agent', async (req, res) => {
       const publishedAt = Date.now();
       await withMemoryVerdictLock(async () => {
         const memPostId = postId ?? sourcePostId ?? `agent-${publishedAt}`;
+        const existingMem = storyMemories.find(
+          (m) =>
+            m.postId === memPostId ||
+            m.id === `mem-${memPostId}` ||
+            m.originalPostRef?.postId === memPostId
+        );
+        const linkedPost = sharedWorkspaceState.posts.find((p) => p.id === memPostId);
+        const postedAtMs = existingMem?.postedAtMs ?? linkedPost?.postedAtMs ?? publishedAt;
         storyMemories = recordStoryMemory(storyMemories, {
-          id: `mem-${memPostId}`,
+          id: existingMem?.id ?? `mem-${memPostId}`,
           postId: memPostId,
-          storyKey: verdict.storyKey,
-          storyThreadId: verdict.storyThreadId,
-          createdAt: publishedAt,
-          channelHandle: normalizeChannelKey(sourceHandle || targetChannel),
-          channelName: sourceName,
-          summary: (sourceText || finalText).slice(0, 320),
-          entities: [],
-          claims: [],
-          reportedBy: [],
-          sourceKind: 'other',
-          confirmationCount: verdict.confirmationStage || 1,
-          confirmedSources: [],
-          originalText: sourceText || amharicText || finalText,
+          storyKey: existingMem?.storyKey ?? verdict.storyKey,
+          storyThreadId: existingMem?.storyThreadId ?? verdict.storyThreadId,
+          createdAt: existingMem?.createdAt ?? postedAtMs,
+          postedAtMs,
+          postedAtIso: new Date(postedAtMs).toISOString(),
+          channelHandle: existingMem?.channelHandle ?? normalizeChannelKey(sourceHandle || targetChannel),
+          channelName: existingMem?.channelName ?? sourceName,
+          messageId: existingMem?.messageId ?? linkedPost?.telegramMessageId ?? null,
+          summary: existingMem?.summary ?? (sourceText || finalText).slice(0, 320),
+          entities: existingMem?.entities ?? [],
+          claims: existingMem?.claims ?? [],
+          ...(existingMem?.uniqueMarkers ? { uniqueMarkers: existingMem.uniqueMarkers } : {}),
+          reportedBy: existingMem?.reportedBy ?? [],
+          sourceKind: existingMem?.sourceKind ?? 'other',
+          confirmationCount: Math.max(existingMem?.confirmationCount ?? 1, verdict.confirmationStage || 1),
+          confirmedSources: existingMem?.confirmedSources ?? [],
+          originalText: existingMem?.originalText || sourceText || amharicText || finalText,
+          englishText: existingMem?.englishText ?? linkedPost?.englishText,
           amharicText: finalText,
+          originalPostRef: buildOriginalPostPointer({
+            ...(existingMem?.originalPostRef ?? {
+              postId: memPostId,
+              channelHandle: normalizeChannelKey(sourceHandle || targetChannel),
+              channelName: sourceName,
+              messageId: linkedPost?.telegramMessageId ?? null,
+              postedAtMs,
+            }),
+            publishedAtMs: publishedAt,
+            publishedTelegramMessageId: pubResult.messageId ?? null,
+          }),
           publishedToChannel: true,
         });
         persistStoryMemories();
@@ -4732,8 +5384,9 @@ app.post('/api/ai/agent', async (req, res) => {
 });
 
 // Internal searchable current-week memory API & isolated consistency verdict inspection (zero UI exposure)
-app.get('/api/internal/memories/search', (req, res) => {
+app.get('/api/internal/memories/search', async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
+  await syncSharedStateFromRemote(req, res);
   const caller = verifyWorkspaceCaller(req);
   if (!caller.ok) {
     res.status(caller.statusCode).json({ ok: false, error: caller.error });
@@ -4915,7 +5568,10 @@ app.post('/api/agi/run', async (req, res) => {
   });
 });
 
-if (process.env.NODE_ENV !== 'production') {
+const isProductionRuntime =
+  process.env.NODE_ENV === 'production' || Boolean(process.env.WASMER_APP_ID);
+
+if (!isProductionRuntime) {
   const viteModule = 'vite';
   const { createServer: createViteServer } = (await import(
     /* @vite-ignore */ viteModule
@@ -4929,7 +5585,9 @@ if (process.env.NODE_ENV !== 'production') {
   });
   app.use(vite.middlewares);
 } else {
-  const distPath = path.resolve(__dirname, 'dist');
+  const distPath = fs.existsSync(path.resolve(__dirname, 'dist', 'index.html'))
+    ? path.resolve(__dirname, 'dist')
+    : path.resolve(process.cwd(), 'dist');
   const indexPath = path.join(distPath, 'index.html');
   if (fs.existsSync(indexPath)) {
     app.use(express.static(distPath));
@@ -4965,5 +5623,6 @@ if (process.env.NODE_ENV !== 'production' || !process.env.VERCEL) {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running at http://0.0.0.0:${PORT}`);
+    void syncSharedStateFromRemote().catch(() => {});
   });
 }

@@ -61,6 +61,13 @@ async function runWithTimeout<T>(
 export async function processUpcomingPostsPipeline(params: {
   rawPosts: PulledTelegramPost[];
   checkRedundancy: (post: PulledTelegramPost) => Promise<ConsistencyVerdictResult>;
+  checkPostTranslationRedundancy?: (input: {
+    post: PulledTelegramPost;
+    rawOriginal: string;
+    englishText?: string;
+    memory?: TranslationMemoryMetadata;
+    initialVerdict: ConsistencyVerdictResult;
+  }) => Promise<ConsistencyVerdictResult>;
   translatePost: (rawOriginal: string, post?: PulledTelegramPost) => Promise<TranslationOutcome>;
   auditCoherence: (input: {
     amharicText: string;
@@ -202,6 +209,25 @@ export async function processUpcomingPostsPipeline(params: {
           return { status: 'halt' };
         }
 
+        // 2b. Optional post-translation cross-lingual redundancy check using extracted English summary & metadata
+        let effectiveVerdict = verdict;
+        if (params.checkPostTranslationRedundancy && !translated.isEnglishSource) {
+          const postTransVerdict = await params.checkPostTranslationRedundancy({
+            post: normalizedPost,
+            rawOriginal,
+            englishText: translated.englishText,
+            memory: translated.memory,
+            initialVerdict: verdict,
+          });
+          if (!postTransVerdict.ok) {
+            return { status: 'halt' };
+          }
+          if (!postTransVerdict.accepted) {
+            return { status: 'rejected_consistency' };
+          }
+          effectiveVerdict = postTransVerdict;
+        }
+
         // 3. Amharic Grammar, Coherence, and Naturalness Auditor Agent
         const coherence = await params.auditCoherence({
           amharicText: translated.amharicText,
@@ -225,7 +251,7 @@ export async function processUpcomingPostsPipeline(params: {
         const polished = await params.polishFinal({
           amharicText: coherence.auditedAmharic,
           sourceText: rawOriginal,
-          verdict,
+          verdict: effectiveVerdict,
         });
         if (!polished.ok || !polished.polishedText?.trim()) {
           return { status: 'halt' };
@@ -252,18 +278,18 @@ export async function processUpcomingPostsPipeline(params: {
           text: polished.polishedText,
           processedText: polished.polishedText,
           processed: true,
-          editorialVerdict: verdict.verdict,
-          polisherMode: verdict.polisherMode,
-          ...(verdict.polisherDirective
-            ? { polisherDirective: verdict.polisherDirective }
+          editorialVerdict: effectiveVerdict.verdict,
+          polisherMode: effectiveVerdict.polisherMode,
+          ...(effectiveVerdict.polisherDirective
+            ? { polisherDirective: effectiveVerdict.polisherDirective }
             : {}),
-          storyThreadId: verdict.storyThreadId,
+          storyThreadId: effectiveVerdict.storyThreadId,
           memoryId: `mem-${normalizedPost.id}`,
         };
 
         await params.onPostAccepted?.({
           post: finalPost,
-          verdict,
+          verdict: effectiveVerdict,
           memory: translated.memory,
           englishText: translated.englishText,
           auditedAmharic: coherence.auditedAmharic,

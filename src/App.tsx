@@ -17,6 +17,8 @@ import type {
   DirectMessage,
   DirectMessageReply,
   DraftPost,
+  EnvExportDownloadResponse,
+  EnvExportPreviewResponse,
   ExploreFilter,
   GeminiWarningStatus,
   GroupMessage,
@@ -114,35 +116,8 @@ import {
   parseScheduleInstruction,
 } from './utils/publishingLogic';
 
-const STORAGE_KEY_POSTS = 'journalist_ai_posts_v4';
-const STORAGE_KEY_DRAFTS = 'journalist_ai_drafts_v2';
-const STORAGE_KEY_COMPOSER = 'journalist_ai_composer_v2';
-const STORAGE_KEY_CHANNELS = 'journalist_ai_channels_v2';
-const STORAGE_KEY_THEME = 'journalist_ai_theme_v1';
-const STORAGE_KEY_ADMINS = 'journalist_ai_admins_v2';
-const STORAGE_KEY_DMS = 'journalist_ai_dm_v2';
-const STORAGE_KEY_DM_PINS = 'journalist_ai_dm_pins_v2';
-const STORAGE_KEY_ADMIN_GROUP = 'journalist_ai_admin_group_v2';
-const STORAGE_KEY_GROUP_MSGS = 'journalist_ai_group_msgs_v2';
-const STORAGE_KEY_INVITE_SESSION = 'journalist_ai_invite_session_v1';
-const STORAGE_KEY_PUBLISHER = 'journalist_ai_publisher_v1';
-const STORAGE_KEY_DELETED_POST_IDS = 'journalist_ai_deleted_posts_v1';
-const STORAGE_KEY_DELETED_DRAFT_IDS = 'journalist_ai_deleted_drafts_v1';
-const STORAGE_KEY_RAW_QUEUE = 'journalist_ai_raw_queue_v1';
 const DEFAULT_TARGET_CHANNEL = '@united_editor';
 const POLL_INTERVAL_MS = 20_000;
-
-const LEGACY_SEEDED_STORAGE_KEYS = [
-  'journalist_ai_posts_v3',
-  'journalist_ai_drafts_v1',
-  'journalist_ai_composer_v1',
-  'journalist_ai_channels_v1',
-  'journalist_ai_admins_v1',
-  'journalist_ai_dm_v1',
-  'journalist_ai_admin_group_v1',
-  'journalist_ai_group_msgs_v1',
-  'journalist_ai_owner_v1',
-];
 
 const EMPTY_COMPOSER_DRAFT: ComposerSessionDraft = {
   editingDraftId: null,
@@ -154,247 +129,46 @@ const EMPTY_COMPOSER_DRAFT: ComposerSessionDraft = {
   stage: 'compose',
 };
 
-function loadInitialPosts(): NewsPost[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_POSTS);
-    if (!raw) return INITIAL_POSTS;
-    const parsed = JSON.parse(raw) as NewsPost[];
-    return Array.isArray(parsed)
-      ? parsed.filter(
-          (p) => !p.publishedToChannelAt && !(p.rawPulled && !p.amharicText?.trim())
-        )
-      : INITIAL_POSTS;
-  } catch {
-    return INITIAL_POSTS;
-  }
-}
-
-function loadInitialRawQueue(): QueuedRawPost[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_RAW_QUEUE);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as QueuedRawPost[];
-    return Array.isArray(parsed) ? sanitizeRawQueue(parsed) : [];
-  } catch {
-    return [];
-  }
-}
-
-function loadInitialDeletedDraftIds(): string[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_DELETED_DRAFT_IDS);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed)
-      ? parsed.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(-300)
-      : [];
-  } catch {
-    return [];
-  }
-}
-
-function loadInitialDrafts(): DraftPost[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_DRAFTS);
-    if (!raw) return INITIAL_DRAFTS;
-    const parsed = JSON.parse(raw) as DraftPost[];
-    return Array.isArray(parsed)
-      ? sanitizeDraftQueue(parsed, { deletedDraftIds: loadInitialDeletedDraftIds() })
-      : INITIAL_DRAFTS;
-  } catch {
-    return INITIAL_DRAFTS;
-  }
-}
-
-function loadInitialComposerDraft(): ComposerSessionDraft {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_COMPOSER);
-    if (!raw) return EMPTY_COMPOSER_DRAFT;
-    const parsed = JSON.parse(raw) as Partial<ComposerSessionDraft>;
-    return {
-      editingDraftId: parsed.editingDraftId ?? null,
-      sourceText: typeof parsed.sourceText === 'string' ? parsed.sourceText : '',
-      amharicText: typeof parsed.amharicText === 'string' ? parsed.amharicText : '',
-      sourceName: typeof parsed.sourceName === 'string' ? parsed.sourceName : '',
-      sourceHandle: typeof parsed.sourceHandle === 'string' ? parsed.sourceHandle : '',
-      mediaItems: Array.isArray(parsed.mediaItems) ? parsed.mediaItems : [],
-      stage: parsed.stage === 'review' ? 'review' : 'compose',
-    };
-  } catch {
-    return EMPTY_COMPOSER_DRAFT;
-  }
-}
-
-function loadInitialDarkMode(): boolean {
-  try {
-    const saved = localStorage.getItem(STORAGE_KEY_THEME);
-    if (saved === 'light') return false;
-    return true;
-  } catch {
-    return true;
-  }
-}
-
-function loadInitialChannels(): TelegramChannel[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_CHANNELS);
-    if (!raw) return INITIAL_CHANNELS;
-    const parsed = JSON.parse(raw) as TelegramChannel[];
-    return Array.isArray(parsed)
-      ? ensureChannelCursors(parsed, loadInitialPosts())
-      : INITIAL_CHANNELS;
-  } catch {
-    return INITIAL_CHANNELS;
-  }
-}
-
-function loadInitialAdmins(): TelegramUserProfile[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_ADMINS);
-    if (!raw) return INITIAL_ADMINS;
-    const parsed = JSON.parse(raw) as TelegramUserProfile[];
-    return Array.isArray(parsed) ? ensureAdminsHaveInvitationCodes(parsed) : INITIAL_ADMINS;
-  } catch {
-    return INITIAL_ADMINS;
-  }
-}
-
-function loadInitialInviteSession(): InviteSession | null {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_INVITE_SESSION);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<InviteSession>;
-    if (parsed.role !== 'owner' && parsed.role !== 'admin') return null;
-    if (typeof parsed.code !== 'string' || !parsed.code.trim()) return null;
-    return {
-      role: parsed.role,
-      code: parsed.code,
-      unlockedAt: typeof parsed.unlockedAt === 'number' ? parsed.unlockedAt : Date.now(),
-      adminId: typeof parsed.adminId === 'string' ? parsed.adminId : undefined,
-      adminProfile: parsed.adminProfile,
-    };
-  } catch {
-    return null;
-  }
-}
-
-function loadInitialDirectMessages(): Record<string, DirectMessage[]> {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_DMS);
-    if (!raw) return INITIAL_DIRECT_MESSAGES;
-    const parsed = JSON.parse(raw) as Record<string, DirectMessage[]>;
-    return parsed && typeof parsed === 'object' ? parsed : INITIAL_DIRECT_MESSAGES;
-  } catch {
-    return INITIAL_DIRECT_MESSAGES;
-  }
-}
-
-function loadInitialAdminGroup(): AdminGroupConfig {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_ADMIN_GROUP);
-    if (!raw) return INITIAL_ADMIN_GROUP;
-    const parsed = JSON.parse(raw) as AdminGroupConfig;
-    return parsed && typeof parsed.name === 'string' && parsed.name.trim()
-      ? parsed
-      : INITIAL_ADMIN_GROUP;
-  } catch {
-    return INITIAL_ADMIN_GROUP;
-  }
-}
-
-function loadInitialGroupMessages(): GroupMessage[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_GROUP_MSGS);
-    if (!raw) return INITIAL_GROUP_MESSAGES;
-    const parsed = JSON.parse(raw) as GroupMessage[];
-    return Array.isArray(parsed) ? parsed : INITIAL_GROUP_MESSAGES;
-  } catch {
-    return INITIAL_GROUP_MESSAGES;
-  }
-}
-
-function loadInitialDirectPins(): Record<string, PinnedMessageInfo | null> {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_DM_PINS);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, PinnedMessageInfo | null>;
-    return parsed && typeof parsed === 'object' ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-function loadInitialPublisherConfig(): PublisherConfig {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_PUBLISHER);
-    if (!raw) return createDefaultPublisherConfig(DEFAULT_TARGET_CHANNEL);
-    const parsed = JSON.parse(raw) as Partial<PublisherConfig>;
-    const merged = {
-      ...createDefaultPublisherConfig(DEFAULT_TARGET_CHANNEL),
-      ...parsed,
-    };
-    return {
-      ...merged,
-      targetChannel: merged.targetChannel?.trim() ? merged.targetChannel : DEFAULT_TARGET_CHANNEL,
-    };
-  } catch {
-    return createDefaultPublisherConfig(DEFAULT_TARGET_CHANNEL);
-  }
-}
-
-function loadInitialDeletedPostIds(): string[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY_DELETED_POST_IDS);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw) as unknown;
-    return Array.isArray(parsed)
-      ? parsed.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(-300)
-      : [];
-  } catch {
-    return [];
-  }
-}
-
 export default function App() {
   const [sessionChecking, setSessionChecking] = useState(true);
   const [retryingEnvSession, setRetryingEnvSession] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
-  const [inviteSession, setInviteSession] = useState<InviteSession | null>(loadInitialInviteSession);
+  const [inviteSession, setInviteSession] = useState<InviteSession | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [lastMonitoredEventAt, setLastMonitoredEventAt] = useState<number | null>(null);
   const isOwnerSession = canManageAdmins(inviteSession?.role);
 
-  const [posts, setPosts] = useState<NewsPost[]>(loadInitialPosts);
-  const [rawQueue, setRawQueue] = useState<QueuedRawPost[]>(loadInitialRawQueue);
+  const [posts, setPosts] = useState<NewsPost[]>(() => INITIAL_POSTS);
+  const [rawQueue, setRawQueue] = useState<QueuedRawPost[]>(() => []);
   const [processingQueuePostId, setProcessingQueuePostId] = useState<string | null>(null);
   const [drainingRawQueue, setDrainingRawQueue] = useState(false);
-  const [drafts, setDrafts] = useState<DraftPost[]>(loadInitialDrafts);
+  const [drafts, setDrafts] = useState<DraftPost[]>(() => INITIAL_DRAFTS);
   const [agiState, setAgiState] = useState<AgiWorkspaceState | null>(null);
   const [agiRunning, setAgiRunning] = useState(false);
-  const [publisherConfig, setPublisherConfig] = useState<PublisherConfig>(
-    loadInitialPublisherConfig
+  const [publisherConfig, setPublisherConfig] = useState<PublisherConfig>(() =>
+    createDefaultPublisherConfig(DEFAULT_TARGET_CHANNEL)
   );
   const [botStatus, setBotStatus] = useState<{
     configured: boolean;
     username: string | null;
     firstName: string | null;
   }>({ configured: false, username: null, firstName: null });
-  const [composerDraft, setComposerDraft] = useState<ComposerSessionDraft>(
-    loadInitialComposerDraft
-  );
-  const [channels, setChannels] = useState<TelegramChannel[]>(loadInitialChannels);
+  const [composerDraft, setComposerDraft] = useState<ComposerSessionDraft>(() => EMPTY_COMPOSER_DRAFT);
+  const [channels, setChannels] = useState<TelegramChannel[]>(() => INITIAL_CHANNELS);
   const [ownerProfile, setOwnerProfile] = useState<TelegramUserProfile>(EMPTY_OWNER_PROFILE);
-  const [admins, setAdmins] = useState<TelegramUserProfile[]>(loadInitialAdmins);
+  const [admins, setAdmins] = useState<TelegramUserProfile[]>(() =>
+    ensureAdminsHaveInvitationCodes(INITIAL_ADMINS)
+  );
   const [messagesByAdmin, setMessagesByAdmin] = useState<Record<string, DirectMessage[]>>(
-    loadInitialDirectMessages
+    () => INITIAL_DIRECT_MESSAGES
   );
   const [pinnedByAdmin, setPinnedByAdmin] = useState<Record<string, PinnedMessageInfo | null>>(
-    loadInitialDirectPins
+    () => ({})
   );
-  const [adminGroup, setAdminGroup] = useState<AdminGroupConfig>(loadInitialAdminGroup);
-  const [groupMessages, setGroupMessages] = useState<GroupMessage[]>(loadInitialGroupMessages);
+  const [adminGroup, setAdminGroup] = useState<AdminGroupConfig>(() => INITIAL_ADMIN_GROUP);
+  const [groupMessages, setGroupMessages] = useState<GroupMessage[]>(() => INITIAL_GROUP_MESSAGES);
   const [selectedAdminId, setSelectedAdminId] = useState<string | null>(null);
-  const [darkMode, setDarkMode] = useState<boolean>(loadInitialDarkMode);
+  const [darkMode, setDarkMode] = useState<boolean>(true);
   const [activeTab, setActiveTab] = useState<NavTab>('feed');
   const [searchQuery, setSearchQuery] = useState('');
   const [exploreFilter, setExploreFilter] = useState<ExploreFilter>(null);
@@ -424,8 +198,8 @@ export default function App() {
   });
   const [telegramModalOpen, setTelegramModalOpen] = useState(false);
   const [dismissedTelegramBanner, setDismissedTelegramBanner] = useState(false);
-  const [deletedPostIds, setDeletedPostIds] = useState<string[]>(loadInitialDeletedPostIds);
-  const [deletedDraftIds, setDeletedDraftIds] = useState<string[]>(loadInitialDeletedDraftIds);
+  const [deletedPostIds, setDeletedPostIds] = useState<string[]>(() => []);
+  const [deletedDraftIds, setDeletedDraftIds] = useState<string[]>(() => []);
 
   const feedTopRef = useRef<HTMLDivElement>(null);
   const postsRef = useRef<NewsPost[]>(posts);
@@ -464,105 +238,39 @@ export default function App() {
   pendingPostsRef.current = pendingNewPosts;
   channelsRef.current = channels;
 
+  const clientPrefsHydratedRef = useRef(false);
+
   useEffect(() => {
     const root = document.documentElement;
     if (darkMode) {
       root.classList.add('dark');
-      localStorage.setItem(STORAGE_KEY_THEME, 'dark');
     } else {
       root.classList.remove('dark');
-      localStorage.setItem(STORAGE_KEY_THEME, 'light');
     }
   }, [darkMode]);
 
+  // Persist user UI preferences (theme + composer draft) to Wasmer database & storage
   useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_POSTS, JSON.stringify(posts));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [posts]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_RAW_QUEUE, JSON.stringify(rawQueue));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [rawQueue]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_DELETED_POST_IDS, JSON.stringify(deletedPostIds));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [deletedPostIds]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_DELETED_DRAFT_IDS, JSON.stringify(deletedDraftIds));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [deletedDraftIds]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_DRAFTS, JSON.stringify(drafts));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [drafts]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_PUBLISHER, JSON.stringify(publisherConfig));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [publisherConfig]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_COMPOSER, JSON.stringify(composerDraft));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [composerDraft]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_CHANNELS, JSON.stringify(channels));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [channels]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_ADMINS, JSON.stringify(admins));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [admins]);
-
-  useEffect(() => {
-    try {
-      if (inviteSession) {
-        localStorage.setItem(STORAGE_KEY_INVITE_SESSION, JSON.stringify(inviteSession));
-      } else {
-        localStorage.removeItem(STORAGE_KEY_INVITE_SESSION);
-      }
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [inviteSession]);
+    if (!inviteSession?.code || !clientPrefsHydratedRef.current) return;
+    const timer = window.setTimeout(() => {
+      void fetch('/api/client/preferences', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-invite-code': inviteSession.code,
+        },
+        body: JSON.stringify({ darkMode, composerDraft }),
+      }).catch(() => {});
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [inviteSession?.code, darkMode, composerDraft]);
 
   useEffect(() => {
     if (!isOwnerSession) return;
     void fetch('/api/invites/register', {
       method: 'POST',
+      credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         ownerCode: OWNER_INVITATION_CODE,
@@ -573,24 +281,6 @@ export default function App() {
   }, [isOwnerSession, admins]);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    function handleStorageSync(e: StorageEvent) {
-      if (e.key === STORAGE_KEY_ADMINS && e.newValue) {
-        try {
-          const parsed = JSON.parse(e.newValue) as TelegramUserProfile[];
-          if (Array.isArray(parsed)) {
-            setAdmins(ensureAdminsHaveInvitationCodes(parsed));
-          }
-        } catch {
-          // Ignore malformed storage payload
-        }
-      }
-    }
-    window.addEventListener('storage', handleStorageSync);
-    return () => window.removeEventListener('storage', handleStorageSync);
-  }, []);
-
-  useEffect(() => {
     if (!inviteSession || inviteSession.role !== 'admin') return;
     let cancelled = false;
 
@@ -599,7 +289,7 @@ export default function App() {
       try {
         const res = await fetch(
           `/api/invites/status?code=${encodeURIComponent(inviteSession.code)}`,
-          { cache: 'no-store' }
+          { cache: 'no-store', credentials: 'include' }
         );
         if (!res.ok || cancelled) return;
         const data = (await res.json()) as {
@@ -609,11 +299,7 @@ export default function App() {
         };
         if (cancelled) return;
         if (data.valid === false && data.revoked) {
-          try {
-            localStorage.removeItem(STORAGE_KEY_INVITE_SESSION);
-          } catch {
-            // Ignore storage removal errors
-          }
+          void fetch('/api/client/logout', { method: 'POST', credentials: 'include' }).catch(() => {});
           setInviteSession(null);
           setSelectedAdminId(null);
           setActiveTab('feed');
@@ -654,38 +340,6 @@ export default function App() {
       window.removeEventListener('focus', onFocus);
     };
   }, [inviteSession?.role, inviteSession?.code]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_DMS, JSON.stringify(messagesByAdmin));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [messagesByAdmin]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_DM_PINS, JSON.stringify(pinnedByAdmin));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [pinnedByAdmin]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_ADMIN_GROUP, JSON.stringify(adminGroup));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [adminGroup]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY_GROUP_MSGS, JSON.stringify(groupMessages));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [groupMessages]);
 
   const workspaceHydratedRef = useRef(false);
   const lastWorkspacePushJsonRef = useRef('');
@@ -996,15 +650,41 @@ export default function App() {
 
   useEffect(() => {
     let cancelled = false;
-    try {
-      for (const key of LEGACY_SEEDED_STORAGE_KEYS) {
-        localStorage.removeItem(key);
-      }
-    } catch {
-      // Ignore storage removal errors
-    }
 
     async function initSession() {
+      try {
+        const bootRes = await fetch('/api/client/bootstrap', {
+          cache: 'no-store',
+          credentials: 'include',
+        });
+        if (bootRes.ok && !cancelled) {
+          const boot = (await bootRes.json()) as {
+            ok?: boolean;
+            inviteSession?: InviteSession | null;
+            darkMode?: boolean;
+            composerDraft?: ComposerSessionDraft;
+          };
+          if (boot.ok) {
+            if (typeof boot.darkMode === 'boolean') {
+              setDarkMode(boot.darkMode);
+            }
+            if (boot.composerDraft) {
+              setComposerDraft(boot.composerDraft);
+            }
+            if (boot.inviteSession?.code) {
+              inviteCodeRef.current = boot.inviteSession.code;
+              setInviteSession(boot.inviteSession);
+            }
+          }
+        }
+      } catch {
+        // Ignore transient bootstrap error
+      } finally {
+        if (!cancelled) {
+          clientPrefsHydratedRef.current = true;
+        }
+      }
+
       const ok = await fetchSessionStatus(true);
       if (cancelled) return;
       if (ok) {
@@ -3095,70 +2775,69 @@ export default function App() {
   async function handleVerifyInvitationCode(
     rawCode: string
   ): Promise<{ ok: boolean; error?: string }> {
-    const localResult = verifyLocalInvitationCode(rawCode, admins);
-    if (localResult.ok) {
-      const nextSession: InviteSession =
-        localResult.role === 'owner'
-          ? { role: 'owner', code: localResult.code, unlockedAt: Date.now() }
-          : {
-              role: 'admin',
-              code: localResult.code,
-              unlockedAt: Date.now(),
-              adminId: localResult.admin.id,
-              adminProfile: localResult.admin,
-            };
-      try {
-        localStorage.setItem(STORAGE_KEY_INVITE_SESSION, JSON.stringify(nextSession));
-      } catch {
-        // Ignore storage quota errors
-      }
-      setInviteSession(nextSession);
-      return { ok: true };
-    }
-
     try {
       const res = await fetch('/api/invites/verify', {
         method: 'POST',
+        credentials: 'include',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code: rawCode }),
       });
       const data = (await res.json()) as {
         ok?: boolean;
         role?: 'owner' | 'admin';
+        code?: string;
         admin?: TelegramUserProfile;
+        darkMode?: boolean;
+        composerDraft?: ComposerSessionDraft;
         error?: string;
       };
       if (res.ok && data.ok && data.role) {
         const nextSession: InviteSession =
           data.role === 'owner'
-            ? { role: 'owner', code: OWNER_INVITATION_CODE, unlockedAt: Date.now() }
+            ? { role: 'owner', code: data.code || OWNER_INVITATION_CODE, unlockedAt: Date.now() }
             : {
                 role: 'admin',
-                code: rawCode.trim().toUpperCase(),
+                code: (data.code || rawCode).trim().toUpperCase(),
                 unlockedAt: Date.now(),
                 adminId: data.admin?.id,
                 adminProfile: data.admin,
               };
-        try {
-          localStorage.setItem(STORAGE_KEY_INVITE_SESSION, JSON.stringify(nextSession));
-        } catch {
-          // Ignore storage quota errors
+        if (typeof data.darkMode === 'boolean') {
+          setDarkMode(data.darkMode);
         }
+        if (data.composerDraft) {
+          setComposerDraft(data.composerDraft);
+        }
+        clientPrefsHydratedRef.current = true;
         setInviteSession(nextSession);
         return { ok: true };
       }
-      return { ok: false, error: data.error || localResult.error };
+      return { ok: false, error: data.error || 'Invalid invitation code.' };
     } catch {
+      const localResult = verifyLocalInvitationCode(rawCode, admins);
+      if (localResult.ok) {
+        const nextSession: InviteSession =
+          localResult.role === 'owner'
+            ? { role: 'owner', code: localResult.code, unlockedAt: Date.now() }
+            : {
+                role: 'admin',
+                code: localResult.code,
+                unlockedAt: Date.now(),
+                adminId: localResult.admin.id,
+                adminProfile: localResult.admin,
+              };
+        setInviteSession(nextSession);
+        return { ok: true };
+      }
       return { ok: false, error: localResult.error };
     }
   }
 
   async function handleSignOut(): Promise<void> {
-    try {
-      localStorage.removeItem(STORAGE_KEY_INVITE_SESSION);
-    } catch {
-      // Ignore storage error
-    }
+    await fetch('/api/client/logout', {
+      method: 'POST',
+      credentials: 'include',
+    }).catch(() => {});
     setInviteSession(null);
     setSelectedAdminId(null);
     setActiveTab('feed');
@@ -3209,6 +2888,79 @@ export default function App() {
       return { ok: false, error: 'Network error while exporting Telegram session string.' };
     }
   }
+
+  const handleFetchEnvPreview = useCallback(
+    async (options: {
+      includeWasmerDefaults: boolean;
+      includeRuntimeTelegramSession: boolean;
+      includeCustomEnvKeys: boolean;
+    }): Promise<EnvExportPreviewResponse> => {
+      if (!isOwnerSession || !inviteSession?.code) {
+        return {
+          ok: false,
+          runtimePlatform: 'local',
+          fields: [],
+          presentCount: 0,
+          requiredMissingKeys: [],
+          error: 'Only the workspace owner can inspect runtime secrets.',
+        };
+      }
+      const params = new URLSearchParams({
+        includeWasmerDefaults: String(options.includeWasmerDefaults),
+        includeRuntimeTelegramSession: String(options.includeRuntimeTelegramSession),
+        includeCustomEnvKeys: String(options.includeCustomEnvKeys),
+      });
+      const res = await fetch(`/api/owner/env-export/preview?${params.toString()}`, {
+        cache: 'no-store',
+        credentials: 'include',
+        headers: {
+          'x-invite-code': inviteSession.code,
+        },
+      });
+      const data = (await res.json().catch(() => ({}))) as Partial<EnvExportPreviewResponse>;
+      if (!res.ok || !data.ok) {
+        return {
+          ok: false,
+          runtimePlatform: 'local',
+          fields: [],
+          presentCount: 0,
+          requiredMissingKeys: [],
+          error: data.error || 'Failed to scan runtime environment.',
+        };
+      }
+      return data as EnvExportPreviewResponse;
+    },
+    [isOwnerSession, inviteSession?.code]
+  );
+
+  const handleExportEnv = useCallback(
+    async (options: {
+      selectedKeys: string[];
+      includeWasmerDefaults: boolean;
+      includeRuntimeTelegramSession: boolean;
+      includeCustomEnvKeys: boolean;
+    }): Promise<EnvExportDownloadResponse> => {
+      if (!isOwnerSession || !inviteSession?.code) {
+        return { ok: false, error: 'Only the workspace owner can export environment secrets.' };
+      }
+      const res = await fetch('/api/owner/env-export', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-invite-code': inviteSession.code,
+          'x-requested-with': 'XMLHttpRequest',
+        },
+        body: JSON.stringify(options),
+      });
+      const data = (await res.json().catch(() => ({}))) as Partial<EnvExportDownloadResponse>;
+      if (!res.ok || !data.ok) {
+        return { ok: false, error: data.error || 'Failed to export .env file.' };
+      }
+      return data as EnvExportDownloadResponse;
+    },
+    [isOwnerSession, inviteSession?.code]
+  );
 
   async function handleAddAdminByUsername(
     usernameInput: string
@@ -3937,6 +3689,8 @@ export default function App() {
               onSendGroupMessage={handleSendGroupMessage}
               onToggleGroupReaction={handleToggleGroupReaction}
               onPinGroupMessage={handlePinGroupMessage}
+              onFetchEnvPreview={isOwnerSession ? handleFetchEnvPreview : undefined}
+              onExportEnv={isOwnerSession ? handleExportEnv : undefined}
             />
           ) : activeTab === 'sources' ? (
             <ChannelsView

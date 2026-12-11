@@ -13,6 +13,11 @@ import {
   normalizeStoryMemoryRecord,
   type StoryMemoryRecord,
 } from './storyMemory.js';
+import {
+  isWasmerPostgresConfigured,
+  resolveVolumeStorageDir,
+  wasmerStorage,
+} from './wasmerStorage.js';
 
 export const TELEGRAM_BACKUP_COOKIE_NAME = 'ja_tg_session';
 
@@ -246,7 +251,7 @@ function resolveDefaultStorePath(): string {
   if (process.env.VERCEL) {
     return path.join(os.tmpdir(), 'journalist-ai-state.json');
   }
-  return path.resolve(process.cwd(), '.data', 'journalist-state.json');
+  return path.join(resolveVolumeStorageDir(), 'journalist-state.json');
 }
 
 export class PersistentSessionStore {
@@ -293,7 +298,8 @@ export class PersistentSessionStore {
 
   async hydrateFromRemoteOnce(): Promise<boolean> {
     const kv = resolveRemoteKvConfig();
-    if (!kv) return false;
+    const pgConfigured = isWasmerPostgresConfigured();
+    if (!kv && !pgConfigured) return false;
     if (Date.now() - this.lastRemoteHydratedAt < 20_000) {
       return false;
     }
@@ -302,15 +308,27 @@ export class PersistentSessionStore {
     }
     this.remoteHydrationPromise = (async () => {
       try {
-        const res = await fetch(`${kv.url}/get/${encodeURIComponent(kv.key)}`, {
-          headers: { Authorization: `Bearer ${kv.token}` },
-          signal: AbortSignal.timeout(2500),
-        });
+        let rawRemoteState: unknown = null;
+        if (pgConfigured) {
+          rawRemoteState = await wasmerStorage.loadAppStateFromPostgres();
+        }
+        if (!rawRemoteState && kv) {
+          const res = await fetch(`${kv.url}/get/${encodeURIComponent(kv.key)}`, {
+            headers: { Authorization: `Bearer ${kv.token}` },
+            signal: AbortSignal.timeout(2500),
+          });
+          if (res.ok) {
+            const json = (await res.json()) as { result?: string | null };
+            if (json?.result && typeof json.result === 'string') {
+              rawRemoteState = JSON.parse(json.result);
+            }
+          }
+        }
+
         this.lastRemoteHydratedAt = Date.now();
-        if (!res.ok) return false;
-        const json = (await res.json()) as { result?: string | null };
-        if (!json?.result || typeof json.result !== 'string') return false;
-        const remote = normalizePersistedAppState(JSON.parse(json.result));
+        if (!rawRemoteState) return false;
+
+        const remote = normalizePersistedAppState(rawRemoteState);
         const local = this.getState();
 
         const useRemoteTg = remote.telegramSession.updatedAt > local.telegramSession.updatedAt;
@@ -366,7 +384,8 @@ export class PersistentSessionStore {
   }
 
   private scheduleDiskWrite(): Promise<void> {
-    const snapshot = JSON.stringify(this.state);
+    const stateToPersist = this.state;
+    const snapshot = JSON.stringify(stateToPersist);
     this.writeQueue = this.writeQueue
       .then(async () => {
         const tryWriteTo = async (targetPath: string) => {
@@ -385,6 +404,10 @@ export class PersistentSessionStore {
             this.filePath = fallbackPath;
             await tryWriteTo(fallbackPath).catch(() => {});
           }
+        }
+
+        if (isWasmerPostgresConfigured()) {
+          await wasmerStorage.saveAppStateToPostgres(stateToPersist).catch(() => false);
         }
 
         const kv = resolveRemoteKvConfig();

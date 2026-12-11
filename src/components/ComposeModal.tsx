@@ -58,24 +58,48 @@ const QUICK_AI_PROMPTS = [
   { id: 'formal', label: 'Formal', prompt: 'Use formal Ethiopian sports broadcast phrasing.', Icon: BookOpen },
 ];
 
+async function uploadDataUrlToWasmerStorage(
+  dataUrl: string,
+  fileName: string
+): Promise<string> {
+  try {
+    const res = await fetch('/api/storage/media', {
+      method: 'POST',
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dataUrl, fileName }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { ok?: boolean; url?: string };
+      if (data.ok && data.url) {
+        return data.url;
+      }
+    }
+  } catch {
+    // Fallback to inline dataUrl if offline
+  }
+  return dataUrl;
+}
+
 async function readFileAsPersistableMedia(file: File): Promise<MediaItem | null> {
   const isVideo = file.type.startsWith('video/');
   const id = `media-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
   if (isVideo) {
-    if (file.size <= 1.5 * 1024 * 1024) {
+    if (file.size <= 12 * 1024 * 1024) {
       const dataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result ?? ''));
         reader.onerror = () => reject(new Error('Failed to read video'));
         reader.readAsDataURL(file);
       });
-      return { id, url: dataUrl, type: 'video', alt: file.name };
+      const storedUrl = await uploadDataUrlToWasmerStorage(dataUrl, file.name);
+      return { id, url: storedUrl, type: 'video', alt: file.name };
     }
     return { id, url: URL.createObjectURL(file), type: 'video', alt: file.name };
   }
 
-  // Compress image via canvas so multiple photos persist cleanly in localStorage across refresh
+  // Compress image via canvas and upload to Wasmer /data volume storage
   try {
     const rawDataUrl = await new Promise<string>((resolve, reject) => {
       const reader = new FileReader();
@@ -106,7 +130,8 @@ async function readFileAsPersistableMedia(file: File): Promise<MediaItem | null>
       img.src = rawDataUrl;
     });
 
-    return { id, url: compressed, type: 'image', alt: file.name };
+    const storedUrl = await uploadDataUrlToWasmerStorage(compressed, file.name);
+    return { id, url: storedUrl, type: 'image', alt: file.name };
   } catch {
     return null;
   }

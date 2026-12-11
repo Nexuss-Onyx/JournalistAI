@@ -1,0 +1,41 @@
+kind: wasmer.io/App.v0
+name: journalistai
+app_id: da_R4qIGtmUX7e0
+owner: nexuss0781
+package: .
+locality:
+  regions:
+  - fr-roub1
+env:
+  NODE_ENV: production
+  JOURNALIST_STATE_FILE: /data/journalist-state.json
+  WASMER_STORAGE_DIR: /data
+  WASMER_MEDIA_DIR: /data/media
+capabilities:
+  database:
+    engine: postgres
+volumes:
+- name: data
+  mount: /data
+annotations:
+  anybuild.run/config:
+    bun_version: '1'
+    commands:
+      start: node server.js
+    edgejs_enable: true
+    edgejs_precompile: true
+    name: out
+    node_build_command: bun run build
+    node_install_inputs:
+    - package.json
+    node_package_manager: bun
+    node_package_name: react-example
+    node_remove_native_binaries: true
+    node_server: express
+    services:
+    - engine: postgres
+      name: database
+  anybuild.run/provider: node
+  anybuild.run/version: 0.34.0
+  wasmer.io/version: 7.6.0
+enableDatabase: true

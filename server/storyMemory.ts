@@ -12,18 +12,34 @@ export type MemorySourceKind =
   | 'opinion'
   | 'other';
 
+export interface OriginalPostPointer {
+  postId: string;
+  channelHandle: string;
+  channelName?: string;
+  messageId?: number | null;
+  telegramUrl?: string;
+  postedAtMs: number;
+  postedAtIso: string;
+  processedAtMs?: number;
+  publishedAtMs?: number | null;
+  publishedTelegramMessageId?: number | null;
+}
+
 export interface StoryMemoryRecord {
   id: string;
   postId?: string;
   storyKey: string;
   storyThreadId: string;
   createdAt: number;
+  postedAtMs?: number;
+  postedAtIso?: string;
   channelHandle: string;
   channelName?: string;
   messageId?: number | null;
   summary: string;
   entities: string[];
   claims: string[];
+  uniqueMarkers?: string[];
   reportedBy: string[];
   sourceKind: MemorySourceKind;
   confirmationCount: number;
@@ -31,6 +47,9 @@ export interface StoryMemoryRecord {
   originalText: string;
   englishText?: string;
   amharicText: string;
+  originalPostRef?: OriginalPostPointer;
+  correctnessVerified?: boolean;
+  correctnessNotes?: string;
   publishedToChannel?: boolean;
 }
 
@@ -170,6 +189,97 @@ export function normalizePostFingerprintText(text: string): string {
     .toLowerCase();
 }
 
+export function buildTelegramPostUrl(
+  channelHandle?: string | null,
+  messageId?: number | null
+): string | undefined {
+  const clean = normalizeChannelKey(channelHandle).replace(/^@+/, '');
+  if (!clean || clean === 'unknown') return undefined;
+  if (!/^[a-zA-Z][a-zA-Z0-9_]{3,31}$/.test(clean)) return undefined;
+  if (typeof messageId !== 'number' || !Number.isFinite(messageId) || messageId <= 0) {
+    return `https://t.me/${clean}`;
+  }
+  return `https://t.me/${clean}/${Math.floor(messageId)}`;
+}
+
+export function buildOriginalPostPointer(params: {
+  postId?: string;
+  channelHandle?: string | null;
+  channelName?: string;
+  messageId?: number | null;
+  postedAtMs?: number;
+  processedAtMs?: number;
+  publishedAtMs?: number | null;
+  publishedTelegramMessageId?: number | null;
+}): OriginalPostPointer {
+  const normalizedChannel = normalizeChannelKey(params.channelHandle);
+  const postedAtMs =
+    typeof params.postedAtMs === 'number' &&
+    Number.isFinite(params.postedAtMs) &&
+    params.postedAtMs > 0
+      ? Math.floor(params.postedAtMs)
+      : Date.now();
+  const messageId =
+    typeof params.messageId === 'number' && Number.isFinite(params.messageId)
+      ? Math.floor(params.messageId)
+      : null;
+  const postId =
+    (params.postId && params.postId.trim()) ||
+    `${normalizedChannel.replace(/^@/, '')}-${messageId ?? postedAtMs}`;
+  const telegramUrl = buildTelegramPostUrl(normalizedChannel, messageId);
+
+  return {
+    postId,
+    channelHandle: normalizedChannel,
+    ...(params.channelName?.trim() ? { channelName: params.channelName.trim() } : {}),
+    ...(messageId !== null ? { messageId } : {}),
+    ...(telegramUrl ? { telegramUrl } : {}),
+    postedAtMs,
+    postedAtIso: new Date(postedAtMs).toISOString(),
+    ...(typeof params.processedAtMs === 'number' && Number.isFinite(params.processedAtMs)
+      ? { processedAtMs: Math.floor(params.processedAtMs) }
+      : {}),
+    ...(params.publishedAtMs !== undefined ? { publishedAtMs: params.publishedAtMs } : {}),
+    ...(params.publishedTelegramMessageId !== undefined
+      ? { publishedTelegramMessageId: params.publishedTelegramMessageId }
+      : {}),
+  };
+}
+
+export function isVagueOrTruncatedSummary(
+  summary?: string,
+  originalText?: string,
+  amharicText?: string
+): boolean {
+  const s = (summary || '').trim();
+  if (!s || s.length < 24) return true;
+  const orig = (originalText || '').trim();
+  const amh = (amharicText || '').trim();
+  if (orig && (s === orig || s === orig.slice(0, s.length))) {
+    // Raw un-summarized copy-paste is not a distilled unique summary when text is non-English or long
+    if (orig.length > 260 || /[^\u0000-\u024F\s.,!?'"():;/%€£$+-]/.test(orig)) {
+      return true;
+    }
+  }
+  if (amh && (s === amh || s === amh.slice(0, s.length))) {
+    return true;
+  }
+  return false;
+}
+
+export function hasRichMemoryMetadata(record?: Partial<StoryMemoryRecord> | null): boolean {
+  if (!record) return false;
+  const hasEntities = Array.isArray(record.entities) && record.entities.length > 0;
+  const hasClaims = Array.isArray(record.claims) && record.claims.length > 0;
+  const hasPointer = Boolean(record.originalPostRef?.postId && record.originalPostRef?.postedAtMs);
+  const vague = isVagueOrTruncatedSummary(
+    record.summary,
+    record.originalText,
+    record.amharicText
+  );
+  return !vague && (hasEntities || hasClaims) && hasPointer;
+}
+
 export function normalizeStoryMemoryRecord(raw: unknown): StoryMemoryRecord | null {
   if (!raw || typeof raw !== 'object') return null;
   const obj = raw as Partial<StoryMemoryRecord>;
@@ -185,6 +295,14 @@ export function normalizeStoryMemoryRecord(raw: unknown): StoryMemoryRecord | nu
     typeof obj.createdAt === 'number' && Number.isFinite(obj.createdAt) && obj.createdAt > 0
       ? obj.createdAt
       : Date.now();
+  const postedAtMs =
+    typeof obj.postedAtMs === 'number' && Number.isFinite(obj.postedAtMs) && obj.postedAtMs > 0
+      ? obj.postedAtMs
+      : typeof obj.originalPostRef?.postedAtMs === 'number' &&
+          Number.isFinite(obj.originalPostRef.postedAtMs) &&
+          obj.originalPostRef.postedAtMs > 0
+        ? obj.originalPostRef.postedAtMs
+        : createdAt;
   const reportedBy = normalizeSourceList(obj.reportedBy);
   const confirmedSources = normalizeSourceList(
     Array.isArray(obj.confirmedSources) && obj.confirmedSources.length > 0
@@ -202,6 +320,23 @@ export function normalizeStoryMemoryRecord(raw: unknown): StoryMemoryRecord | nu
       ? Math.floor(obj.confirmationCount)
       : Math.max(1, confirmedSources.length)
   );
+  const normalizedChannel = normalizeChannelKey(
+    obj.channelHandle || obj.originalPostRef?.channelHandle
+  );
+  const messageId =
+    typeof obj.messageId === 'number' || obj.messageId === null
+      ? obj.messageId
+      : obj.originalPostRef?.messageId ?? null;
+  const originalPostRef = buildOriginalPostPointer({
+    postId: obj.originalPostRef?.postId || obj.postId || id,
+    channelHandle: obj.originalPostRef?.channelHandle || normalizedChannel,
+    channelName: obj.originalPostRef?.channelName || obj.channelName,
+    messageId,
+    postedAtMs,
+    processedAtMs: obj.originalPostRef?.processedAtMs ?? createdAt,
+    publishedAtMs: obj.originalPostRef?.publishedAtMs,
+    publishedTelegramMessageId: obj.originalPostRef?.publishedTelegramMessageId,
+  });
 
   return {
     id,
@@ -209,16 +344,19 @@ export function normalizeStoryMemoryRecord(raw: unknown): StoryMemoryRecord | nu
     storyKey,
     storyThreadId,
     createdAt,
-    channelHandle: normalizeChannelKey(obj.channelHandle),
+    postedAtMs,
+    postedAtIso: new Date(postedAtMs).toISOString(),
+    channelHandle: normalizedChannel,
     ...(typeof obj.channelName === 'string' && obj.channelName.trim()
       ? { channelName: obj.channelName.trim() }
       : {}),
-    ...(typeof obj.messageId === 'number' || obj.messageId === null
-      ? { messageId: obj.messageId }
-      : {}),
+    ...(messageId !== null ? { messageId } : {}),
     summary: summary || originalText.slice(0, 280),
     entities: normalizeStringList(obj.entities, 20),
     claims: normalizeStringList(obj.claims, 12),
+    ...(Array.isArray(obj.uniqueMarkers) && obj.uniqueMarkers.length > 0
+      ? { uniqueMarkers: normalizeStringList(obj.uniqueMarkers, 12) }
+      : {}),
     reportedBy,
     sourceKind: normalizeMemorySourceKind(obj.sourceKind),
     confirmationCount,
@@ -228,6 +366,13 @@ export function normalizeStoryMemoryRecord(raw: unknown): StoryMemoryRecord | nu
       ? { englishText: obj.englishText.trim().slice(0, 4000) }
       : {}),
     amharicText: amharicText.slice(0, 4000),
+    originalPostRef,
+    ...(typeof obj.correctnessVerified === 'boolean'
+      ? { correctnessVerified: obj.correctnessVerified }
+      : {}),
+    ...(typeof obj.correctnessNotes === 'string' && obj.correctnessNotes.trim()
+      ? { correctnessNotes: obj.correctnessNotes.trim().slice(0, 500) }
+      : {}),
     ...(typeof obj.publishedToChannel === 'boolean'
       ? { publishedToChannel: obj.publishedToChannel }
       : {}),
@@ -355,6 +500,7 @@ export function searchStoryMemories(
       memory.storyKey.replace(/-/g, ' '),
       memory.entities.join(' '),
       memory.claims.join(' '),
+      (memory.uniqueMarkers ?? []).join(' '),
       memory.reportedBy.join(' '),
       memory.originalText,
       memory.englishText ?? '',
@@ -362,6 +508,16 @@ export function searchStoryMemories(
     ]
       .join(' ')
       .toLowerCase();
+
+    for (const marker of memory.uniqueMarkers ?? []) {
+      const mLow = marker.toLowerCase().trim();
+      if (mLow.length >= 3 && queryTokens.has(mLow)) {
+        score += 6;
+        if (matchedTerms.length < 10) {
+          matchedTerms.push(`marker:${mLow}`);
+        }
+      }
+    }
 
     for (const token of queryTokens) {
       if (searchableBlob.includes(token)) {
@@ -394,6 +550,18 @@ export function searchStoryMemories(
   return scored.sort((a, b) => b.score - a.score).slice(0, limit);
 }
 
+function computeTokenJaccard(aTokens: string[], bTokens: string[]): number {
+  if (aTokens.length === 0 || bTokens.length === 0) return 0;
+  const aSet = new Set(aTokens);
+  const bSet = new Set(bTokens);
+  let intersection = 0;
+  for (const t of aSet) {
+    if (bSet.has(t)) intersection += 1;
+  }
+  const union = aSet.size + bSet.size - intersection;
+  return union > 0 ? intersection / union : 0;
+}
+
 export function findFastDeterministicDuplicate(params: {
   originalText: string;
   amharicText?: string;
@@ -404,6 +572,8 @@ export function findFastDeterministicDuplicate(params: {
 }): { matchedMemory: StoryMemoryRecord; reason: string } | null {
   const normOrig = normalizePostFingerprintText(params.originalText || '');
   const normAmh = normalizePostFingerprintText(params.amharicText || '');
+  const origTokens = tokenizeForSearch(params.originalText || '');
+  const amhTokens = tokenizeForSearch(params.amharicText || '');
   const excludeSet = new Set(
     [params.postId, ...(params.excludeIds ?? [])].filter(
       (id): id is string => typeof id === 'string' && id.trim().length > 0
@@ -414,20 +584,27 @@ export function findFastDeterministicDuplicate(params: {
   if (!normOrig && !normAmh) return null;
 
   for (const mem of params.weekMemories) {
-    if (excludeSet.has(mem.id) || (mem.postId && excludeSet.has(mem.postId))) {
+    if (
+      excludeSet.has(mem.id) ||
+      (mem.postId && excludeSet.has(mem.postId)) ||
+      (mem.originalPostRef?.postId && excludeSet.has(mem.originalPostRef.postId))
+    ) {
       continue;
     }
 
     const memOrig = normalizePostFingerprintText(mem.originalText);
     const memAmh = normalizePostFingerprintText(mem.amharicText);
     const crossChannel = mem.channelHandle !== incomingChannel;
+    const origRefLabel = mem.originalPostRef?.postId
+      ? `${mem.channelHandle} (${mem.originalPostRef.postId})`
+      : mem.channelHandle;
 
     if (normOrig.length >= 36 && memOrig === normOrig) {
       return {
         matchedMemory: mem,
         reason: crossChannel
-          ? `Exact same post already recorded from ${mem.channelHandle} this week.`
-          : `Identical post already exists in this channel's weekly memory.`,
+          ? `Exact same post already recorded from ${origRefLabel} this week.`
+          : `Identical post already exists in this channel's weekly memory (${origRefLabel}).`,
       };
     }
 
@@ -435,13 +612,142 @@ export function findFastDeterministicDuplicate(params: {
       return {
         matchedMemory: mem,
         reason: crossChannel
-          ? `Identical Amharic dispatch already recorded from ${mem.channelHandle} this week.`
-          : `Identical Amharic dispatch already recorded this week.`,
+          ? `Identical Amharic dispatch already recorded from ${origRefLabel} this week.`
+          : `Identical Amharic dispatch already recorded this week (${origRefLabel}).`,
       };
+    }
+
+    if (origTokens.length >= 10) {
+      const memOrigTokens = tokenizeForSearch(mem.originalText);
+      if (memOrigTokens.length >= 10 && computeTokenJaccard(origTokens, memOrigTokens) >= 0.88) {
+        return {
+          matchedMemory: mem,
+          reason: crossChannel
+            ? `Near-identical cross-channel repost matching ${origRefLabel}.`
+            : `Near-identical repeat matching ${origRefLabel}.`,
+        };
+      }
+    }
+
+    if (amhTokens.length >= 10) {
+      const memAmhTokens = tokenizeForSearch(mem.amharicText);
+      if (memAmhTokens.length >= 10 && computeTokenJaccard(amhTokens, memAmhTokens) >= 0.88) {
+        return {
+          matchedMemory: mem,
+          reason: crossChannel
+            ? `Near-identical Amharic repost matching ${origRefLabel}.`
+            : `Near-identical Amharic repeat matching ${origRefLabel}.`,
+        };
+      }
     }
   }
 
   return null;
+}
+
+function mergeMemoryFields(
+  existing: StoryMemoryRecord | undefined,
+  incoming: StoryMemoryRecord
+): StoryMemoryRecord {
+  if (!existing) return incoming;
+
+  const existingSummaryRich = !isVagueOrTruncatedSummary(
+    existing.summary,
+    existing.originalText,
+    existing.amharicText
+  );
+  const incomingSummaryRich = !isVagueOrTruncatedSummary(
+    incoming.summary,
+    incoming.originalText,
+    incoming.amharicText
+  );
+
+  const summary =
+    incomingSummaryRich && (!existingSummaryRich || incoming.summary.length >= existing.summary.length * 0.7)
+      ? incoming.summary
+      : existingSummaryRich
+        ? existing.summary
+        : incoming.summary || existing.summary;
+
+  const entities = normalizeStringList([...existing.entities, ...incoming.entities], 20);
+  const claims = normalizeStringList([...existing.claims, ...incoming.claims], 12);
+  const uniqueMarkers = normalizeStringList(
+    [...(existing.uniqueMarkers ?? []), ...(incoming.uniqueMarkers ?? [])],
+    12
+  );
+  const reportedBy = normalizeSourceList([...existing.reportedBy, ...incoming.reportedBy]);
+  const confirmedSources = normalizeSourceList([
+    ...existing.confirmedSources,
+    ...incoming.confirmedSources,
+    ...reportedBy,
+  ]);
+  const sourceKind =
+    incoming.sourceKind !== 'other' ? incoming.sourceKind : existing.sourceKind;
+  const postedAtMs = existing.postedAtMs ?? incoming.postedAtMs ?? Math.min(existing.createdAt, incoming.createdAt);
+  const originalText =
+    existing.originalText.length >= incoming.originalText.length
+      ? existing.originalText
+      : incoming.originalText;
+  const englishText = incoming.englishText || existing.englishText;
+  const amharicText = incoming.amharicText || existing.amharicText;
+  const originalPostRef = buildOriginalPostPointer({
+    postId: existing.originalPostRef?.postId || incoming.originalPostRef?.postId || incoming.postId || incoming.id,
+    channelHandle:
+      existing.originalPostRef?.channelHandle && existing.originalPostRef.channelHandle !== '@unknown'
+        ? existing.originalPostRef.channelHandle
+        : incoming.originalPostRef?.channelHandle || incoming.channelHandle,
+    channelName: existing.originalPostRef?.channelName || incoming.originalPostRef?.channelName || incoming.channelName,
+    messageId: existing.originalPostRef?.messageId ?? incoming.originalPostRef?.messageId ?? incoming.messageId,
+    postedAtMs,
+    processedAtMs: existing.originalPostRef?.processedAtMs ?? incoming.originalPostRef?.processedAtMs ?? existing.createdAt,
+    publishedAtMs:
+      incoming.originalPostRef?.publishedAtMs ??
+      existing.originalPostRef?.publishedAtMs ??
+      (incoming.publishedToChannel ? incoming.createdAt : null),
+    publishedTelegramMessageId:
+      incoming.originalPostRef?.publishedTelegramMessageId ??
+      existing.originalPostRef?.publishedTelegramMessageId,
+  });
+
+  return {
+    ...existing,
+    ...incoming,
+    id: existing.id,
+    postId: existing.postId || incoming.postId,
+    storyKey:
+      incoming.storyKey && !incoming.storyKey.startsWith('story-')
+        ? incoming.storyKey
+        : existing.storyKey,
+    storyThreadId: existing.storyThreadId || incoming.storyThreadId,
+    createdAt: Math.min(existing.createdAt, incoming.createdAt),
+    postedAtMs,
+    postedAtIso: new Date(postedAtMs).toISOString(),
+    channelHandle:
+      existing.channelHandle && existing.channelHandle !== '@unknown'
+        ? existing.channelHandle
+        : incoming.channelHandle,
+    channelName: existing.channelName || incoming.channelName,
+    messageId: existing.messageId ?? incoming.messageId,
+    summary,
+    entities,
+    claims,
+    ...(uniqueMarkers.length > 0 ? { uniqueMarkers } : {}),
+    reportedBy,
+    sourceKind,
+    confirmationCount: Math.max(
+      existing.confirmationCount,
+      incoming.confirmationCount,
+      confirmedSources.length || 1
+    ),
+    confirmedSources,
+    originalText,
+    ...(englishText ? { englishText } : {}),
+    amharicText,
+    originalPostRef,
+    correctnessVerified: incoming.correctnessVerified ?? existing.correctnessVerified,
+    correctnessNotes: incoming.correctnessNotes || existing.correctnessNotes,
+    publishedToChannel: Boolean(existing.publishedToChannel || incoming.publishedToChannel),
+  };
 }
 
 export function recordStoryMemory(
@@ -456,23 +762,31 @@ export function recordStoryMemory(
   }
 
   const active = getCurrentWeekMemories(existingMemories, now, options?.maxCount);
+  const existingSelf = active.find(
+    (m) =>
+      m.id === normalized.id ||
+      (normalized.postId &&
+        (m.postId === normalized.postId || m.originalPostRef?.postId === normalized.postId))
+  );
+  const mergedRecord = mergeMemoryFields(existingSelf, normalized);
+
   const threadPeers = active.filter(
-    (m) => m.storyThreadId === normalized.storyThreadId && m.id !== normalized.id
+    (m) => m.storyThreadId === mergedRecord.storyThreadId && m.id !== mergedRecord.id
   );
 
   const combinedSources = normalizeSourceList([
     ...threadPeers.flatMap((p) => p.confirmedSources),
-    ...normalized.confirmedSources,
-    ...normalized.reportedBy,
+    ...mergedRecord.confirmedSources,
+    ...mergedRecord.reportedBy,
   ]);
   const nextConfirmationCount = Math.max(
-    normalized.confirmationCount,
+    mergedRecord.confirmationCount,
     combinedSources.length || 1,
     ...threadPeers.map((p) => p.confirmationCount)
   );
 
   const enrichedNewRecord: StoryMemoryRecord = {
-    ...normalized,
+    ...mergedRecord,
     confirmedSources: combinedSources,
     confirmationCount: nextConfirmationCount,
   };
@@ -502,5 +816,10 @@ export function removeMemoryByPostId(
 ): StoryMemoryRecord[] {
   const cleanId = postId.trim();
   if (!cleanId) return memories;
-  return memories.filter((m) => m.id !== cleanId && m.postId !== cleanId);
+  return memories.filter(
+    (m) =>
+      m.id !== cleanId &&
+      m.postId !== cleanId &&
+      m.originalPostRef?.postId !== cleanId
+  );
 }

@@ -1,9 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildOriginalPostPointer,
   canonicalizeReportedSource,
   findFastDeterministicDuplicate,
   getCurrentWeekMemories,
+  hasRichMemoryMetadata,
   recordStoryMemory,
   removeMemoryByPostId,
   searchStoryMemories,
@@ -121,4 +123,90 @@ test('recordStoryMemory increments thread confirmationCount cleanly when Ornstei
 
   const afterRemove = removeMemoryByPostId(stored, 'post-2');
   assert.equal(afterRemove.length, 1);
+});
+
+test('findFastDeterministicDuplicate catches near-identical cross-channel reposts above Jaccard threshold', () => {
+  const now = 1_700_005_000_000;
+  const original = makeMemory({
+    id: 'mem-orig',
+    postId: 'orig-42',
+    messageId: 42,
+    postedAtMs: now - 50_000,
+    channelHandle: '@tg_mufc',
+    originalText:
+      'BREAKING: Fabrizio Romano reveals Benjamin Sesko agreed personal terms with Manchester United on a five-year contract worth £75m package including add-ons.',
+    originalPostRef: buildOriginalPostPointer({
+      postId: 'orig-42',
+      channelHandle: '@tg_mufc',
+      messageId: 42,
+      postedAtMs: now - 50_000,
+    }),
+  });
+
+  const nearClone = findFastDeterministicDuplicate({
+    originalText:
+      'BREAKING: Fabrizio Romano reveals Benjamin Sesko agreed personal terms with Manchester United on a five-year contract worth £75m package including add-ons today',
+    channelHandle: '@red_channel_18',
+    postId: 'clone-99',
+    weekMemories: [original],
+  });
+
+  assert.ok(nearClone);
+  assert.equal(nearClone.matchedMemory.originalPostRef?.postId, 'orig-42');
+  assert.ok(nearClone.reason.includes('orig-42'));
+});
+
+test('recordStoryMemory preserves rich summary, metadata, postedAtMs, and originalPostRef when marked published', () => {
+  const now = 1_700_005_000_000;
+  const postedAtMs = now - 120_000;
+  const richInitial = makeMemory({
+    id: 'mem-post-99',
+    postId: 'post-99',
+    createdAt: postedAtMs,
+    postedAtMs,
+    messageId: 99,
+    uniqueMarkers: ['€65m fixed fee', '5-year deal'],
+    originalPostRef: buildOriginalPostPointer({
+      postId: 'post-99',
+      channelHandle: '@tg_mufc',
+      channelName: 'TG MUFC',
+      messageId: 99,
+      postedAtMs,
+    }),
+    publishedToChannel: false,
+  });
+
+  // Simulate publish step sending minimal fields that used to wipe rich metadata
+  const minimalPublishUpdate = makeMemory({
+    id: 'pub-post-99',
+    postId: 'post-99',
+    createdAt: now,
+    postedAtMs: now,
+    channelHandle: '@tg_mufc',
+    summary: richInitial.originalText.slice(0, 60),
+    entities: [],
+    claims: [],
+    reportedBy: [],
+    originalText: richInitial.originalText.slice(0, 60),
+    publishedToChannel: true,
+    originalPostRef: buildOriginalPostPointer({
+      postId: 'post-99',
+      channelHandle: '@tg_mufc',
+      publishedAtMs: now,
+      publishedTelegramMessageId: 777,
+    }),
+  });
+
+  const mergedList = recordStoryMemory([richInitial], minimalPublishUpdate, { now });
+  assert.equal(mergedList.length, 1);
+  const merged = mergedList[0];
+  assert.equal(merged.publishedToChannel, true);
+  assert.equal(merged.postedAtMs, postedAtMs);
+  assert.equal(merged.summary, richInitial.summary);
+  assert.deepEqual(merged.entities, richInitial.entities);
+  assert.deepEqual(merged.claims, richInitial.claims);
+  assert.deepEqual(merged.uniqueMarkers, ['€65m fixed fee', '5-year deal']);
+  assert.equal(merged.originalPostRef?.telegramUrl, 'https://t.me/tg_mufc/99');
+  assert.equal(merged.originalPostRef?.publishedTelegramMessageId, 777);
+  assert.equal(hasRichMemoryMetadata(merged), true);
 });

@@ -6,8 +6,11 @@ coverage/
 *.log
 .env*
 !.env.example
+.aistudio
 .aistudio/
 Public/
 public/
 .playwright-cli/
 .data/
+server.js
+.anybuild/

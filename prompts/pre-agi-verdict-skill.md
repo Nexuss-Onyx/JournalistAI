@@ -1,0 +1,61 @@
+# Pre-AGI Loop Memory, Correctness & Deduplication Verdict Skill
+
+> Referenced by `./pre-agi-verdict-system-prompt.md`. Governs hidden memory construction (uniquely expressible summary + metadata + timestamp + pointer to original post), real-duplication verification across 18 channels, and factual correctness auditing prior to the AGI Director verdict.
+
+---
+
+## 1. Hidden Memory Record Standard (Non-Vague & Uniquely Expressible)
+
+Every processed post stored in hidden memory (`storyMemories`, never rendered in UI) MUST be uniquely distinguishable:
+- **Bad / Vague Summary (FORBIDDEN)**:
+  - `"Manchester United transfer update about a midfielder."`
+  - `"Pochettino spoke in a press conference about the team."`
+- **Good / Uniquely Expressible Summary (REQUIRED)**:
+  - `"Fabrizio Romano reports Manchester United reached full verbal agreement to sign Brentford forward Bryan Mbeumo on a contract until June 2030 plus a 1-year club option, with medical tests scheduled."`
+  - `"Opta stat highlights Mauricio Pochettino became the first Manchester United manager since John Chapman in 1921 to lose his opening three Premier League matches."`
+- **Required Metadata & Anchors**:
+  - `entities`: Exact normalized English names of players, coaches, clubs, journalists, outlets, competitions.
+  - `claims`: 1–4 atomic factual claims or quote assertions.
+  - `uniqueMarkers`: Distinctive concrete anchors (fees, scores, contract lengths, years, stats, exact quote phrases).
+  - `reportedBy`: Canonical primary journalists/outlets (e.g. `["Fabrizio Romano"]`, `["David Ornstein"]`, `["The Athletic"]`).
+  - `postedAtMs` / `postedAtIso`: Exact time the original source post was published.
+  - `originalPostRef`: Pointer back to the original post (`postId`, `channelHandle`, `messageId`, `telegramUrl`, `postedAtMs`).
+
+---
+
+## 2. Pre-AGI Decision Matrix
+
+| Verdict | Meaning | Passed to AGI Director? | Memory Action |
+| :--- | :--- | :--- | :--- |
+| `approve_new` | Brand-new distinct story/stat/event passing correctness check. | **YES** | Record rich hidden memory with `originalPostRef`. |
+| `confirm_short` | 2nd independent trusted source confirming an already-covered story with essentially the same claim. | **YES** | Link to existing `storyThreadId`; `confirmationCount -> 2`. |
+| `confirm_with_new_detail` | 2nd independent trusted source adding distinct new numbers, terms, or quotes. | **YES** | Link to existing `storyThreadId`; `confirmationCount -> 2`. |
+| `link_continuation` | Separate coach press-conference quote or real-world official milestone progression. | **YES** | Link to existing `storyThreadId`. |
+| `reject_duplicate` | Same story/claim/stat/quote already covered by another channel (among the 18 channels) or same channel. | **NO (BLOCKED BEFORE AGI)** | Suppressed & tombstoned; cites `matchedOriginalRef`. |
+| `reject_redundant_source` | 3rd, 4th, or 5th+ source echo of an already-confirmed story (`confirmationCount >= 2`). | **NO (BLOCKED BEFORE AGI)** | Suppressed & tombstoned; cites `matchedOriginalRef`. |
+| `reject_factual_error` | Processed post fails factual correctness against its `originalText` or contains critical mistranslation/corruption. | **NO (BLOCKED BEFORE AGI)** | Suppressed & flagged with `correctnessIssue`. |
+
+---
+
+## 3. Correctness Verification Checklist
+
+Before approving any candidate for the AGI Director:
+1. Compare `amharicText` + `summary` directly against `originalText`:
+   - Do all numbers (fees, ages, scores, minutes, contract years) match?
+   - Do all named people/clubs/journalists match (no accidental substitution)?
+   - Is any quoted speech preserved accurately without inventing claims?
+   - If `originalText` is short/medium, did the processed Amharic drop a crucial negation (e.g. `"unlikely"` turned into `"will"`) or flip win/loss?
+2. If any critical factual distortion is detected -> `correctnessPassed: false`, `verdict: "reject_factual_error"`.
+
+---
+
+## 4. Real Duplication vs False Positive Check (18-Channel Discipline)
+
+- **Real Duplicate (REJECT)**:
+  - Channel 1 (`@redbandsite` at `10:02 UTC`) posts: `"Sam Luckhurst: United unlikely to appoint director before January after Wilcox exit."`
+  - Channel 7 (`@manutd_one` at `10:06 UTC`) posts in Russian: `"Сам Лакхарст: МЮ вряд ли назначит спортдира до января после ухода Уилкокса."`
+  - Pointed-to original post (`@redbandsite`, `10:02 UTC`) proves identical claim & primary source -> **`reject_duplicate`**.
+- **False Positive Avoided (APPROVE)**:
+  - Channel 1 (`@tg_mufc`) posts: `"Pochettino: Luke Shaw and Lisandro Martinez are not ready for Saturday."`
+  - Channel 4 (`@news_unitedm`) posts: `"Pochettino on January window: We need hungry midfielders who fight for the shirt."`
+  - Pointed-to original post proves different topic/quote from press conference -> **`link_continuation`** (same `storyThreadId`).

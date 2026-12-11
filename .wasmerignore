@@ -1,0 +1,12 @@
+node_modules/
+dist/
+server.js
+.data/
+.playwright-cli/
+.aistudio/
+.env
+.env.*
+!.env.example
+*.log
+.anybuild/
+.git/
