@@ -28,8 +28,6 @@ import type {
   AgiWorkspaceState,
   DirectMessage,
   DirectMessageReply,
-  EnvExportDownloadResponse,
-  EnvExportPreviewResponse,
   GeminiWarningStatus,
   GroupMessage,
   PinnedMessageInfo,
@@ -53,7 +51,6 @@ import { AdminChatView } from './AdminChatView';
 import { AdminDetailsModal } from './AdminDetailsModal';
 import { GroupChatView } from './GroupChatView';
 import { GroupDetailsModal } from './GroupDetailsModal';
-import { RuntimeEnvExporter } from './RuntimeEnvExporter';
 
 export const ADMIN_GROUP_CHAT_ID = '__admins_group__';
 
@@ -106,17 +103,6 @@ interface ProfileViewProps {
   }) => void;
   onToggleGroupReaction: (messageId: string, emoji: string) => void;
   onPinGroupMessage: (msg: GroupMessage | null) => void;
-  onFetchEnvPreview?: (options: {
-    includeWasmerDefaults: boolean;
-    includeRuntimeTelegramSession: boolean;
-    includeCustomEnvKeys: boolean;
-  }) => Promise<EnvExportPreviewResponse>;
-  onExportEnv?: (options: {
-    selectedKeys: string[];
-    includeWasmerDefaults: boolean;
-    includeRuntimeTelegramSession: boolean;
-    includeCustomEnvKeys: boolean;
-  }) => Promise<EnvExportDownloadResponse>;
 }
 
 export function ProfileView({
@@ -155,8 +141,6 @@ export function ProfileView({
   onSendGroupMessage,
   onToggleGroupReaction,
   onPinGroupMessage,
-  onFetchEnvPreview,
-  onExportEnv,
 }: ProfileViewProps) {
   const [activeProfileTab, setActiveProfileTab] = useState<ProfileTab>('identity');
   const [ownerRefreshing, setOwnerRefreshing] = useState(false);
@@ -505,14 +489,13 @@ export function ProfileView({
       <nav
         role="tablist"
         aria-label="Profile sections"
-        className={`grid ${isOwner ? 'grid-cols-4' : 'grid-cols-3'} border-b border-neutral-200 dark:border-neutral-900 bg-white dark:bg-black`}
+        className="grid grid-cols-3 border-b border-neutral-200 dark:border-neutral-900 bg-white dark:bg-black"
       >
         {(
           [
             { id: 'identity', label: 'Identity' },
             { id: 'admins', label: 'Admins', count: admins.length },
             { id: 'group', label: 'Team Group', count: groupMembers.length },
-            ...(isOwner ? [{ id: 'settings' as ProfileTab, label: 'Settings' }] : []),
           ] as { id: ProfileTab; label: string; count?: number }[]
         ).map((tab) => {
           const isActive = activeProfileTab === tab.id;
@@ -1197,14 +1180,6 @@ export function ProfileView({
             }}
           />
         </section>
-      )}
-
-      {/* TAB 4: OWNER SETTINGS & RUNTIME .ENV EXPORTER */}
-      {activeProfileTab === 'settings' && isOwner && onFetchEnvPreview && onExportEnv && (
-        <RuntimeEnvExporter
-          onFetchPreview={onFetchEnvPreview}
-          onExportEnv={onExportEnv}
-        />
       )}
     </div>
   );

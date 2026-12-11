@@ -17,8 +17,6 @@ import type {
   DirectMessage,
   DirectMessageReply,
   DraftPost,
-  EnvExportDownloadResponse,
-  EnvExportPreviewResponse,
   ExploreFilter,
   GeminiWarningStatus,
   GroupMessage,
@@ -2889,79 +2887,6 @@ export default function App() {
     }
   }
 
-  const handleFetchEnvPreview = useCallback(
-    async (options: {
-      includeWasmerDefaults: boolean;
-      includeRuntimeTelegramSession: boolean;
-      includeCustomEnvKeys: boolean;
-    }): Promise<EnvExportPreviewResponse> => {
-      if (!isOwnerSession || !inviteSession?.code) {
-        return {
-          ok: false,
-          runtimePlatform: 'local',
-          fields: [],
-          presentCount: 0,
-          requiredMissingKeys: [],
-          error: 'Only the workspace owner can inspect runtime secrets.',
-        };
-      }
-      const params = new URLSearchParams({
-        includeWasmerDefaults: String(options.includeWasmerDefaults),
-        includeRuntimeTelegramSession: String(options.includeRuntimeTelegramSession),
-        includeCustomEnvKeys: String(options.includeCustomEnvKeys),
-      });
-      const res = await fetch(`/api/owner/env-export/preview?${params.toString()}`, {
-        cache: 'no-store',
-        credentials: 'include',
-        headers: {
-          'x-invite-code': inviteSession.code,
-        },
-      });
-      const data = (await res.json().catch(() => ({}))) as Partial<EnvExportPreviewResponse>;
-      if (!res.ok || !data.ok) {
-        return {
-          ok: false,
-          runtimePlatform: 'local',
-          fields: [],
-          presentCount: 0,
-          requiredMissingKeys: [],
-          error: data.error || 'Failed to scan runtime environment.',
-        };
-      }
-      return data as EnvExportPreviewResponse;
-    },
-    [isOwnerSession, inviteSession?.code]
-  );
-
-  const handleExportEnv = useCallback(
-    async (options: {
-      selectedKeys: string[];
-      includeWasmerDefaults: boolean;
-      includeRuntimeTelegramSession: boolean;
-      includeCustomEnvKeys: boolean;
-    }): Promise<EnvExportDownloadResponse> => {
-      if (!isOwnerSession || !inviteSession?.code) {
-        return { ok: false, error: 'Only the workspace owner can export environment secrets.' };
-      }
-      const res = await fetch('/api/owner/env-export', {
-        method: 'POST',
-        credentials: 'include',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-invite-code': inviteSession.code,
-          'x-requested-with': 'XMLHttpRequest',
-        },
-        body: JSON.stringify(options),
-      });
-      const data = (await res.json().catch(() => ({}))) as Partial<EnvExportDownloadResponse>;
-      if (!res.ok || !data.ok) {
-        return { ok: false, error: data.error || 'Failed to export .env file.' };
-      }
-      return data as EnvExportDownloadResponse;
-    },
-    [isOwnerSession, inviteSession?.code]
-  );
-
   async function handleAddAdminByUsername(
     usernameInput: string
   ): Promise<{ added: boolean; error?: string }> {
@@ -3689,8 +3614,6 @@ export default function App() {
               onSendGroupMessage={handleSendGroupMessage}
               onToggleGroupReaction={handleToggleGroupReaction}
               onPinGroupMessage={handlePinGroupMessage}
-              onFetchEnvPreview={isOwnerSession ? handleFetchEnvPreview : undefined}
-              onExportEnv={isOwnerSession ? handleExportEnv : undefined}
             />
           ) : activeTab === 'sources' ? (
             <ChannelsView

@@ -157,10 +157,6 @@ import {
   wasmerStorage,
   type ClientSessionRecord,
 } from './server/wasmerStorage.js';
-import {
-  buildEnvExportPreview,
-  generateDotEnvExport,
-} from './server/envExporter.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2450,79 +2446,6 @@ app.post('/api/telegram/auth/wipe', async (req, res) => {
   await wipeTelegramSession();
   clearOwnerSessionBackupCookie(req, res);
   res.json({ ok: true, wiped: true });
-});
-
-function isSameOriginOrCustomHeaderPost(req: express.Request): boolean {
-  if (typeof req.headers['x-invite-code'] === 'string' && req.headers['x-invite-code'].trim()) {
-    return true;
-  }
-  if (typeof req.headers['x-requested-with'] === 'string' && req.headers['x-requested-with'].trim()) {
-    return true;
-  }
-  const origin = req.headers.origin;
-  const host = (req.headers['x-forwarded-host'] || req.headers.host || '').toString().split(',')[0].trim();
-  if (typeof origin === 'string' && host) {
-    try {
-      return new URL(origin).host === host;
-    } catch {
-      return false;
-    }
-  }
-  return false;
-}
-
-app.get('/api/owner/env-export/preview', async (req, res) => {
-  res.setHeader('Cache-Control', 'no-store');
-  await syncSharedStateFromRemote(req, res);
-  if (!requireOwnerInvite(req, res)) return;
-
-  const includeWasmerDefaults = req.query.includeWasmerDefaults !== 'false';
-  const includeRuntimeTelegramSession = req.query.includeRuntimeTelegramSession !== 'false';
-  const includeCustomEnvKeys = req.query.includeCustomEnvKeys !== 'false';
-
-  const preview = buildEnvExportPreview({
-    runtimeTelegramSession: getActiveSessionString(),
-    targetChannelFallback: sharedWorkspaceState.publisherConfig.targetChannel,
-    includeWasmerDefaults,
-    includeRuntimeTelegramSession,
-    includeCustomEnvKeys,
-  });
-
-  res.json({
-    ok: true,
-    ...preview,
-  });
-});
-
-app.post('/api/owner/env-export', async (req, res) => {
-  res.setHeader('Cache-Control', 'no-store');
-  await syncSharedStateFromRemote(req, res);
-  if (!requireOwnerInvite(req, res)) return;
-  if (!isSameOriginOrCustomHeaderPost(req)) {
-    res.status(403).json({ ok: false, error: 'Cross-origin export request rejected.' });
-    return;
-  }
-
-  const selectedKeys = Array.isArray(req.body?.selectedKeys)
-    ? req.body.selectedKeys.filter((item: unknown): item is string => typeof item === 'string')
-    : undefined;
-  const includeWasmerDefaults = req.body?.includeWasmerDefaults !== false;
-  const includeRuntimeTelegramSession = req.body?.includeRuntimeTelegramSession !== false;
-  const includeCustomEnvKeys = req.body?.includeCustomEnvKeys !== false;
-
-  const exported = generateDotEnvExport({
-    runtimeTelegramSession: getActiveSessionString(),
-    targetChannelFallback: sharedWorkspaceState.publisherConfig.targetChannel,
-    includeWasmerDefaults,
-    includeRuntimeTelegramSession,
-    includeCustomEnvKeys,
-    selectedKeys,
-  });
-
-  res.json({
-    ok: true,
-    ...exported,
-  });
 });
 
 app.post('/api/telegram/auth/send-code', async (req, res) => {

@@ -277,44 +277,7 @@ export interface ActivityNotification {
   read: boolean;
 }
 
-export type ProfileTab = 'identity' | 'admins' | 'group' | 'settings';
-
-export interface EnvExportFieldMeta {
-  key: string;
-  category:
-    | 'ai'
-    | 'telegram_mtproto'
-    | 'telegram_bot'
-    | 'storage_db'
-    | 'session_kv'
-    | 'app_custom';
-  description: string;
-  requiredForWasmer: boolean;
-  present: boolean;
-  source: 'env' | 'runtime_session' | 'workspace_config' | 'wasmer_default' | 'missing';
-  sourceEnvKey?: string;
-  maskedValue: string;
-  defaultSelected: boolean;
-}
-
-export interface EnvExportPreviewResponse {
-  ok: boolean;
-  runtimePlatform: 'vercel' | 'wasmer' | 'local';
-  fields: EnvExportFieldMeta[];
-  presentCount: number;
-  requiredMissingKeys: string[];
-  error?: string;
-}
-
-export interface EnvExportDownloadResponse {
-  ok: boolean;
-  fileName?: string;
-  content?: string;
-  exportedCount?: number;
-  exportedKeys?: string[];
-  missingRequiredKeys?: string[];
-  error?: string;
-}
+export type ProfileTab = 'identity' | 'admins' | 'group';
 
 export interface TelegramUserProfile {
   id: string;
