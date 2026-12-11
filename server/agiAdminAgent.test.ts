@@ -57,25 +57,31 @@ function makeDraft(overrides: Partial<DraftPost> = {}): DraftPost {
   };
 }
 
-test('getTemporalContext computes accurate Africa/Addis_Ababa working window and off-hours nextOpeningAtMs', () => {
-  // 2026-12-11 12:15 EAT == 09:15 UTC (lunch window inside 07:00-24:00 EAT)
-  const lunchUtcMs = zonedWallClockToUtcMs(2026, 12, 11, 12, 15, 'Africa/Addis_Ababa');
+test('getTemporalContext computes accurate Africa/Addis_Ababa working window, dual EAT+Ethiopian clocks, and off-hours nextOpeningAtMs', () => {
+  // 2026-12-11 12:45 PM EAT == 09:45 UTC == 6:45 ቀን Ethiopian local clock
+  const lunchUtcMs = zonedWallClockToUtcMs(2026, 12, 11, 12, 45, 'Africa/Addis_Ababa');
   const lunchCtx = getTemporalContext(lunchUtcMs, { workingStartHour: 7, workingEndHour: 24 });
   assert.equal(lunchCtx.dateKey, '2026-12-11');
-  assert.equal(lunchCtx.formattedTime, '12:15');
+  assert.equal(lunchCtx.formattedTime, '12:45');
+  assert.equal(lunchCtx.formatted12hTime, '12:45 PM');
+  assert.equal(lunchCtx.ethiopianTime, '6:45 ቀን');
+  assert.equal(lunchCtx.ethiopianPeriod, 'ቀን');
+  assert.equal(lunchCtx.dualTimeLabel, '12:45 PM EAT (6:45 ቀን)');
+  assert.match(lunchCtx.formattedDateTime, /12:45 PM EAT.*Friday, December 11, 2026.*6:45 ቀን/);
   assert.equal(lunchCtx.isWithinWorkingHours, true);
   assert.equal(lunchCtx.currentDaypart, 'lunch');
 
-  // Same 12:15 EAT under 13:00-24:00 (1 PM - Midnight) preset -> outside working hours, opens 13:00 EAT
+  // Same 12:45 PM EAT under 13:00-24:00 (1 PM / 7:00 ቀን - Midnight) preset -> outside working hours, opens 13:00 EAT
   const onePmCtx = getTemporalContext(lunchUtcMs, { workingStartHour: 13, workingEndHour: 24 });
   assert.equal(onePmCtx.isWithinWorkingHours, false);
   assert.equal(onePmCtx.currentDaypart, 'off_hours');
   const expectedOnePm = zonedWallClockToUtcMs(2026, 12, 11, 13, 0, 'Africa/Addis_Ababa');
   assert.equal(onePmCtx.nextOpeningAtMs, expectedOnePm);
 
-  // 02:30 EAT (overnight quiet hours) -> holds until 07:00 EAT same calendar day
+  // 02:30 EAT (overnight quiet hours = 8:30 ሌሊት) -> holds until 07:00 EAT (1:00 ጠዋት) same calendar day
   const nightUtcMs = zonedWallClockToUtcMs(2026, 12, 11, 2, 30, 'Africa/Addis_Ababa');
   const nightCtx = getTemporalContext(nightUtcMs, { workingStartHour: 7, workingEndHour: 24 });
+  assert.equal(nightCtx.ethiopianTime, '8:30 ሌሊት');
   assert.equal(nightCtx.isWithinWorkingHours, false);
   assert.equal(nightCtx.currentDaypart, 'off_hours');
   assert.equal(

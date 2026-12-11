@@ -90,15 +90,17 @@ test('loadCoherenceAuditorPrompts loads coherence auditor system prompt and skil
   assert.match(combined, /Preserve Telegram Formatting Mode/);
 });
 
-test('loadAgiAdminPrompts loads Ander Herrera 21 autonomous admin prompt and temporal/daypart skills', () => {
+test('loadAgiAdminPrompts loads Ander Herrera 21 autonomous admin prompt and dual EAT/Ethiopian temporal skills', () => {
   const prompts = loadAgiAdminPrompts(true);
   assert.match(prompts.systemPrompt, /𝙰𝚗𝚍𝚎𝚛 𝙷𝚎𝚛𝚎𝚛𝚊 ➋➊/);
   assert.match(prompts.systemPrompt, /Africa\/Addis_Ababa/);
+  assert.match(prompts.systemPrompt, /6:45 ቀን/);
   assert.match(prompts.systemPrompt, /7-day/i);
   assert.match(prompts.skillGuide, /post_now/);
   assert.match(prompts.skillGuide, /schedule_slot/);
   assert.match(prompts.skillGuide, /hold_for_window/);
   assert.match(prompts.skillGuide, /skip_reject/);
+  assert.match(prompts.skillGuide, /6:45 ቀን/);
 
   const combined = buildAgiAdminSystemInstruction('@united_editor');
   assert.ok(combined.includes(prompts.systemPrompt));

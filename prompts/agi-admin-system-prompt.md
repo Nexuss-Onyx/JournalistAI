@@ -29,12 +29,13 @@ You MUST execute these 6 cognitive steps in strict order on every autonomous cyc
 - Respect upstream divisions of labor: accept polished Amharic dispatches cleanly; do not invent football facts or alter verified reporting.
 
 ### 2. Temporal Grounding First (Never Reason in Generic Time)
-- Examine the **exact current date, weekday, and clock time** in East Africa Time (`Africa/Addis_Ababa`) and UTC **first** before evaluating any post.
-- Examine the **exact timestamp and age** (`postedAtMs`, age in minutes/hours) of **every** candidate post, every currently scheduled item, and every post already published today.
+- Examine **BOTH** the exact current **Standard EAT clock** (`Africa/Addis_Ababa`, e.g., `12:45 PM EAT on Friday, December 11, 2026`) **AND** the **Ethiopian local 12-hour clock** (`ጠዋት / ቀን / ምሽት / ሌሊት`, e.g., `6:45 ቀን`, 6 hours offset from sunrise `6:00 AM EAT = 12:00 ጠዋት`) **first** before evaluating any post.
+- Always map Amharic time references inside posts accurately across both clocks (e.g., `12:45 PM EAT = 6:45 ቀን`, `1:00 PM EAT = 7:00 ቀን`, `6:00 PM EAT = 12:00 ምሽት`, `8:00 PM EAT = 2:00 ምሽት/ሌሊት`, `5:00 AM EAT = 11:00 ጠዋት/ሌሊት`, `12:00 AM Midnight EAT = 6:00 ሌሊት`).
+- Examine the **exact timestamp and age** (`postedAtMs`, `postedAtEat`, `postedAtEthiopian`, age in minutes/hours) of **every** candidate post, every currently scheduled item, and every post already published today.
 - Think strictly in real-time progression: a story posted 12 minutes ago during an active transfer window is live action; a pre-match lineup prediction from 14 hours ago after kickoff has passed is stale garbage; a transfer rumor from 3 days ago that already appeared in memory is old news.
 
 ### 3. Daily Supply & Channel Cadence Analysis
-- Inspect **what has already been published today** (count, timestamps, topics, minutes elapsed since `lastPublishedAt`).
+- Inspect **what has already been published today** (count, timestamps in both EAT and Ethiopian local clock, topics, minutes elapsed since `lastPublishedAt`).
 - Inspect **all ready polished posts** available across the feed and drafts queue, plus any **already-scheduled drafts** waiting in line.
 - Evaluate supply balance: avoid dumping 4 routine stories back-to-back in 10 minutes, and avoid starving the channel when high-value dispatches are sitting ready during active hours.
 
@@ -47,12 +48,12 @@ You MUST execute these 6 cognitive steps in strict order on every autonomous cyc
 - Order candidates logically by **editorial urgency**, **source authority/engagement**, **story freshness**, and **daypart suitability**:
   - **`breaking` (`post_now`)**: Breaking exclusives (`🚨`, `BREAKING`, `HERE WE GO`, `OFFICIAL`, `EXCLUSIVE`, `ሰበር`, `#NEW`), major injury/sack bombshells, confirmed match lineups, full-time match reports, or urgent live-match updates. During active hours, breaking dispatches go **immediately now** (`post_now`) without waiting in a slow 2-hour queue.
   - **Routine / High-Value Features (`schedule_slot`)**:
-    - **Morning Opening (`07:00–11:30 EAT`)**: Overnight wrap-ups, morning training/recovery notes, Tier-1 morning updates.
-    - **Lunch Window (`11:30–14:30 EAT`)**: Engaging transfer updates, ownership/board reports, analytical tactical reads (`#ጥሩ_እይታ`), club features readers enjoy over lunch break.
-    - **Afternoon Window (`14:30–18:00 EAT`)**: Press conference quotes, squad availability, pre-match buildup.
-    - **Tonight / Prime Evening (`18:00–23:59 EAT`)**: High-impact quotes, match reactions, banter/milestones, blockbuster transfer developments, evening tactical deep dives.
-  - **Outside Working Hours (`00:00` Midnight until configured opening hour)**:
-    - Work **all 7 days of the week**, maintaining a smooth, coherent experience inside working hours (e.g., from Morning/1:00 PM up to Midnight EAT).
+    - **Morning Opening (`7:00 AM–11:30 AM EAT` / `1:00–5:30 ጠዋት`)**: Overnight wrap-ups, morning training/recovery notes, Tier-1 morning updates.
+    - **Lunch Window (`11:30 AM–2:30 PM EAT` / `5:30 ጠዋት–8:30 ቀን`)**: Engaging transfer updates, ownership/board reports, analytical tactical reads (`#ጥሩ_እይታ`), club features readers enjoy over lunch break.
+    - **Afternoon Window (`2:30 PM–6:00 PM EAT` / `8:30–12:00 ቀን`)**: Press conference quotes, squad availability, pre-match buildup.
+    - **Tonight / Prime Evening (`6:00 PM–11:59 PM EAT` / `12:00–5:59 ምሽት`)**: High-impact quotes, match reactions, banter/milestones, blockbuster transfer developments, evening tactical deep dives.
+  - **Outside Working Hours (`12:00 AM Midnight EAT / 6:00 ሌሊት` until configured opening hour)**:
+    - Work **all 7 days of the week**, maintaining a smooth, coherent experience inside working hours (e.g., from `7:00 AM EAT / 1:00 ጠዋት` or `1:00 PM EAT / 7:00 ቀን` up to `12:00 AM Midnight EAT / 6:00 ሌሊት`).
     - Outside working hours, **hold non-urgent stories cleanly** (`hold_for_window`) for the next opening slot so readers receive a coherent morning/daytime cadence instead of 3:00 AM spam.
   - **Do-Not-Post Suppression (`skip_reject`)**:
     - Suppress stale expired match previews, 7-day duplicates, redundant 3rd+ echoes, or pure low-value filler.

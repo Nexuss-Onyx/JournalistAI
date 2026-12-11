@@ -13,6 +13,11 @@ import {
   DEFAULT_WORKING_START_HOUR,
   DEFAULT_WORKING_TIMEZONE,
   computeFeedAverageViews,
+  formatDualEatTime,
+  formatEthiopianLocalClock,
+  formatStandard12hTime,
+  getZonedClockParts,
+  type EthiopianDayPeriod,
 } from '../src/utils/publishingLogic.js';
 import { normalizeDraftDedupBody } from '../src/utils/workspaceSync.js';
 import {
@@ -34,6 +39,7 @@ export interface AgiTemporalContext {
   utcIso: string;
   dateKey: string;
   weekday: string;
+  monthName: string;
   year: number;
   month: number;
   day: number;
@@ -41,6 +47,10 @@ export interface AgiTemporalContext {
   minute: number;
   minutesSinceMidnight: number;
   formattedTime: string;
+  formatted12hTime: string;
+  ethiopianTime: string;
+  ethiopianPeriod: EthiopianDayPeriod;
+  dualTimeLabel: string;
   formattedDateTime: string;
   workingStartHour: number;
   workingEndHour: number;
@@ -111,30 +121,9 @@ function getZonedDateParts(
   hour: number;
   minute: number;
   weekday: string;
+  monthName: string;
 } {
-  const formatter = new Intl.DateTimeFormat('en-US', {
-    timeZone: timezone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    weekday: 'long',
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-  });
-  const parts = formatter.formatToParts(new Date(utcMs));
-  const map: Record<string, string> = {};
-  for (const part of parts) {
-    map[part.type] = part.value;
-  }
-  const year = Number.parseInt(map.year ?? '2026', 10);
-  const month = Number.parseInt(map.month ?? '1', 10);
-  const day = Number.parseInt(map.day ?? '1', 10);
-  const rawHour = Number.parseInt(map.hour ?? '0', 10);
-  const hour = rawHour === 24 ? 0 : rawHour;
-  const minute = Number.parseInt(map.minute ?? '0', 10);
-  const weekday = map.weekday ?? 'Monday';
-  return { year, month, day, hour, minute, weekday };
+  return getZonedClockParts(utcMs, timezone);
 }
 
 /**
@@ -215,12 +204,11 @@ export function getTemporalContext(
       ? options.timezone.trim()
       : DEFAULT_WORKING_TIMEZONE;
 
-  const { year, month, day, hour, minute, weekday } = getZonedDateParts(nowMs, timezone);
+  const { year, month, day, hour, minute, weekday, monthName } = getZonedDateParts(nowMs, timezone);
   const pad2 = (n: number) => String(n).padStart(2, '0');
   const dateKey = `${year}-${pad2(month)}-${pad2(day)}`;
   const formattedTime = `${pad2(hour)}:${pad2(minute)}`;
-  const tzShort = timezone === 'Africa/Addis_Ababa' ? 'EAT' : timezone;
-  const formattedDateTime = `${weekday}, ${dateKey} ${formattedTime} ${tzShort}`;
+  const dual = formatDualEatTime(nowMs, timezone);
   const isWithinWorkingHours = hour >= workingStartHour && hour < workingEndHour;
   const currentDaypart = classifyDaypartForHour(hour, minute, workingStartHour, workingEndHour);
 
@@ -263,6 +251,7 @@ export function getTemporalContext(
     utcIso: new Date(nowMs).toISOString(),
     dateKey,
     weekday,
+    monthName,
     year,
     month,
     day,
@@ -270,7 +259,11 @@ export function getTemporalContext(
     minute,
     minutesSinceMidnight: hour * 60 + minute,
     formattedTime,
-    formattedDateTime,
+    formatted12hTime: dual.standard12h,
+    ethiopianTime: dual.ethiopianLocal,
+    ethiopianPeriod: dual.ethiopianPeriod,
+    dualTimeLabel: dual.dualLabel,
+    formattedDateTime: dual.fullDateTimeLabel,
     workingStartHour,
     workingEndHour,
     isWithinWorkingHours,
@@ -284,9 +277,10 @@ export function formatTimeInTimezone(
   utcMs: number,
   timezone = DEFAULT_WORKING_TIMEZONE
 ): string {
-  const { year, month, day, hour, minute } = getZonedDateParts(utcMs, timezone);
+  const { year, month, day } = getZonedDateParts(utcMs, timezone);
   const pad2 = (n: number) => String(n).padStart(2, '0');
-  return `${year}-${pad2(month)}-${pad2(day)} ${pad2(hour)}:${pad2(minute)}`;
+  const dual = formatDualEatTime(utcMs, timezone);
+  return `${year}-${pad2(month)}-${pad2(day)} ${dual.dualLabel}`;
 }
 
 const BREAKING_PATTERNS = [
@@ -809,8 +803,8 @@ export function planAgiDecisionsDeterministically(params: {
       queueOrder: 0,
       reasoning:
         postNowItem.urgency === 'breaking'
-          ? `Breaking football update (${postNowItem.candidate.ageMinutes}m old) inside working hours (${temporal.formattedTime} EAT) — sending immediately.`
-          : `High-priority story ready with clear cadence gap (${minutesSinceLast ?? 'no recent'}m since last post) — sending live now.`,
+          ? `Breaking football update (${postNowItem.candidate.ageMinutes}m old) inside working hours (${temporal.dualTimeLabel}) — sending immediately.`
+          : `High-priority story ready at ${temporal.dualTimeLabel} with clear cadence gap (${minutesSinceLast ?? 'no recent'}m since last post) — sending live now.`,
     });
   }
 
@@ -819,9 +813,11 @@ export function planAgiDecisionsDeterministically(params: {
   for (const item of remainingForSchedule) {
     const { candidate, urgency, preferredDaypart } = item;
     queueRank += 1;
+    const startDual = `${formatStandard12hTime(temporal.workingStartHour, 0)} EAT (${formatEthiopianLocalClock(temporal.workingStartHour, 0).formatted})`;
 
     if (!temporal.isWithinWorkingHours) {
       const slotMs = clampIntoWorkingWindow(nextSlotCursor, temporal);
+      const slotDual = formatDualEatTime(slotMs, temporal.timezone);
       nextSlotCursor = slotMs + gapMs;
       activeDecisions.push({
         itemId: candidate.itemId,
@@ -831,13 +827,14 @@ export function planAgiDecisionsDeterministically(params: {
         preferredDaypart: 'next_opening',
         scheduledForMs: slotMs,
         queueOrder: queueRank,
-        reasoning: `Outside working hours (${temporal.formattedTime} EAT, window ${temporal.workingStartHour}:00–00:00). Holding #${queueRank} cleanly for ${formatTimeInTimezone(slotMs, temporal.timezone)} EAT.`,
+        reasoning: `Outside working hours (${temporal.dualTimeLabel}, window ${startDual}–12:00 AM EAT / 6:00 ሌሊት). Holding #${queueRank} cleanly for ${slotDual.dualLabel}.`,
       });
       continue;
     }
 
     const daypartAnchor = resolveDaypartAnchorMs(preferredDaypart, temporal, nextSlotCursor);
     const slotMs = clampIntoWorkingWindow(Math.max(nextSlotCursor, daypartAnchor), temporal);
+    const slotDual = formatDualEatTime(slotMs, temporal.timezone);
     nextSlotCursor = slotMs + (urgency === 'high' ? Math.round(gapMs * 0.75) : gapMs);
 
     activeDecisions.push({
@@ -848,14 +845,15 @@ export function planAgiDecisionsDeterministically(params: {
       preferredDaypart,
       scheduledForMs: slotMs,
       queueOrder: queueRank,
-      reasoning: `Placed #${queueRank} in ${preferredDaypart} slot (${formatTimeInTimezone(slotMs, temporal.timezone)} EAT) preserving coherent ${gapMinutes}m channel pacing.`,
+      reasoning: `Placed #${queueRank} in ${preferredDaypart} slot at ${slotDual.dualLabel} preserving coherent ${gapMinutes}m channel pacing.`,
     });
   }
 
+  const startDualLabel = `${formatStandard12hTime(temporal.workingStartHour, 0)} EAT / ${formatEthiopianLocalClock(temporal.workingStartHour, 0).formatted}`;
   const todayStatus =
     temporal.isWithinWorkingHours
-      ? `Active ${temporal.currentDaypart} window (${temporal.workingStartHour}:00–00:00 EAT)`
-      : `Quiet off-hours (${temporal.formattedTime} EAT; next window at ${temporal.workingStartHour}:00 EAT)`;
+      ? `Active ${temporal.currentDaypart} window (${startDualLabel} – 12:00 AM / 6:00 ሌሊት)`
+      : `Quiet off-hours (${temporal.dualTimeLabel}; next window at ${startDualLabel})`;
 
   return {
     decisions: [...activeDecisions, ...rejected],
@@ -906,9 +904,10 @@ export async function runAgiAutonomousDirector(params: {
   ) || null;
 
   if (candidates.length === 0) {
+    const startDualLabel = `${formatStandard12hTime(temporal.workingStartHour, 0)} EAT / ${formatEthiopianLocalClock(temporal.workingStartHour, 0).formatted}`;
     const daypartSummary = temporal.isWithinWorkingHours
-      ? `${temporal.currentDaypart} window (${String(temporal.workingStartHour).padStart(2, '0')}:00–00:00 EAT)`
-      : `quiet off-hours (next window at ${String(temporal.workingStartHour).padStart(2, '0')}:00 EAT)`;
+      ? `${temporal.currentDaypart} window (${startDualLabel} – 12:00 AM / 6:00 ሌሊት)`
+      : `quiet off-hours (next window at ${startDualLabel})`;
     return {
       ok: true,
       adminTitle: AGI_ADMIN_TITLE,
@@ -971,21 +970,32 @@ export async function runAgiAutonomousDirector(params: {
 
   const memoryDigest = weekMemories.slice(0, 60).map((m) => {
     const ageHours = Math.max(0, Math.round((nowMs - m.createdAt) / 3_600_000));
-    return `- [${m.id}] (${ageHours}h ago | ${m.publishedToChannel !== false ? 'PUBLISHED' : 'IN_FEED'} | ${m.sourceKind} | thread:${m.storyThreadId}) ${m.summary}`;
+    return `- [${m.id}] (${ageHours}h ago | ${formatDualEatTime(m.createdAt, temporal.timezone).dualLabel} | ${m.publishedToChannel !== false ? 'PUBLISHED' : 'IN_FEED'} | ${m.sourceKind} | thread:${m.storyThreadId}) ${m.summary}`;
   });
 
-  const candidateDigest = eligibleCandidates.slice(0, 20).map((c) => ({
-    itemId: c.itemId,
-    itemKind: c.itemKind,
-    sourceHandle: c.sourceHandle,
-    postedAtEat: formatTimeInTimezone(c.postedAtMs, temporal.timezone),
-    ageMinutes: c.ageMinutes,
-    viewsCount: c.viewsCount,
-    editorialVerdict: c.editorialVerdict ?? 'approve_new',
-    hasMedia: c.hasMedia,
-    amharicPreview: c.amharicText.slice(0, 420),
-    sourcePreview: c.sourceText.slice(0, 260),
-  }));
+  const candidateDigest = eligibleCandidates.slice(0, 20).map((c) => {
+    const postedDual = formatDualEatTime(c.postedAtMs, temporal.timezone);
+    return {
+      itemId: c.itemId,
+      itemKind: c.itemKind,
+      sourceHandle: c.sourceHandle,
+      postedAtEat: `${formatTimeInTimezone(c.postedAtMs, temporal.timezone)} (${postedDual.standard24h} EAT)`,
+      postedAtEthiopian: postedDual.ethiopianLocal,
+      ageMinutes: c.ageMinutes,
+      viewsCount: c.viewsCount,
+      editorialVerdict: c.editorialVerdict ?? 'approve_new',
+      hasMedia: c.hasMedia,
+      amharicPreview: c.amharicText.slice(0, 420),
+      sourcePreview: c.sourceText.slice(0, 260),
+    };
+  });
+
+  const startDual = `${formatStandard12hTime(temporal.workingStartHour, 0)} EAT (${formatEthiopianLocalClock(temporal.workingStartHour, 0).formatted} Ethiopian)`;
+  const endDual =
+    temporal.workingEndHour === 24
+      ? '12:00 AM Midnight EAT (6:00 ሌሊት Ethiopian)'
+      : `${formatStandard12hTime(temporal.workingEndHour, 0)} EAT (${formatEthiopianLocalClock(temporal.workingEndHour, 0).formatted} Ethiopian)`;
+  const nextOpeningDual = formatDualEatTime(temporal.nextOpeningAtMs, temporal.timezone);
 
   const userPrompt = [
     `AUTONOMOUS CHANNEL DIRECTOR BRIEFING — ADMIN: ${AGI_ADMIN_TITLE}`,
@@ -994,15 +1004,17 @@ export async function runAgiAutonomousDirector(params: {
     `- Telegram Bot API configured: ${params.botConfigured} | Bot channel admin verified: ${params.botIsAdmin}`,
     `- MTProto account live: ${params.mtprotoConnected}`,
     `- Autonomous Live Mode: ${params.autonomousPostEnabled}`,
-    `- Working hours (7 days/week): ${String(temporal.workingStartHour).padStart(2, '0')}:00 to ${temporal.workingEndHour === 24 ? '00:00 (Midnight)' : `${String(temporal.workingEndHour).padStart(2, '0')}:00`} ${temporal.timezone}`,
+    `- Working hours (7 days/week): ${startDual} to ${endDual} [${temporal.timezone}]`,
     `- Preferred gap cadence: ${params.defaultGapMinutes} minutes | Feed average views: ${averageViews}`,
     ``,
-    `2. TEMPORAL GROUNDING (CURRENT CLOCK):`,
-    `- Current EAT Date/Time: ${temporal.formattedDateTime}`,
-    `- Current UTC ISO: ${temporal.utcIso}`,
-    `- Current Unix Epoch (ms): ${nowMs}`,
-    `- Active Working Window Right Now: ${temporal.isWithinWorkingHours} (Daypart: ${temporal.currentDaypart})`,
-    `- Next Opening Window Epoch (ms): ${temporal.nextOpeningAtMs} (${formatTimeInTimezone(temporal.nextOpeningAtMs, temporal.timezone)})`,
+    `2. TEMPORAL GROUNDING — DUAL CLOCKS (THINK ON BOTH EXPLICITLY):`,
+    `- Current Standard Clock (EAT, Africa/Addis_Ababa UTC+3): ${temporal.formatted12hTime} EAT (${temporal.formattedTime} 24h) on ${temporal.weekday}, ${temporal.monthName} ${temporal.day}, ${temporal.year} [${temporal.dateKey}]`,
+    `- Current Ethiopian Local 12h Clock: ${temporal.ethiopianTime} (Daypart: ${temporal.ethiopianPeriod}; 6-hour sunrise offset where 6:00 AM EAT = 12:00 ጠዋት, 12:45 PM EAT = 6:45 ቀን, 6:00 PM EAT = 12:00 ምሽት, 12:00 AM EAT = 6:00 ሌሊት)`,
+    `- Explicit Dual Clock Reference: ${temporal.formattedDateTime}`,
+    `- Current UTC ISO: ${temporal.utcIso} | Unix Epoch (ms): ${nowMs}`,
+    `- Active Working Window Right Now: ${temporal.isWithinWorkingHours} (Editorial Daypart: ${temporal.currentDaypart})`,
+    `- Next Opening Window: ${nextOpeningDual.fullDateTimeLabel} [epoch ${temporal.nextOpeningAtMs}]`,
+    `- Note on Amharic post time references: When reading Ethiopian time inside Amharic news (e.g. "በ2 ሰዓት ሌሊት" = 8:00 PM EAT, "በ11 ሰዓት ጠዋት" = 5:00 AM EAT, "6:45 ቀን" = 12:45 PM EAT), convert using this exact 6-hour Ethiopian clock relation before deciding staleness or daypart fit.`,
     ``,
     `3. PUBLISHED TODAY (${todayStats.count} dispatches on ${temporal.dateKey}):`,
     todayStats.recentSummaries.length > 0
@@ -1016,7 +1028,7 @@ export async function runAgiAutonomousDirector(params: {
     `5. CANDIDATE READY POLISHED POSTS (${eligibleCandidates.length}):`,
     JSON.stringify(candidateDigest, null, 2),
     ``,
-    `Make autonomous editorial decisions for EVERY candidate above. Set scheduledOffsetMinutes >= 0 relative to nowMs (${nowMs}) when using schedule_slot or hold_for_window (0 when post_now or skip_reject). Keep at most 1 post_now item for immediate dispatch so channel flow stays smooth and coherent.`,
+    `Make autonomous editorial decisions for EVERY candidate above. Explicitly reason using BOTH standard EAT time AND Ethiopian local clock time (e.g., "${temporal.formatted12hTime} EAT / ${temporal.ethiopianTime}"). Set scheduledOffsetMinutes >= 0 relative to nowMs (${nowMs}) when using schedule_slot or hold_for_window (0 when post_now or skip_reject). Keep at most 1 post_now item for immediate dispatch so channel flow stays smooth and coherent.`,
   ].join('\n');
 
   const responseSchema = {
@@ -1028,7 +1040,7 @@ export async function runAgiAutonomousDirector(params: {
       },
       temporalAssessment: {
         type: Type.STRING,
-        description: 'Explicit assessment of current EAT date/time, daypart, working window, and post ages.',
+        description: 'Explicit assessment citing BOTH standard EAT date/time and Ethiopian local clock time (ጠዋት/ቀን/ምሽት/ሌሊት), daypart, working window, and post ages.',
       },
       decisions: {
         type: Type.ARRAY,

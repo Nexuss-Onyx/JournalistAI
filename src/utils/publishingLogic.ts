@@ -371,20 +371,149 @@ export function guardAgentToolExecution(params: {
   };
 }
 
-export function formatScheduledTimeLabel(scheduledFor: number, now = Date.now()): string {
+export interface ZonedClockParts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  weekday: string;
+  monthName: string;
+}
+
+export type EthiopianDayPeriod = 'ጠዋት' | 'ቀን' | 'ምሽት' | 'ሌሊት';
+
+export function getZonedClockParts(
+  utcMs: number,
+  timezone = DEFAULT_WORKING_TIMEZONE
+): ZonedClockParts {
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: 'long',
+    day: '2-digit',
+    weekday: 'long',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  });
+  const numericMonthFmt = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    month: '2-digit',
+  });
+  const dateObj = new Date(utcMs);
+  const parts = formatter.formatToParts(dateObj);
+  const map: Record<string, string> = {};
+  for (const part of parts) {
+    map[part.type] = part.value;
+  }
+  const monthParts = numericMonthFmt.formatToParts(dateObj);
+  const numericMonth = monthParts.find((p) => p.type === 'month')?.value ?? '1';
+  const year = Number.parseInt(map.year ?? '2026', 10);
+  const month = Number.parseInt(numericMonth, 10);
+  const day = Number.parseInt(map.day ?? '1', 10);
+  const rawHour = Number.parseInt(map.hour ?? '0', 10);
+  const hour = rawHour === 24 ? 0 : rawHour;
+  const minute = Number.parseInt(map.minute ?? '0', 10);
+  return {
+    year,
+    month,
+    day,
+    hour,
+    minute,
+    weekday: map.weekday ?? 'Monday',
+    monthName: map.month ?? 'January',
+  };
+}
+
+export function formatStandard12hTime(hour24: number, minute: number): string {
+  const h = ((Math.floor(hour24) % 24) + 24) % 24;
+  const m = Math.max(0, Math.min(59, Math.floor(minute)));
+  const meridiem = h >= 12 ? 'PM' : 'AM';
+  const h12 = h % 12 === 0 ? 12 : h % 12;
+  return `${h12}:${String(m).padStart(2, '0')} ${meridiem}`;
+}
+
+/**
+ * Converts 24-hour Africa/Addis_Ababa time into Ethiopian 12-hour local clock time
+ * (6-hour offset: 6:00 AM EAT = 12:00 ጠዋት, 12:45 PM EAT = 6:45 ቀን, 6:00 PM EAT = 12:00 ምሽት, 12:00 AM EAT = 6:00 ሌሊት).
+ */
+export function formatEthiopianLocalClock(
+  hour24: number,
+  minute: number
+): {
+  hour: number;
+  minute: number;
+  period: EthiopianDayPeriod;
+  formatted: string;
+} {
+  const h = ((Math.floor(hour24) % 24) + 24) % 24;
+  const m = Math.max(0, Math.min(59, Math.floor(minute)));
+  const rawEth = (h + 6) % 12;
+  const ethHour = rawEth === 0 ? 12 : rawEth;
+  let period: EthiopianDayPeriod;
+  if (h >= 6 && h < 12) {
+    period = 'ጠዋት';
+  } else if (h >= 12 && h < 18) {
+    period = 'ቀን';
+  } else if (h >= 18) {
+    period = 'ምሽት';
+  } else {
+    period = 'ሌሊት';
+  }
+  return {
+    hour: ethHour,
+    minute: m,
+    period,
+    formatted: `${ethHour}:${String(m).padStart(2, '0')} ${period}`,
+  };
+}
+
+export function formatDualEatTime(
+  utcMs: number,
+  timezone = DEFAULT_WORKING_TIMEZONE
+): {
+  standard12h: string;
+  standard24h: string;
+  ethiopianLocal: string;
+  ethiopianPeriod: EthiopianDayPeriod;
+  dualLabel: string;
+  fullDateTimeLabel: string;
+} {
+  const parts = getZonedClockParts(utcMs, timezone);
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const tzShort = timezone === 'Africa/Addis_Ababa' ? 'EAT' : timezone;
+  const standard24h = `${pad2(parts.hour)}:${pad2(parts.minute)}`;
+  const standard12h = formatStandard12hTime(parts.hour, parts.minute);
+  const eth = formatEthiopianLocalClock(parts.hour, parts.minute);
+  const dualLabel = `${standard12h} ${tzShort} (${eth.formatted})`;
+  const fullDateTimeLabel = `${standard12h} ${tzShort} on ${parts.weekday}, ${parts.monthName} ${parts.day}, ${parts.year} (${eth.formatted} Ethiopian local clock)`;
+  return {
+    standard12h,
+    standard24h,
+    ethiopianLocal: eth.formatted,
+    ethiopianPeriod: eth.period,
+    dualLabel,
+    fullDateTimeLabel,
+  };
+}
+
+export function formatScheduledTimeLabel(
+  scheduledFor: number,
+  now = Date.now(),
+  timezone = DEFAULT_WORKING_TIMEZONE
+): string {
   const diffMs = scheduledFor - now;
   if (diffMs <= 60_000) {
     return 'Due now';
   }
   const diffMins = Math.round(diffMs / 60_000);
-  const date = new Date(scheduledFor);
-  const hh = String(date.getHours()).padStart(2, '0');
-  const mm = String(date.getMinutes()).padStart(2, '0');
+  const dual = formatDualEatTime(scheduledFor, timezone);
   if (diffMins < 60) {
-    return `In ${diffMins}m · ${hh}:${mm}`;
+    return `In ${diffMins}m · ${dual.dualLabel}`;
   }
   const diffHours = Math.floor(diffMins / 60);
   const remMins = diffMins % 60;
   const rel = remMins > 0 ? `${diffHours}h ${remMins}m` : `${diffHours}h`;
-  return `In ${rel} · ${hh}:${mm}`;
+  return `In ${rel} · ${dual.dualLabel}`;
 }

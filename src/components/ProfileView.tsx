@@ -37,6 +37,8 @@ import type {
 } from '../types';
 import {
   AGI_ADMIN_TITLE,
+  formatEthiopianLocalClock,
+  formatStandard12hTime,
   getEffectiveWorkingHours,
 } from '../utils/publishingLogic';
 import {
@@ -742,7 +744,7 @@ export function ProfileView({
 
           {(() => {
             const wh = getEffectiveWorkingHours(publisherConfig);
-            const startLabel = `${String(wh.startHour).padStart(2, '0')}:00`;
+            const startLabel = `${formatStandard12hTime(wh.startHour, 0)} EAT / ${formatEthiopianLocalClock(wh.startHour, 0).formatted}`;
             return (
               <div
                 data-testid="agi-peer-admin-card"
@@ -763,7 +765,7 @@ export function ProfileView({
                       </span>
                     </div>
                     <p className="text-xs text-neutral-500 mt-0.5 truncate">
-                      Autonomous Temporal Director · 7d Memory · {startLabel}–00:00 EAT
+                      Autonomous Dual-Clock Director · 7d Memory · {startLabel}–Midnight
                       {typeof agiState?.publishedTodayCount === 'number'
                         ? ` · ${agiState.publishedTodayCount} today`
                         : ''}

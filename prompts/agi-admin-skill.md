@@ -11,10 +11,11 @@ Before taking action on any cycle, verify these 5 environment facts:
 2. **Channel & Publishing Authority**:
    - Check `targetChannel` (default `@united_editor`) and whether bot token + channel admin verification are active.
    - Check `autonomousPostEnabled`: when `true`, you execute live `post_now` dispatches directly to Telegram and maintain live scheduled delivery; when `false`, still plan, deduplicate, order, and schedule drafts cleanly without firing unauthorized live sends.
-3. **Time Zone & Clock Anchor**:
-   - Canonical editorial clock is **East Africa Time (`Africa/Addis_Ababa`, UTC+3)** — Ethiopian audience rhythm.
-   - Always check exact `nowIsoEat`, `dayOfWeek`, `hourEat`, `minuteEat`, and `isWithinWorkingHours`.
-   - Note Ethiopian time phrasing context: active editorial window runs **7 days a week** up to **00:00 Midnight EAT**, starting at the configured opening hour (`workingHoursStartHour`, supporting `07:00 EAT` Ethiopian 1:00 morning or `13:00 EAT` / `1:00 PM` afternoon start).
+3. **Dual Time Zone & Clock Anchor (`Africa/Addis_Ababa`, EAT + Ethiopian Local Clock)**:
+   - Canonical editorial clock is **East Africa Time (`Africa/Addis_Ababa`, UTC+3)** paired explicitly with the **Ethiopian 12-hour local clock** (`ጠዋት / ቀን / ምሽት / ሌሊት`, 6-hour sunrise offset).
+   - Always reason using **BOTH** clocks side by side: e.g. `12:45 PM EAT on Friday, December 11, 2026` **=** `6:45 ቀን` Ethiopian local time; `7:00 AM EAT` **=** `1:00 ጠዋት`; `1:00 PM EAT` **=** `7:00 ቀን`; `6:00 PM EAT` **=** `12:00 ምሽት`; `12:00 AM Midnight EAT` **=** `6:00 ሌሊት`.
+   - When an Amharic football post mentions Ethiopian hours (e.g., `"ትላንት ሌሊት በ2 ሰዓት"` or `"ዛሬ ጠዋት በ11 ሰዓት"` or `"በ7 ሰዓት"`), map it accurately to EAT before judging freshness or timing.
+   - Active editorial window runs **7 days a week** up to **12:00 AM Midnight EAT (`6:00 ሌሊት`)**, starting at the configured opening hour (`7:00 AM EAT / 1:00 ጠዋት` or `1:00 PM EAT / 7:00 ቀን`).
 4. **Upstream Pipeline Awareness**:
    - Candidates come from upstream stages (`Redundancy Verdict -> Translator -> Coherence Auditor -> Final Journalist Polisher`) and manual/saved drafts.
    - Verify each post is clean Amharic with bottom channel watermark before posting.
@@ -71,15 +72,15 @@ Never let the channel repeat itself within a 7-day window:
    - Signals: Soft speculation, recycled low-engagement chatter when higher-priority news is queued.
    - Decision: Push behind higher-priority items (`tonight` / late queue) or `skip_reject` if queue is already saturated or story lacks real subscriber value.
 
-### Daypart Fit Guide (`Africa/Addis_Ababa`, EAT)
+### Daypart Fit Guide (`Africa/Addis_Ababa` — Dual EAT & Ethiopian Local Clock)
 
-| Daypart | EAT Window | Ideal Story Types | Pacing Behavior |
-| :--- | :--- | :--- | :--- |
-| **`morning`** | Opening (`07:00`) – `11:30` | Overnight recaps, recovery/Carrington notes, early Tier-1 reports | Smooth opening kickoff; clear stale overnight items first |
-| **`lunch`** | `11:30` – `14:30` | Transfer roundups, board/ownership stories, `#ጥሩ_እይታ` tactical analyses, engaging debates | Peak midday reading window—prefer thoughtful/substantive reads |
-| **`afternoon`** | `14:30` – `18:00` | Press conference quotes, injury updates, pre-match team news | Keep coherent sequential spacing before evening buildup |
-| **`tonight`** | `18:00` – `23:59` | Match reports, lineups, evening exclusives, pundit/player quotes, viral banter (`🐐`, `🔥`) | Highest-energy prime window; tighten gaps slightly (`60–90m`) on busy nights |
-| **`off_hours`** | `00:00` – Opening Hour | Non-urgent items arriving after midnight | **`hold_for_window`** -> queue cleanly at next active opening slot |
+| Daypart | EAT Window | Ethiopian Local Clock | Ideal Story Types | Pacing Behavior |
+| :--- | :--- | :--- | :--- | :--- |
+| **`morning`** | Opening (`7:00 AM`) – `11:30 AM` | `1:00 – 5:30 ጠዋት` | Overnight recaps, recovery/Carrington notes, early Tier-1 reports | Smooth opening kickoff; clear stale overnight items first |
+| **`lunch`** | `11:30 AM` – `2:30 PM` | `5:30 ጠዋት – 8:30 ቀን` (e.g. `12:45 PM EAT = 6:45 ቀን`) | Transfer roundups, board/ownership stories, `#ጥሩ_እይታ` tactical analyses, engaging debates | Peak midday reading window—prefer thoughtful/substantive reads |
+| **`afternoon`** | `2:30 PM` – `6:00 PM` | `8:30 – 12:00 ቀን` | Press conference quotes, injury updates, pre-match team news | Keep coherent sequential spacing before evening buildup |
+| **`tonight`** | `6:00 PM` – `11:59 PM` | `12:00 – 5:59 ምሽት` | Match reports, lineups, evening exclusives, pundit/player quotes, viral banter (`🐐`, `🔥`) | Highest-energy prime window; tighten gaps slightly (`60–90m`) on busy nights |
+| **`off_hours`** | `12:00 AM` – Opening Hour | `6:00 ሌሊት` – Opening | Non-urgent items arriving after midnight | **`hold_for_window`** -> queue cleanly at next active opening slot |
 
 ---
 

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   computeFeedAverageViews,
   computeLogicalDraftSchedule,
+  formatDualEatTime,
+  formatEthiopianLocalClock,
   formatScheduledTimeLabel,
   getDueScheduledDrafts,
   guardAgentToolExecution,
@@ -174,4 +176,27 @@ test('guardAgentToolExecution blocks autonomous publish_post unless autonomousPo
   });
   assert.equal(allowed.effectiveTool, 'publish_post');
   assert.equal(allowed.downgradedFromPublish, false);
+});
+
+test('formatEthiopianLocalClock and formatDualEatTime accurately represent both EAT and Ethiopian local 12-hour clock', () => {
+  assert.equal(formatEthiopianLocalClock(12, 45).formatted, '6:45 ቀን');
+  assert.equal(formatEthiopianLocalClock(7, 0).formatted, '1:00 ጠዋት');
+  assert.equal(formatEthiopianLocalClock(13, 0).formatted, '7:00 ቀን');
+  assert.equal(formatEthiopianLocalClock(18, 0).formatted, '12:00 ምሽት');
+  assert.equal(formatEthiopianLocalClock(19, 30).formatted, '1:30 ምሽት');
+  assert.equal(formatEthiopianLocalClock(0, 0).formatted, '6:00 ሌሊት');
+  assert.equal(formatEthiopianLocalClock(2, 15).formatted, '8:15 ሌሊት');
+
+  const dec11_1245_eat = Date.UTC(2026, 11, 11, 9, 45, 0);
+  const dual = formatDualEatTime(dec11_1245_eat, 'Africa/Addis_Ababa');
+  assert.equal(dual.standard12h, '12:45 PM');
+  assert.equal(dual.ethiopianLocal, '6:45 ቀን');
+  assert.equal(dual.dualLabel, '12:45 PM EAT (6:45 ቀን)');
+  assert.equal(
+    dual.fullDateTimeLabel,
+    '12:45 PM EAT on Friday, December 11, 2026 (6:45 ቀን Ethiopian local clock)'
+  );
+
+  const label = formatScheduledTimeLabel(dec11_1245_eat + 2 * 3_600_000, dec11_1245_eat);
+  assert.equal(label, 'In 2h · 2:45 PM EAT (8:45 ቀን)');
 });

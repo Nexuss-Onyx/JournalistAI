@@ -337,7 +337,7 @@ export function DraftsView({
                       {AGI_ADMIN_TITLE}
                     </span>
                     <span className="text-[11px] font-mono text-neutral-500">
-                      · Channel Director · EAT
+                      · Channel Director · EAT / Eth Clock
                     </span>
                     {typeof agiState?.publishedTodayCount === 'number' && (
                       <span className="text-[11px] font-mono text-neutral-500">
@@ -364,8 +364,8 @@ export function DraftsView({
                       onChange={(e) => onUpdateWorkingHours(Number(e.target.value))}
                       className="h-8 px-2 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-[11px] font-mono text-neutral-800 dark:text-neutral-200 cursor-pointer"
                     >
-                      <option value="7">07:00 Morning – 00:00</option>
-                      <option value="13">13:00 (1 PM) – 00:00</option>
+                      <option value="7">7 AM EAT (1:00 ጠዋት) – Midnight</option>
+                      <option value="13">1 PM EAT (7:00 ቀን) – Midnight</option>
                     </select>
                   )}
                   {onRunAgiCycle && (
