@@ -31,6 +31,7 @@ interface DraftsViewProps {
   onScheduleSingleDraft: (draftId: string) => void;
   onToggleAutonomousPost: (enabled: boolean) => void;
   onOpenChannelSetup: () => void;
+  onClearPublishedDrafts?: () => void;
 }
 
 const PACING_PRESETS = [
@@ -58,6 +59,7 @@ export function DraftsView({
   onScheduleSingleDraft,
   onToggleAutonomousPost,
   onOpenChannelSetup,
+  onClearPublishedDrafts,
 }: DraftsViewProps) {
   const [instructionInput, setInstructionInput] = useState(publisherConfig.scheduleInstruction);
   const [sendingDraftId, setSendingDraftId] = useState<string | null>(null);
@@ -88,6 +90,7 @@ export function DraftsView({
 
   const pendingCount = drafts.filter((d) => d.status !== 'published').length;
   const scheduledCount = drafts.filter((d) => d.status === 'scheduled').length;
+  const publishedCount = drafts.filter((d) => d.status === 'published').length;
 
   async function handleDirectSend(draftId: string) {
     if (readOnly || sendingDraftId) return;
@@ -178,6 +181,18 @@ export function DraftsView({
               <span className="hidden sm:inline">
                 {publisherConfig.autonomousPostEnabled ? 'Auto Post: ON' : 'Auto Post: OFF'}
               </span>
+            </button>
+          )}
+
+          {!readOnly && publishedCount > 0 && onClearPublishedDrafts && (
+            <button
+              type="button"
+              onClick={onClearPublishedDrafts}
+              aria-label="Clear sent drafts"
+              data-testid="clear-sent-drafts-btn"
+              className="h-8 px-2.5 rounded-full border border-neutral-300 dark:border-neutral-800 text-[11px] font-medium text-neutral-600 dark:text-neutral-300 hover:bg-neutral-100 dark:hover:bg-neutral-900 whitespace-nowrap transition-colors cursor-pointer"
+            >
+              Clear sent ({publishedCount})
             </button>
           )}
 
@@ -325,6 +340,14 @@ export function DraftsView({
             const isSending = sendingDraftId === draft.id;
             const isPolishing = polishingDraftId === draft.id;
 
+            const cleanPacingReason =
+              !isPublished && draft.pacingReason
+                ? (isScheduled && draft.queueOrder
+                    ? draft.pacingReason.replace(/^#\d+\s*·\s*/, '')
+                    : draft.pacingReason
+                  ).trim()
+                : '';
+
             return (
               <div
                 key={draft.id}
@@ -342,7 +365,7 @@ export function DraftsView({
                     readOnly ? 'cursor-default' : 'cursor-pointer'
                   }`}
                 >
-                  {(isScheduled || isPublished || draft.pacingReason) && (
+                  {(isScheduled || isPublished || Boolean(cleanPacingReason)) && (
                     <div className="mb-1.5 flex flex-wrap items-center gap-2 text-[11px] font-mono">
                       {isPublished ? (
                         <span className="inline-flex items-center gap-1 text-neutral-600 dark:text-neutral-300">
@@ -358,8 +381,8 @@ export function DraftsView({
                           </span>
                         </span>
                       ) : null}
-                      {draft.pacingReason && (
-                        <span className="text-neutral-500 truncate">{draft.pacingReason}</span>
+                      {cleanPacingReason && (
+                        <span className="text-neutral-500 truncate">{cleanPacingReason}</span>
                       )}
                     </div>
                   )}

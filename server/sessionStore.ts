@@ -131,6 +131,15 @@ export function normalizePersistedAppState(raw: unknown): PersistedAppState {
             )
           ).slice(-300)
         : emptyWs.deletedPostIds,
+      deletedDraftIds: Array.isArray(rawWs.deletedDraftIds)
+        ? Array.from(
+            new Set(
+              rawWs.deletedDraftIds.filter(
+                (id): id is string => typeof id === 'string' && id.trim().length > 0
+              )
+            )
+          ).slice(-300)
+        : emptyWs.deletedDraftIds,
       updatedAt: typeof rawWs.updatedAt === 'number' ? rawWs.updatedAt : 0,
     };
   }

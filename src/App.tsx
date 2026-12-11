@@ -98,6 +98,7 @@ import {
 } from './utils/rawQueueLogic';
 import {
   mergeWorkspaceStates,
+  normalizeDraftDedupBody,
   sanitizeAdminsForRole,
   sanitizeDraftQueue,
   shouldShowTelegramSessionNotice,
@@ -124,6 +125,7 @@ const STORAGE_KEY_GROUP_MSGS = 'journalist_ai_group_msgs_v2';
 const STORAGE_KEY_INVITE_SESSION = 'journalist_ai_invite_session_v1';
 const STORAGE_KEY_PUBLISHER = 'journalist_ai_publisher_v1';
 const STORAGE_KEY_DELETED_POST_IDS = 'journalist_ai_deleted_posts_v1';
+const STORAGE_KEY_DELETED_DRAFT_IDS = 'journalist_ai_deleted_drafts_v1';
 const STORAGE_KEY_RAW_QUEUE = 'journalist_ai_raw_queue_v1';
 const DEFAULT_TARGET_CHANNEL = '@united_editor';
 const POLL_INTERVAL_MS = 20_000;
@@ -176,12 +178,27 @@ function loadInitialRawQueue(): QueuedRawPost[] {
   }
 }
 
+function loadInitialDeletedDraftIds(): string[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_DELETED_DRAFT_IDS);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed)
+      ? parsed.filter((id): id is string => typeof id === 'string' && id.trim().length > 0).slice(-300)
+      : [];
+  } catch {
+    return [];
+  }
+}
+
 function loadInitialDrafts(): DraftPost[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_DRAFTS);
     if (!raw) return INITIAL_DRAFTS;
     const parsed = JSON.parse(raw) as DraftPost[];
-    return Array.isArray(parsed) ? sanitizeDraftQueue(parsed) : INITIAL_DRAFTS;
+    return Array.isArray(parsed)
+      ? sanitizeDraftQueue(parsed, { deletedDraftIds: loadInitialDeletedDraftIds() })
+      : INITIAL_DRAFTS;
   } catch {
     return INITIAL_DRAFTS;
   }
@@ -404,11 +421,13 @@ export default function App() {
   const [telegramModalOpen, setTelegramModalOpen] = useState(false);
   const [dismissedTelegramBanner, setDismissedTelegramBanner] = useState(false);
   const [deletedPostIds, setDeletedPostIds] = useState<string[]>(loadInitialDeletedPostIds);
+  const [deletedDraftIds, setDeletedDraftIds] = useState<string[]>(loadInitialDeletedDraftIds);
 
   const feedTopRef = useRef<HTMLDivElement>(null);
   const postsRef = useRef<NewsPost[]>(posts);
   const rawQueueRef = useRef<QueuedRawPost[]>(rawQueue);
   const deletedPostIdsRef = useRef<string[]>(deletedPostIds);
+  const deletedDraftIdsRef = useRef<string[]>(deletedDraftIds);
   const draftsRef = useRef<DraftPost[]>(drafts);
   const publisherConfigRef = useRef<PublisherConfig>(publisherConfig);
   const pendingPostsRef = useRef<NewsPost[]>(pendingNewPosts);
@@ -435,6 +454,7 @@ export default function App() {
   postsRef.current = posts;
   rawQueueRef.current = rawQueue;
   deletedPostIdsRef.current = deletedPostIds;
+  deletedDraftIdsRef.current = deletedDraftIds;
   draftsRef.current = drafts;
   publisherConfigRef.current = publisherConfig;
   pendingPostsRef.current = pendingNewPosts;
@@ -474,6 +494,14 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [deletedPostIds]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY_DELETED_DRAFT_IDS, JSON.stringify(deletedDraftIds));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [deletedDraftIds]);
 
   useEffect(() => {
     try {
@@ -687,6 +715,7 @@ export default function App() {
             (remote.posts && remote.posts.length > 0) ||
             (remote.rawQueue && remote.rawQueue.length > 0) ||
             (remote.deletedPostIds && remote.deletedPostIds.length > 0) ||
+            (remote.deletedDraftIds && remote.deletedDraftIds.length > 0) ||
             (remote.drafts && remote.drafts.length > 0) ||
             remote.publisherConfig?.targetChannel ||
             (remote.groupMessages && remote.groupMessages.length > 0)
@@ -710,13 +739,14 @@ export default function App() {
               channels: channelsRef.current,
               posts: postsRef.current,
               rawQueue: rawQueueRef.current,
-              drafts,
+              drafts: draftsRef.current,
               publisherConfig: publisherConfigRef.current,
               adminGroup,
               groupMessages,
               messagesByAdmin,
               pinnedByAdmin,
               deletedPostIds: deletedPostIdsRef.current,
+              deletedDraftIds: deletedDraftIdsRef.current,
               updatedAt: lastLocalMutationAtRef.current,
             },
             remote,
@@ -747,6 +777,11 @@ export default function App() {
             deletedPostIdsRef.current = nextDeletedIds;
             setDeletedPostIds(nextDeletedIds);
           }
+          const nextDeletedDraftIds = merged.deletedDraftIds ?? [];
+          if (nextDeletedDraftIds.length > 0) {
+            deletedDraftIdsRef.current = nextDeletedDraftIds;
+            setDeletedDraftIds(nextDeletedDraftIds);
+          }
           if (
             merged.posts.length > 0 ||
             nextDeletedIds.length > 0 ||
@@ -766,8 +801,16 @@ export default function App() {
             rawQueueRef.current = nextQueue;
             setRawQueue(nextQueue);
           }
-          if (merged.drafts.length > 0) {
-            setDrafts(sanitizeDraftQueue(merged.drafts));
+          if (
+            merged.drafts.length > 0 ||
+            nextDeletedDraftIds.length > 0 ||
+            (!localIsNewer && remote.drafts !== undefined)
+          ) {
+            const cleanDrafts = sanitizeDraftQueue(merged.drafts, {
+              deletedDraftIds: nextDeletedDraftIds,
+            });
+            draftsRef.current = cleanDrafts;
+            setDrafts(cleanDrafts);
           }
           if (merged.publisherConfig) {
             setPublisherConfig(merged.publisherConfig);
@@ -820,6 +863,7 @@ export default function App() {
       channels,
       posts: posts.slice(0, 120),
       deletedPostIds,
+      deletedDraftIds,
       drafts,
       publisherConfig,
       adminGroup,
@@ -842,6 +886,7 @@ export default function App() {
         len: p.amharicText.length,
       })),
       deletedPostIds,
+      deletedDraftIds,
       drafts,
       publisherConfig,
       adminGroup,
@@ -875,6 +920,7 @@ export default function App() {
     channels,
     posts,
     deletedPostIds,
+    deletedDraftIds,
     drafts,
     publisherConfig,
     adminGroup,
@@ -1913,14 +1959,66 @@ export default function App() {
     );
   }
 
+  function findMatchingDraftId(candidate: {
+    sourcePostId?: string;
+    amharicText?: string;
+    sourceText?: string;
+  }): string | null {
+    const bodyKey = normalizeDraftDedupBody(candidate.amharicText || candidate.sourceText || '');
+    const sourceKey = normalizeDraftDedupBody(candidate.sourceText || '');
+    const existing = draftsRef.current.find((d) => {
+      if (candidate.sourcePostId && d.sourcePostId === candidate.sourcePostId) {
+        return true;
+      }
+      if (d.status === 'published') return false;
+      const existingBody = normalizeDraftDedupBody(d.amharicText || d.sourceText || '');
+      const existingSource = normalizeDraftDedupBody(d.sourceText || '');
+      if (bodyKey.length >= 24 && existingBody === bodyKey) return true;
+      if (sourceKey.length >= 24 && existingSource === sourceKey) return true;
+      return false;
+    });
+    return existing?.id ?? null;
+  }
+
+  function pushDeletedDraftsImmediately(
+    nextDrafts: DraftPost[],
+    nextDeletedDraftIds: string[],
+    updatedAt: number
+  ) {
+    if (!inviteSession?.code) return;
+    lastPushedUpdatedAtRef.current = Math.max(lastPushedUpdatedAtRef.current, updatedAt);
+    void fetch('/api/workspace/state', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-invite-code': inviteSession.code,
+      },
+      body: JSON.stringify({
+        workspace: {
+          drafts: nextDrafts,
+          deletedDraftIds: nextDeletedDraftIds,
+          updatedAt,
+        },
+      }),
+    }).catch(() => {});
+  }
+
   function handleSaveDraft(currentDraft: ComposerSessionDraft) {
     if (!canWrite) return;
+    const now = Date.now();
+    lastLocalMutationAtRef.current = now;
     const fallbackHandle =
       ownerProfile.username || (ownerProfile.phone ? ownerProfile.phone : '@telegram');
     const rawHandle = currentDraft.sourceHandle.trim() || fallbackHandle;
     const normalizedHandle = rawHandle.startsWith('@') ? rawHandle : `@${rawHandle}`;
+    const matchedId =
+      currentDraft.editingDraftId ??
+      findMatchingDraftId({
+        amharicText: currentDraft.amharicText,
+        sourceText: currentDraft.sourceText,
+      });
     const draftToSave: DraftPost = {
-      id: currentDraft.editingDraftId ?? `draft-${Date.now()}`,
+      id: matchedId ?? `draft-${now}`,
       sourceText: currentDraft.sourceText.trim(),
       englishText: currentDraft.englishText?.trim() || undefined,
       isEnglishSource: currentDraft.isEnglishSource,
@@ -1928,11 +2026,15 @@ export default function App() {
       sourceName: currentDraft.sourceName.trim() || ownerProfile.name || 'Telegram User',
       sourceHandle: normalizedHandle,
       mediaItems: currentDraft.mediaItems,
-      updatedAt: Date.now(),
+      updatedAt: now,
       timestampLabel: 'now',
     };
 
-    setDrafts((prev) => upsertDraft(prev, draftToSave));
+    const nextDrafts = sanitizeDraftQueue(upsertDraft(draftsRef.current, draftToSave), {
+      deletedDraftIds: deletedDraftIdsRef.current,
+    });
+    draftsRef.current = nextDrafts;
+    setDrafts(nextDrafts);
     setComposerDraft(EMPTY_COMPOSER_DRAFT);
     setComposeOpen(false);
     setActiveTab('drafts');
@@ -1957,7 +2059,7 @@ export default function App() {
 
     setPosts((prev) => [newPost, ...prev]);
     if (currentDraft.editingDraftId) {
-      setDrafts((prev) => removeDraft(prev, currentDraft.editingDraftId!));
+      handleDeleteDraft(currentDraft.editingDraftId);
     }
     setComposerDraft(EMPTY_COMPOSER_DRAFT);
     setComposeOpen(false);
@@ -1985,10 +2087,43 @@ export default function App() {
 
   function handleDeleteDraft(draftId: string) {
     if (!canWrite) return;
-    setDrafts((prev) => removeDraft(prev, draftId));
+    const now = Date.now();
+    lastLocalMutationAtRef.current = now;
+    const nextDeletedDraftIds = Array.from(
+      new Set([...deletedDraftIdsRef.current, draftId])
+    ).slice(-300);
+    const nextDrafts = removeDraft(draftsRef.current, draftId);
+    deletedDraftIdsRef.current = nextDeletedDraftIds;
+    draftsRef.current = nextDrafts;
+    setDeletedDraftIds(nextDeletedDraftIds);
+    setDrafts(nextDrafts);
     if (composerDraft.editingDraftId === draftId) {
       setComposerDraft(EMPTY_COMPOSER_DRAFT);
     }
+    pushDeletedDraftsImmediately(nextDrafts, nextDeletedDraftIds, now);
+  }
+
+  function handleClearPublishedDrafts() {
+    if (!canWrite) return;
+    const publishedIds = draftsRef.current
+      .filter((d) => d.status === 'published')
+      .map((d) => d.id);
+    if (publishedIds.length === 0) return;
+    const now = Date.now();
+    lastLocalMutationAtRef.current = now;
+    const publishedSet = new Set(publishedIds);
+    const nextDeletedDraftIds = Array.from(
+      new Set([...deletedDraftIdsRef.current, ...publishedIds])
+    ).slice(-300);
+    const nextDrafts = draftsRef.current.filter((d) => !publishedSet.has(d.id));
+    deletedDraftIdsRef.current = nextDeletedDraftIds;
+    draftsRef.current = nextDrafts;
+    setDeletedDraftIds(nextDeletedDraftIds);
+    setDrafts(nextDrafts);
+    if (composerDraft.editingDraftId && publishedSet.has(composerDraft.editingDraftId)) {
+      setComposerDraft(EMPTY_COMPOSER_DRAFT);
+    }
+    pushDeletedDraftsImmediately(nextDrafts, nextDeletedDraftIds, now);
   }
 
   function handleStartNewDraft() {
@@ -2084,18 +2219,22 @@ export default function App() {
         }
       }
       if (params.draftId) {
-        setDrafts((prev) =>
-          prev.map((d) =>
-            d.id === params.draftId
-              ? {
-                  ...d,
-                  status: 'published',
-                  publishedAt: sentAt,
-                  telegramMessageId: data.messageId ?? null,
-                }
-              : d
-          )
+        lastLocalMutationAtRef.current = sentAt;
+        const nextDrafts = draftsRef.current.map((d) =>
+          d.id === params.draftId
+            ? {
+                ...d,
+                status: 'published' as const,
+                publishedAt: sentAt,
+                scheduledFor: null,
+                queueOrder: undefined,
+                pacingReason: undefined,
+                telegramMessageId: data.messageId ?? null,
+              }
+            : d
         );
+        draftsRef.current = nextDrafts;
+        setDrafts(nextDrafts);
       }
       return {
         ok: true,
@@ -2124,6 +2263,7 @@ export default function App() {
 
   function handleApplyScheduleInstruction(instruction: string): { summary: string } {
     if (!canWrite) return { summary: 'Read-only permission active.' };
+    lastLocalMutationAtRef.current = Date.now();
     const parsed = parseScheduleInstruction(
       instruction,
       publisherConfigRef.current.defaultGapMinutes
@@ -2135,7 +2275,11 @@ export default function App() {
       lastPublishedAt: publisherConfigRef.current.lastPublishedAt,
       defaultGapMinutes: parsed.gapMinutes,
     });
-    setDrafts(scheduled.drafts);
+    const cleanDrafts = sanitizeDraftQueue(scheduled.drafts, {
+      deletedDraftIds: deletedDraftIdsRef.current,
+    });
+    draftsRef.current = cleanDrafts;
+    setDrafts(cleanDrafts);
     setPublisherConfig((prev) => ({
       ...prev,
       scheduleInstruction: instruction.trim() || prev.scheduleInstruction,
@@ -2146,6 +2290,7 @@ export default function App() {
 
   function handleScheduleSingleDraft(draftId: string) {
     if (!canWrite) return;
+    lastLocalMutationAtRef.current = Date.now();
     const cfg = publisherConfigRef.current;
     const updatedDrafts = draftsRef.current.map((d) =>
       d.id === draftId && d.status === 'published'
@@ -2159,7 +2304,11 @@ export default function App() {
       lastPublishedAt: cfg.lastPublishedAt,
       defaultGapMinutes: cfg.defaultGapMinutes,
     });
-    setDrafts(scheduled.drafts);
+    const cleanDrafts = sanitizeDraftQueue(scheduled.drafts, {
+      deletedDraftIds: deletedDraftIdsRef.current,
+    });
+    draftsRef.current = cleanDrafts;
+    setDrafts(cleanDrafts);
   }
 
   async function handleVerifyTargetChannel(
@@ -2294,7 +2443,7 @@ export default function App() {
           setDeletedPostIds(cleaned.deletedPostIds);
         }
         if (currentDraft.editingDraftId) {
-          setDrafts((prev) => removeDraft(prev, currentDraft.editingDraftId!));
+          handleDeleteDraft(currentDraft.editingDraftId);
         }
         setComposerDraft(EMPTY_COMPOSER_DRAFT);
         setComposeOpen(false);
@@ -2306,21 +2455,31 @@ export default function App() {
 
       const fallbackHandle =
         ownerProfile.username || (ownerProfile.phone ? ownerProfile.phone : '@telegram');
+      const now = Date.now();
+      lastLocalMutationAtRef.current = now;
+      const matchedId =
+        currentDraft.editingDraftId ??
+        findMatchingDraftId({
+          amharicText: data.amharicText || bodyText,
+          sourceText: currentDraft.sourceText,
+        });
       const nextDraft: DraftPost = {
-        id: currentDraft.editingDraftId ?? `draft-${Date.now()}`,
+        id: matchedId ?? `draft-${now}`,
         sourceText: currentDraft.sourceText.trim(),
         amharicText: (data.amharicText || bodyText).trim(),
         sourceName: currentDraft.sourceName.trim() || ownerProfile.name || 'Telegram User',
         sourceHandle: currentDraft.sourceHandle.trim() || fallbackHandle,
         mediaItems: currentDraft.mediaItems,
-        updatedAt: Date.now(),
+        updatedAt: now,
         timestampLabel: 'now',
         status: data.tool === 'schedule_draft' ? 'scheduled' : 'draft',
         scheduledFor: data.tool === 'schedule_draft' ? (data.scheduledFor ?? null) : null,
         pacingReason: data.reason,
       };
       if (data.tool === 'schedule_draft') {
-        const merged = upsertDraft(draftsRef.current, nextDraft);
+        const merged = sanitizeDraftQueue(upsertDraft(draftsRef.current, nextDraft), {
+          deletedDraftIds: deletedDraftIdsRef.current,
+        });
         const scheduled = computeLogicalDraftSchedule({
           drafts: merged,
           posts: postsRef.current,
@@ -2328,9 +2487,14 @@ export default function App() {
           lastPublishedAt: cfg.lastPublishedAt,
           defaultGapMinutes: cfg.defaultGapMinutes,
         });
+        draftsRef.current = scheduled.drafts;
         setDrafts(scheduled.drafts);
       } else {
-        setDrafts((prev) => upsertDraft(prev, nextDraft));
+        const nextList = sanitizeDraftQueue(upsertDraft(draftsRef.current, nextDraft), {
+          deletedDraftIds: deletedDraftIdsRef.current,
+        });
+        draftsRef.current = nextList;
+        setDrafts(nextList);
       }
       return {
         ok: true,
@@ -2347,25 +2511,35 @@ export default function App() {
 
   function handleSendPostToDraft(post: NewsPost) {
     if (!canWrite) return;
-    const existing = draftsRef.current.find((d) => d.sourcePostId === post.id);
-    if (existing) {
+    const existingId = findMatchingDraftId({
+      sourcePostId: post.id,
+      amharicText: post.amharicText,
+      sourceText: post.originalText,
+    });
+    if (existingId) {
       setActiveTab('drafts');
       return;
     }
+    const now = Date.now();
+    lastLocalMutationAtRef.current = now;
     const nextDraft: DraftPost = {
-      id: `draft-${Date.now()}`,
+      id: `draft-${now}`,
       sourceText: post.originalText,
       amharicText: post.amharicText,
       sourceName: post.sourceName,
       sourceHandle: post.sourceHandle,
       mediaItems: post.mediaItems ?? [],
-      updatedAt: Date.now(),
+      updatedAt: now,
       timestampLabel: 'now',
       status: 'draft',
       sourcePostId: post.id,
       sourceViewsCount: post.viewsCount,
     };
-    setDrafts((prev) => upsertDraft(prev, nextDraft));
+    const nextList = sanitizeDraftQueue(upsertDraft(draftsRef.current, nextDraft), {
+      deletedDraftIds: deletedDraftIdsRef.current,
+    });
+    draftsRef.current = nextList;
+    setDrafts(nextList);
     setActiveTab('drafts');
   }
 
@@ -2604,19 +2778,23 @@ export default function App() {
           setDeletedPostIds(cleaned.deletedPostIds);
         }
         if (currentDraft.editingDraftId) {
-          setDrafts((prev) =>
-            prev.map((d) =>
-              d.id === currentDraft.editingDraftId
-                ? {
-                    ...d,
-                    amharicText: data.polishedText ?? d.amharicText,
-                    status: 'published',
-                    publishedAt: sentAt,
-                    telegramMessageId: data.messageId ?? null,
-                  }
-                : d
-            )
+          lastLocalMutationAtRef.current = sentAt;
+          const nextDrafts = draftsRef.current.map((d) =>
+            d.id === currentDraft.editingDraftId
+              ? {
+                  ...d,
+                  amharicText: data.polishedText ?? d.amharicText,
+                  status: 'published' as const,
+                  publishedAt: sentAt,
+                  scheduledFor: null,
+                  queueOrder: undefined,
+                  pacingReason: undefined,
+                  telegramMessageId: data.messageId ?? null,
+                }
+              : d
           );
+          draftsRef.current = nextDrafts;
+          setDrafts(nextDrafts);
         }
         setComposerDraft(EMPTY_COMPOSER_DRAFT);
         setComposeOpen(false);
@@ -3694,6 +3872,7 @@ export default function App() {
               onScheduleSingleDraft={handleScheduleSingleDraft}
               onToggleAutonomousPost={handleToggleAutonomousPost}
               onOpenChannelSetup={() => handleSelectTab('sources')}
+              onClearPublishedDrafts={handleClearPublishedDrafts}
             />
           ) : activeTab === 'explore' ? (
             <ExploreView

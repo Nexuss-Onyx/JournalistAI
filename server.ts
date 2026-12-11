@@ -28,6 +28,7 @@ import type {
 import {
   createEmptyWorkspaceState,
   mergeWorkspaceStates,
+  normalizeDraftDedupBody,
   sanitizeAdminsForRole,
   sanitizeDraftQueue,
   type SharedWorkspaceState,
@@ -860,7 +861,9 @@ const registeredInvites = new Map<string, TelegramUserProfile>();
 let invitesInitialized = false;
 let sharedWorkspaceState: SharedWorkspaceState = sharedSessionStore.loadSync().workspace;
 sharedWorkspaceState.posts = sharedWorkspaceState.posts.filter((p) => !p.publishedToChannelAt);
-sharedWorkspaceState.drafts = sanitizeDraftQueue(sharedWorkspaceState.drafts);
+sharedWorkspaceState.drafts = sanitizeDraftQueue(sharedWorkspaceState.drafts, {
+  deletedDraftIds: sharedWorkspaceState.deletedDraftIds,
+});
 sharedWorkspaceState.rawQueue = sanitizeRawQueue(sharedWorkspaceState.rawQueue ?? [], {
   deletedPostIds: sharedWorkspaceState.deletedPostIds,
   existingPostIds: sharedWorkspaceState.posts.map((p) => p.id),
@@ -1270,6 +1273,9 @@ async function processDueScheduledDraftsOnServer(): Promise<number> {
                 amharicText: finalText,
                 status: 'published',
                 publishedAt: sentAt,
+                scheduledFor: null,
+                queueOrder: undefined,
+                pacingReason: undefined,
                 telegramMessageId: result.messageId ?? null,
               }
             : d
@@ -1533,7 +1539,9 @@ app.get('/api/workspace/state', async (req, res) => {
         deletedPostIds: sharedWorkspaceState.deletedPostIds,
         existingPostIds: sharedWorkspaceState.posts.map((p) => p.id),
       }),
-      drafts: sanitizeDraftQueue(sharedWorkspaceState.drafts),
+      drafts: sanitizeDraftQueue(sharedWorkspaceState.drafts, {
+        deletedDraftIds: sharedWorkspaceState.deletedDraftIds,
+      }),
       admins: sanitizeAdminsForRole(sharedWorkspaceState.admins, caller.role),
     },
   });
@@ -4091,20 +4099,22 @@ app.post('/api/ai/agent', async (req, res) => {
 
   const alreadyPolished = Boolean(req.body?.alreadyPolished);
 
-  const normalizeDraftCompare = (value: string) =>
-    value
-      .replace(/(?:\n\s*@[a-zA-Z0-9_]{3,64})+\s*$/g, '')
-      .trim()
-      .replace(/\s+/g, ' ')
-      .toLowerCase();
-  const incomingDraftKey = normalizeDraftCompare(amharicText || sourceText);
-  const existingDuplicateDraft = sharedWorkspaceState.drafts.find(
-    (d) =>
-      (excludeIds.length > 0 && d.sourcePostId && excludeIds.includes(d.sourcePostId)) ||
-      (d.status !== 'published' &&
-        incomingDraftKey.length >= 24 &&
-        normalizeDraftCompare(d.amharicText || d.sourceText || '') === incomingDraftKey)
-  );
+  const incomingDraftKey = normalizeDraftDedupBody(amharicText || sourceText);
+  const incomingSourceKey = normalizeDraftDedupBody(sourceText || '');
+  const existingDuplicateDraft = sharedWorkspaceState.drafts.find((d) => {
+    if (excludeIds.length > 0 && d.sourcePostId && excludeIds.includes(d.sourcePostId)) {
+      return true;
+    }
+    const existingBodyKey = normalizeDraftDedupBody(d.amharicText || d.sourceText || '');
+    const existingSourceKey = normalizeDraftDedupBody(d.sourceText || '');
+    if (incomingDraftKey.length >= 24 && existingBodyKey === incomingDraftKey) {
+      return true;
+    }
+    if (incomingSourceKey.length >= 24 && existingSourceKey === incomingSourceKey) {
+      return true;
+    }
+    return false;
+  });
   if (existingDuplicateDraft) {
     res.json({
       ok: true,
@@ -4112,7 +4122,10 @@ app.post('/api/ai/agent', async (req, res) => {
       tool: 'rejected_duplicate',
       verdict: 'reject_duplicate',
       published: false,
-      reason: 'Duplicate post already in Drafts queue.',
+      reason:
+        existingDuplicateDraft.status === 'published'
+          ? 'Story already published from Drafts.'
+          : 'Duplicate post already in Drafts queue.',
       aiWarning: pool.getStatus(),
     });
     return;

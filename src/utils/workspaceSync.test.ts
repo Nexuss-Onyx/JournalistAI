@@ -494,3 +494,95 @@ test('sanitizeDraftQueue drops duplicate-rejection cards and deduplicates pendin
   );
 });
 
+test('mergeWorkspaceStates honors deletedDraftIds tombstones so deleted drafts never resurrect', () => {
+  const base = createEmptyWorkspaceState();
+  const sampleDraft: DraftPost = {
+    id: 'draft-del-1',
+    sourceText: 'Joel Glazer spent $68M on Palm Beach mansion.',
+    amharicText: 'ጆኤል ግሌዘር 68 ሚሊዮን ዶላር አውጥቷል።',
+    sourceName: 'MUFC Source',
+    sourceHandle: '@tg_mufc',
+    mediaItems: [],
+    updatedAt: 1_700_000_000_000,
+    timestampLabel: '2m',
+    status: 'scheduled',
+    queueOrder: 1,
+    scheduledFor: 1_700_000_100_000,
+  };
+
+  const mergedAfterDelete = mergeWorkspaceStates(
+    {
+      ...base,
+      drafts: [],
+      deletedDraftIds: ['draft-del-1'],
+      updatedAt: 2000,
+    },
+    {
+      drafts: [sampleDraft],
+      updatedAt: 1500,
+    },
+    { preferIncomingCollections: false }
+  );
+
+  assert.deepEqual(mergedAfterDelete.drafts, []);
+  assert.deepEqual(mergedAfterDelete.deletedDraftIds, ['draft-del-1']);
+
+  const mergedWithIncomingPrefer = mergeWorkspaceStates(
+    {
+      ...base,
+      drafts: [sampleDraft],
+      updatedAt: 1000,
+    },
+    {
+      drafts: [],
+      deletedDraftIds: ['draft-del-1'],
+      updatedAt: 2500,
+    },
+    { preferIncomingCollections: true }
+  );
+
+  assert.deepEqual(mergedWithIncomingPrefer.drafts, []);
+  assert.deepEqual(mergedWithIncomingPrefer.deletedDraftIds, ['draft-del-1']);
+});
+
+test('sanitizeDraftQueue drops pending drafts that duplicate already-published drafts or differ only by emojis/handles', () => {
+  const makeDraft = (overrides: Partial<DraftPost>): DraftPost => ({
+    id: 'd-default',
+    sourceText: 'Sam Luckhurst: Manchester United returned to Carrington at 2am.',
+    amharicText: '🌘 | ሳም ላክኸርስት፣ ዘ ሰን፦ ማንቸስተር ዩናይትድ ትላንት ሌሊት ወደ ካሪንግተን ተመለሰ።',
+    sourceName: 'MUFC',
+    sourceHandle: '@tg_mufc',
+    mediaItems: [],
+    updatedAt: 1_700_000_000_000,
+    timestampLabel: '1m',
+    ...overrides,
+  });
+
+  const clean = sanitizeDraftQueue([
+    makeDraft({
+      id: 'draft-pending-copy',
+      status: 'scheduled',
+      amharicText:
+        '🌖 | ሳም ላክኸርስት፣ ዘ ሰን፦ ማንቸስተር ዩናይትድ ትላንት ሌሊት ወደ ካሪንግተን ተመለሰ። @tg_mufc',
+    }),
+    makeDraft({
+      id: 'draft-pending-second-copy',
+      status: 'draft',
+      sourceText: 'Different english text entirely for checking body dedup',
+      amharicText:
+        '🌘 | ሳም ላክኸርስት፣ ዘ ሰን፦ ማንቸስተር ዩናይትድ ትላንት ሌሊት ወደ ካሪንግተን ተመለሰ። 😭',
+    }),
+    makeDraft({
+      id: 'draft-sent',
+      status: 'published',
+      publishedAt: 1_700_000_050_000,
+    }),
+  ]);
+
+  assert.deepEqual(
+    clean.map((d) => d.id),
+    ['draft-sent']
+  );
+});
+
+

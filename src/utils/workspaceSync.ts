@@ -26,6 +26,7 @@ export interface SharedWorkspaceState {
   messagesByAdmin: Record<string, DirectMessage[]>;
   pinnedByAdmin: Record<string, PinnedMessageInfo | null>;
   deletedPostIds?: string[];
+  deletedDraftIds?: string[];
   aiOperationsPaused?: {
     paused: boolean;
     reason: 'manual' | 'rate_limit' | null;
@@ -48,6 +49,7 @@ export function createEmptyWorkspaceState(): SharedWorkspaceState {
     messagesByAdmin: {},
     pinnedByAdmin: {},
     deletedPostIds: [],
+    deletedDraftIds: [],
     updatedAt: 0,
   };
 }
@@ -165,43 +167,77 @@ function mergePostsById(primary: NewsPost[], secondary: NewsPost[]): NewsPost[] 
 const REJECTED_DUPLICATE_REASON_RE =
   /^(?:Exact same post already recorded\b|Duplicate (?:post|story|of)\b|Redundant(?:\s+(?:duplicate|source))?\b|Rejected as redundant)/i;
 
-function normalizeDraftDedupBody(text: string): string {
-  return text
-    .replace(/(?:\n\s*@[a-zA-Z0-9_]{3,64})+\s*$/g, '')
-    .trim()
+export function normalizeDraftDedupBody(text: string): string {
+  return (text || '')
+    .replace(/(?:\s*@[a-zA-Z0-9_]{3,64})+\s*$/g, '')
+    .replace(/^[🌖🌗🌘🌑🌒🌓🌔🌕ℹ️✅⚠️🚨🔥]+\s*\|\s*/u, '')
+    .replace(/[\u{1F300}-\u{1FAFF}\u2600-\u27BF\uFE0F]/gu, ' ')
     .replace(/\s+/g, ' ')
+    .trim()
     .toLowerCase();
 }
 
 /**
- * Removes any draft accidentally queued with a redundancy-rejection reason and
- * deduplicates duplicate pending drafts sharing the same sourcePostId or body.
+ * Removes deleted drafts, redundancy-rejection cards, and duplicate drafts sharing
+ * the same sourcePostId, normalized body, or sourceText (including pending duplicates
+ * of already-published drafts).
  */
-export function sanitizeDraftQueue(drafts: DraftPost[]): DraftPost[] {
+export function sanitizeDraftQueue(
+  drafts: DraftPost[],
+  options: { deletedDraftIds?: string[] } = {}
+): DraftPost[] {
   if (!Array.isArray(drafts) || drafts.length === 0) return [];
+  const deletedSet = new Set(
+    (options.deletedDraftIds ?? []).filter(
+      (id): id is string => typeof id === 'string' && id.trim().length > 0
+    )
+  );
+  const publishedSourceIds = new Set<string>();
+  const publishedBodyKeys = new Set<string>();
+
+  for (const draft of drafts) {
+    if (!draft || typeof draft.id !== 'string' || deletedSet.has(draft.id)) continue;
+    if (draft.status === 'published') {
+      if (draft.sourcePostId) publishedSourceIds.add(draft.sourcePostId);
+      const pubBody = normalizeDraftDedupBody(draft.amharicText || draft.sourceText || '');
+      if (pubBody.length >= 24) publishedBodyKeys.add(pubBody);
+    }
+  }
+
   const seenIds = new Set<string>();
   const seenSourcePostIds = new Set<string>();
   const seenPendingBodies = new Set<string>();
   const clean: DraftPost[] = [];
 
   for (const draft of drafts) {
-    if (!draft || typeof draft.id !== 'string' || seenIds.has(draft.id)) continue;
+    if (!draft || typeof draft.id !== 'string' || deletedSet.has(draft.id) || seenIds.has(draft.id)) {
+      continue;
+    }
     if (
       typeof draft.pacingReason === 'string' &&
       REJECTED_DUPLICATE_REASON_RE.test(draft.pacingReason.trim())
     ) {
       continue;
     }
-    if (draft.sourcePostId) {
-      if (seenSourcePostIds.has(draft.sourcePostId)) continue;
-      seenSourcePostIds.add(draft.sourcePostId);
-    }
     if (draft.status !== 'published') {
+      if (draft.sourcePostId && publishedSourceIds.has(draft.sourcePostId)) {
+        continue;
+      }
       const bodyKey = normalizeDraftDedupBody(draft.amharicText || draft.sourceText || '');
+      if (bodyKey.length >= 24 && publishedBodyKeys.has(bodyKey)) {
+        continue;
+      }
+      if (draft.sourcePostId) {
+        if (seenSourcePostIds.has(draft.sourcePostId)) continue;
+        seenSourcePostIds.add(draft.sourcePostId);
+      }
       if (bodyKey.length >= 24) {
         if (seenPendingBodies.has(bodyKey)) continue;
         seenPendingBodies.add(bodyKey);
       }
+    } else if (draft.sourcePostId) {
+      if (seenSourcePostIds.has(draft.sourcePostId)) continue;
+      seenSourcePostIds.add(draft.sourcePostId);
     }
     seenIds.add(draft.id);
     clean.push(draft);
@@ -250,6 +286,13 @@ export function mergeWorkspaceStates(
   ).slice(-300);
   const deletedPostSet = new Set(nextDeletedPostIds);
 
+  const nextDeletedDraftIds = Array.from(
+    new Set([
+      ...(Array.isArray(base.deletedDraftIds) ? base.deletedDraftIds : []),
+      ...(Array.isArray(incoming.deletedDraftIds) ? incoming.deletedDraftIds : []),
+    ].filter((id): id is string => typeof id === 'string' && id.trim().length > 0))
+  ).slice(-300);
+
   const nextPosts = (Array.isArray(incoming.posts)
     ? preferIncoming
       ? mergePostsById(incoming.posts, base.posts)
@@ -265,9 +308,11 @@ export function mergeWorkspaceStates(
   const rawNextDrafts = Array.isArray(incoming.drafts)
     ? preferIncoming
       ? incoming.drafts
-      : mergeById(incoming.drafts, base.drafts)
+      : mergeById(base.drafts, incoming.drafts)
     : base.drafts;
-  const nextDrafts = sanitizeDraftQueue(rawNextDrafts);
+  const nextDrafts = sanitizeDraftQueue(rawNextDrafts, {
+    deletedDraftIds: nextDeletedDraftIds,
+  });
 
   const rawNextQueue = Array.isArray(incoming.rawQueue)
     ? preferIncoming
@@ -337,6 +382,7 @@ export function mergeWorkspaceStates(
     messagesByAdmin: nextMessagesByAdmin,
     pinnedByAdmin: nextPinnedByAdmin,
     deletedPostIds: nextDeletedPostIds,
+    deletedDraftIds: nextDeletedDraftIds,
     ...(nextAiPause !== undefined ? { aiOperationsPaused: nextAiPause } : {}),
     updatedAt: Math.max(base.updatedAt, incoming.updatedAt ?? Date.now()),
   };
