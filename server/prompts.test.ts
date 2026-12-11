@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   applyBottomWatermark,
   buildAdjustmentSystemInstruction,
+  buildAgiAdminSystemInstruction,
   buildCoherenceAuditorSystemInstruction,
   buildConsistencyVerdictSystemInstruction,
   buildFinalJournalistSystemInstruction,
@@ -11,6 +12,7 @@ import {
   computeLengthGuidance,
   createBoundedTranslationCache,
   isPureAdOrEmptyPost,
+  loadAgiAdminPrompts,
   loadCoherenceAuditorPrompts,
   loadConsistencyVerdictPrompts,
   loadEditorialPrompts,
@@ -86,6 +88,22 @@ test('loadCoherenceAuditorPrompts loads coherence auditor system prompt and skil
   assert.ok(combined.includes(prompts.systemPrompt));
   assert.ok(combined.includes(prompts.skillGuide));
   assert.match(combined, /Preserve Telegram Formatting Mode/);
+});
+
+test('loadAgiAdminPrompts loads Ander Herrera 21 autonomous admin prompt and temporal/daypart skills', () => {
+  const prompts = loadAgiAdminPrompts(true);
+  assert.match(prompts.systemPrompt, /𝙰𝚗𝚍𝚎𝚛 𝙷𝚎𝚛𝚎𝚛𝚊 ➋➊/);
+  assert.match(prompts.systemPrompt, /Africa\/Addis_Ababa/);
+  assert.match(prompts.systemPrompt, /7-day/i);
+  assert.match(prompts.skillGuide, /post_now/);
+  assert.match(prompts.skillGuide, /schedule_slot/);
+  assert.match(prompts.skillGuide, /hold_for_window/);
+  assert.match(prompts.skillGuide, /skip_reject/);
+
+  const combined = buildAgiAdminSystemInstruction('@united_editor');
+  assert.ok(combined.includes(prompts.systemPrompt));
+  assert.ok(combined.includes(prompts.skillGuide));
+  assert.match(combined, /@united_editor/);
 });
 
 test('applyBottomWatermark strips foreign footer handles and appends clean double @united_editor watermark', () => {

@@ -21,6 +21,7 @@ import {
   parseMultipleTelegramChannelInputs,
   type ParsedChannelBatchItem,
 } from '../utils/feedLogic';
+import { AGI_ADMIN_TITLE } from '../utils/publishingLogic';
 import { computeInitialChannelBaseline } from '../utils/telegramPollParser';
 import { ChannelAvatar } from './BrandMark';
 
@@ -524,8 +525,8 @@ export function ChannelsView({
             </p>
             <p className="text-[11px] text-neutral-500 mt-0.5 leading-snug">
               {publisherConfig.autonomousPostEnabled
-                ? 'On — AI agent can post directly to the destination channel.'
-                : 'Off — AI agent keeps channel posts in Drafts for review or scheduled pacing.'}
+                ? `On — ${AGI_ADMIN_TITLE} posts breaking news live and paces slots across working hours to Midnight EAT.`
+                : `Off — ${AGI_ADMIN_TITLE} organizes & schedules drafts by daypart without sending live automatically.`}
             </p>
           </div>
           <button

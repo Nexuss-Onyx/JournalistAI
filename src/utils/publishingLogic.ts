@@ -3,6 +3,37 @@ import type { DraftPost, NewsPost, PublisherConfig } from '../types.js';
 export const DEFAULT_SCHEDULE_INSTRUCTION =
   'Pace drafts every 2 hours in logical order and prioritize stories meeting average views';
 
+export const AGI_ADMIN_TITLE = '𝙰𝚗𝚍𝚎𝚛 𝙷𝚎𝚛𝚎𝚛𝚊 ➋➊';
+export const DEFAULT_WORKING_TIMEZONE = 'Africa/Addis_Ababa';
+export const DEFAULT_WORKING_START_HOUR = 7; // 07:00 EAT (Morning 1:00 Ethiopian clock)
+export const DEFAULT_WORKING_END_HOUR = 24; // 00:00 Midnight EAT
+
+export function getEffectiveWorkingHours(config?: Partial<PublisherConfig>): {
+  startHour: number;
+  endHour: number;
+  timezone: string;
+} {
+  const rawStart = config?.workingHoursStartHour;
+  const startHour =
+    typeof rawStart === 'number' && Number.isFinite(rawStart) && rawStart >= 0 && rawStart <= 23
+      ? Math.floor(rawStart)
+      : DEFAULT_WORKING_START_HOUR;
+  const rawEnd = config?.workingHoursEndHour;
+  const endHour =
+    typeof rawEnd === 'number' && Number.isFinite(rawEnd) && rawEnd >= 1 && rawEnd <= 24
+      ? Math.floor(rawEnd)
+      : DEFAULT_WORKING_END_HOUR;
+  const timezone =
+    typeof config?.workingTimezone === 'string' && config.workingTimezone.trim()
+      ? config.workingTimezone.trim()
+      : DEFAULT_WORKING_TIMEZONE;
+  return {
+    startHour,
+    endHour: endHour > startHour ? endHour : 24,
+    timezone,
+  };
+}
+
 export function createDefaultPublisherConfig(
   defaultTargetChannel = ''
 ): PublisherConfig {

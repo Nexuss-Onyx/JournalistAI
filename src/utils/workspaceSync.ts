@@ -1,5 +1,6 @@
 import type {
   AdminGroupConfig,
+  AgiWorkspaceState,
   DirectMessage,
   DraftPost,
   GroupMessage,
@@ -33,6 +34,7 @@ export interface SharedWorkspaceState {
     pausedAt: number | null;
     message?: string | null;
   };
+  agiState?: AgiWorkspaceState;
   updatedAt: number;
 }
 
@@ -370,6 +372,11 @@ export function mergeWorkspaceStates(
       ? incoming.aiOperationsPaused
       : base.aiOperationsPaused;
 
+  const nextAgiState =
+    incoming.agiState !== undefined
+      ? incoming.agiState
+      : base.agiState;
+
   return {
     admins: nextAdmins,
     channels: nextChannels,
@@ -384,6 +391,7 @@ export function mergeWorkspaceStates(
     deletedPostIds: nextDeletedPostIds,
     deletedDraftIds: nextDeletedDraftIds,
     ...(nextAiPause !== undefined ? { aiOperationsPaused: nextAiPause } : {}),
+    ...(nextAgiState !== undefined ? { agiState: nextAgiState } : {}),
     updatedAt: Math.max(base.updatedAt, incoming.updatedAt ?? Date.now()),
   };
 }

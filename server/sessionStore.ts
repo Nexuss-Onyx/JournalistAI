@@ -140,6 +140,9 @@ export function normalizePersistedAppState(raw: unknown): PersistedAppState {
             )
           ).slice(-300)
         : emptyWs.deletedDraftIds,
+      ...(rawWs.agiState && typeof rawWs.agiState === 'object'
+        ? { agiState: rawWs.agiState }
+        : {}),
       updatedAt: typeof rawWs.updatedAt === 'number' ? rawWs.updatedAt : 0,
     };
   }

@@ -26,6 +26,11 @@ export interface LoadedCoherenceAuditorPrompts {
   skillGuide: string;
 }
 
+export interface LoadedAgiAdminPrompts {
+  systemPrompt: string;
+  skillGuide: string;
+}
+
 const FALLBACK_SYSTEM_PROMPT =
   'You are a strict bilingual Ethiopian sports translator-journalist. First reject pure ads or empty noise and strip unrelated bottom sponsor lines. Stage 1: translate completely and line by line into natural native football English (resolving all names and idioms accurately in English first). Stage 2: translate ONLY from that clean English into very natural, everyday conversational Ethiopian Amharic—casual simple singular he/she verbs (e.g. ቢያደርገውም / ብታደርገውም, ጽፏል, አለ), NEVER stiff honorific plurals like ቢያደርጉትም—preserving exact meaning, line breaks, and direct 1st/2nd person inside quotes. Always put spaces between first and last names (e.g. ማውሪሲዮ ፖቼቲኖ, ፋብሪዝዮ ሮማኖ, ሳሙኤል ላክኸርስት), never chop or stutter words, and output pure Ethiopic script with zero foreign glyphs.';
 
@@ -50,10 +55,17 @@ const FALLBACK_COHERENCE_AUDITOR_SYSTEM =
 const FALLBACK_COHERENCE_AUDITOR_SKILL =
   'Fix ማንኩኒያኖቹ -> ማንቹሪያኖቹ, አብሮ-ባለቤት -> ተባባሪ ባለቤት, eliminate እነሆ, replace የተከላካዮች አራትዮሽ -> አራቱ ተከላካዮች and በክፉ ሁኔታ -> በአስከፊ ሁኔታ, replace እብድ ካምባክ -> አስገራሚ ካምባክ, untangle vague calques cleanly, give lifeless posts natural expression with 1-2 fitting emojis, collapse doubled ◍◍ bullets, and ensure top hashtags are strictly source-based.';
 
+const FALLBACK_AGI_ADMIN_SYSTEM =
+  'You are 𝙰𝚗𝚍𝚎𝚛 𝙷𝚎𝚛𝚎𝚛𝚊 ➋➊, a hired autonomous AGI football journalist & peer Telegram channel admin (NOT an assistant). Always first audit the runtime environment, exact current date/time in East Africa Time (Africa/Addis_Ababa), timestamps/ages of every candidate post, what has already posted today, and the entire rolling 7-day news memory to enforce zero duplication. Then decide autonomously what breaking news posts immediately now (post_now), what fits morning/lunch/afternoon/tonight daypart slots (schedule_slot), what holds cleanly outside midnight-to-opening working hours (hold_for_window), and what duplicates or stale items must be skipped (skip_reject).';
+
+const FALLBACK_AGI_ADMIN_SKILL =
+  'Temporal ground first (EAT UTC+3 date/hour + post age). Check full 7-day storyMemories for zero duplicates. Breaking/official/lineup/full-time -> post_now in active hours. Lunch (11:30-14:30) -> features/transfers/analysis; Tonight (18:00-23:59) -> prime quotes/match/blockbusters; Midnight-opening -> hold non-urgent items for next opening slot.';
+
 let cachedPrompts: LoadedEditorialPrompts | null = null;
 let cachedFinalJournalistPrompts: LoadedFinalJournalistPrompts | null = null;
 let cachedConsistencyVerdictPrompts: LoadedConsistencyVerdictPrompts | null = null;
 let cachedCoherenceAuditorPrompts: LoadedCoherenceAuditorPrompts | null = null;
+let cachedAgiAdminPrompts: LoadedAgiAdminPrompts | null = null;
 
 function resolvePromptFile(fileName: string): string | null {
   const candidates = [
@@ -198,6 +210,26 @@ export function buildCoherenceAuditorSystemInstruction(preserveFormatting = fals
     return base;
   }
   return `${base}\n\n---\n\n## Preserve Telegram Formatting Mode\nThis text is already formatted for Telegram. Keep clean \\n\\n paragraph pacing, bracketed source attributions, and stacked bottom watermark handles (e.g., @united_editor) intact while fixing any grammar, nickname/spelling errors (ማንኩኒያኖቹ -> ማንቹሪያኖቹ, አብሮ-ባለቤት -> ተባባሪ ባለቤት), archaic እነሆ connectors, stiff calques, lifeless phrasing, doubled ◍◍ bullets, or ungrounded top hashtags.`;
+}
+
+export function loadAgiAdminPrompts(forceReload = false): LoadedAgiAdminPrompts {
+  if (cachedAgiAdminPrompts && !forceReload) {
+    return cachedAgiAdminPrompts;
+  }
+
+  const systemPrompt =
+    resolvePromptFile('agi-admin-system-prompt.md') || FALLBACK_AGI_ADMIN_SYSTEM;
+  const skillGuide =
+    resolvePromptFile('agi-admin-skill.md') || FALLBACK_AGI_ADMIN_SKILL;
+
+  cachedAgiAdminPrompts = { systemPrompt, skillGuide };
+  return cachedAgiAdminPrompts;
+}
+
+export function buildAgiAdminSystemInstruction(targetChannel = '@united_editor'): string {
+  const { systemPrompt, skillGuide } = loadAgiAdminPrompts();
+  const handle = normalizeWatermarkHandle(targetChannel);
+  return `${systemPrompt}\n\n---\n\n${skillGuide}\n\n---\n\nActive Destination Channel: \`${handle}\``;
 }
 
 export function normalizeWatermarkHandle(handle?: string): string {

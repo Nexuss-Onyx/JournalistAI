@@ -19,6 +19,9 @@ import {
   parseTelegramUsernameInput,
 } from './src/utils/profileLogic.js';
 import type {
+  AgiDecisionRecord,
+  AgiWorkspaceState,
+  DraftPost,
   MediaItem,
   NewsPost,
   PulledTelegramPost,
@@ -40,13 +43,16 @@ import {
   sanitizeRawQueue,
 } from './src/utils/rawQueueLogic.js';
 import {
+  AGI_ADMIN_TITLE,
   computeFeedAverageViews,
   computeLogicalDraftSchedule,
   createDefaultPublisherConfig,
   getDueScheduledDrafts,
+  getEffectiveWorkingHours,
   normalizeTargetChannelInput,
 } from './src/utils/publishingLogic.js';
 import {
+  applyBottomWatermark,
   buildAdjustmentSystemInstruction,
   buildStage2AmharicSystemInstruction,
   buildTranslationSystemInstruction,
@@ -54,9 +60,15 @@ import {
   createBoundedTranslationCache,
   isPureAdOrEmptyPost,
   normalizeTextCacheKey,
+  normalizeWatermarkHandle,
   sanitizeProcessedAmharic,
   stripUnrelatedBottomAds,
 } from './server/prompts.js';
+import {
+  getTemporalContext,
+  runAgiAutonomousDirector,
+  toAgiDecisionRecord,
+} from './server/agiAdminAgent.js';
 import {
   GEMINI_TEXT_MODEL,
   GeminiKeyPool,
@@ -1293,6 +1305,370 @@ async function processDueScheduledDraftsOnServer(): Promise<number> {
     schedulerBusy = false;
   }
   return publishedCount;
+}
+
+let agiCycleBusy = false;
+
+async function runAutonomousAgiCycleOnServer(options?: {
+  executeLive?: boolean;
+  reason?: string;
+  nowMs?: number;
+}) {
+  if (agiCycleBusy) {
+    return {
+      ok: true,
+      ran: false,
+      skipped: 'busy',
+      agiState: sharedWorkspaceState.agiState ?? null,
+    };
+  }
+  agiCycleBusy = true;
+  try {
+    const nowMs = options?.nowMs ?? Date.now();
+    const pool = getSyncedGeminiPool();
+    const botToken = getEffectiveBotToken();
+    const targetChannel = (
+      sharedWorkspaceState.publisherConfig.targetChannel || DEFAULT_TARGET_CHANNEL
+    ).trim();
+    const workingHours = getEffectiveWorkingHours(sharedWorkspaceState.publisherConfig);
+    const mtprotoConnected = Boolean(getMtprotoStatusSnapshot().connected);
+
+    const director = await runAgiAutonomousDirector({
+      pool,
+      targetChannel,
+      posts: sharedWorkspaceState.posts,
+      drafts: sharedWorkspaceState.drafts,
+      storyMemories,
+      lastPublishedAt: sharedWorkspaceState.publisherConfig.lastPublishedAt,
+      defaultGapMinutes: sharedWorkspaceState.publisherConfig.defaultGapMinutes || 120,
+      workingStartHour: workingHours.startHour,
+      workingEndHour: workingHours.endHour,
+      workingTimezone: workingHours.timezone,
+      autonomousPostEnabled: Boolean(sharedWorkspaceState.publisherConfig.autonomousPostEnabled),
+      botConfigured: Boolean(botToken),
+      botIsAdmin: Boolean(sharedWorkspaceState.publisherConfig.botIsAdmin),
+      mtprotoConnected,
+      nowMs,
+    });
+
+    if (director.aiWarning?.paused) {
+      syncAiPauseToWorkspace(director.aiWarning);
+    }
+
+    const postById = new Map(sharedWorkspaceState.posts.map((p) => [p.id, p]));
+    const draftById = new Map(sharedWorkspaceState.drafts.map((d) => [d.id, d]));
+
+    let nextDrafts: DraftPost[] = [...sharedWorkspaceState.drafts];
+    const removedPostIds: string[] = [];
+    const removedDraftIds: string[] = [];
+    const decisionRecords: AgiDecisionRecord[] = [];
+    let publishedNowCount = 0;
+    let lastPublishedAtNext = sharedWorkspaceState.publisherConfig.lastPublishedAt;
+
+    const watermarkTarget = targetChannel || DEFAULT_TARGET_CHANNEL;
+    const expectedWatermark = normalizeWatermarkHandle(watermarkTarget);
+
+    const upsertDraftEntry = (draftItem: DraftPost) => {
+      const idx = nextDrafts.findIndex(
+        (d) =>
+          d.id === draftItem.id ||
+          (draftItem.sourcePostId && d.sourcePostId === draftItem.sourcePostId)
+      );
+      if (idx >= 0) {
+        nextDrafts[idx] = { ...nextDrafts[idx], ...draftItem, id: nextDrafts[idx].id };
+      } else {
+        nextDrafts.unshift(draftItem);
+      }
+    };
+
+    for (const decision of director.decisions) {
+      const rawId = decision.itemId.replace(/^(?:post|draft):/, '');
+      const sourcePost = decision.itemKind === 'post' ? postById.get(rawId) : undefined;
+      const existingDraft = decision.itemKind === 'draft' ? draftById.get(rawId) : undefined;
+      if (!sourcePost && !existingDraft) continue;
+
+      const bodyText = (
+        sourcePost?.amharicText ||
+        existingDraft?.amharicText ||
+        sourcePost?.originalText ||
+        existingDraft?.sourceText ||
+        ''
+      ).trim();
+      const sourceText = (sourcePost?.originalText || existingDraft?.sourceText || bodyText).trim();
+      const mediaItems = sourcePost?.mediaItems ?? existingDraft?.mediaItems ?? [];
+      const sourceHandle =
+        sourcePost?.sourceHandle || existingDraft?.sourceHandle || watermarkTarget;
+      const sourceName = sourcePost?.sourceName || existingDraft?.sourceName || 'Channel';
+      const sourcePostId = sourcePost?.id || existingDraft?.sourcePostId;
+      const sourceViewsCount = sourcePost?.viewsCount ?? existingDraft?.sourceViewsCount;
+      const storyThreadId = sourcePost?.storyThreadId || existingDraft?.storyThreadId;
+      const editorialVerdict = sourcePost?.editorialVerdict || existingDraft?.editorialVerdict;
+
+      if (!bodyText) continue;
+
+      if (decision.action === 'skip_reject') {
+        if (sourcePost) {
+          removedPostIds.push(sourcePost.id);
+        }
+        if (existingDraft) {
+          removedDraftIds.push(existingDraft.id);
+          if (existingDraft.sourcePostId) {
+            removedPostIds.push(existingDraft.sourcePostId);
+          }
+        }
+        decisionRecords.push(
+          toAgiDecisionRecord({
+            decision,
+            previewText: bodyText,
+            executed: true,
+            decidedAt: nowMs,
+          })
+        );
+        continue;
+      }
+
+      if (decision.action === 'post_now') {
+        const canSendLive =
+          options?.executeLive !== false &&
+          Boolean(sharedWorkspaceState.publisherConfig.autonomousPostEnabled) &&
+          Boolean(botToken) &&
+          Boolean(targetChannel);
+
+        if (canSendLive) {
+          const finalText = bodyText.includes(expectedWatermark)
+            ? bodyText
+            : applyBottomWatermark(bodyText, watermarkTarget);
+          const pubResult = await publishToTelegramChannel({
+            botToken,
+            targetChannel,
+            text: finalText,
+            mediaItems,
+            downloadMtprotoMediaFn: downloadMtprotoMessageMedia,
+          });
+
+          if (pubResult.ok) {
+            publishedNowCount += 1;
+            lastPublishedAtNext = nowMs;
+            const memPostId = sourcePostId ?? existingDraft?.id ?? `agi-${nowMs}`;
+
+            await withMemoryVerdictLock(async () => {
+              storyMemories = recordStoryMemory(storyMemories, {
+                id: `mem-${memPostId}`,
+                postId: memPostId,
+                storyKey: storyThreadId || memPostId,
+                storyThreadId: storyThreadId || memPostId,
+                createdAt: nowMs,
+                channelHandle: normalizeChannelKey(sourceHandle || watermarkTarget),
+                channelName: sourceName,
+                summary: (sourceText || finalText).slice(0, 320),
+                entities: [],
+                claims: [],
+                reportedBy: [],
+                sourceKind: decision.urgency === 'breaking' ? 'breaking' : 'club_news',
+                confirmationCount: 1,
+                confirmedSources: [],
+                originalText: sourceText || finalText,
+                amharicText: finalText,
+                publishedToChannel: true,
+              });
+              persistStoryMemories();
+            });
+
+            if (sourcePostId) {
+              removedPostIds.push(sourcePostId);
+            }
+
+            upsertDraftEntry({
+              id: existingDraft?.id ?? `draft-agi-${sourcePost?.id ?? nowMs}`,
+              sourceText,
+              amharicText: finalText,
+              sourceName,
+              sourceHandle,
+              mediaItems,
+              updatedAt: nowMs,
+              timestampLabel: 'now',
+              status: 'published',
+              publishedAt: nowMs,
+              scheduledFor: null,
+              queueOrder: undefined,
+              pacingReason: undefined,
+              telegramMessageId: pubResult.messageId ?? null,
+              sourcePostId,
+              sourceViewsCount,
+              storyThreadId,
+              editorialVerdict,
+              urgency: decision.urgency,
+              preferredDaypart: 'now',
+              scheduledByAdmin: AGI_ADMIN_TITLE,
+            });
+
+            decisionRecords.push(
+              toAgiDecisionRecord({
+                decision,
+                previewText: finalText,
+                executed: true,
+                decidedAt: nowMs,
+              })
+            );
+            continue;
+          }
+        }
+
+        // Autonomous OFF, bot unverified, or send failed -> place safely at #1 in queue
+        const fallbackSlot = nowMs + 5 * 60_000;
+        const formattedText = bodyText.includes(expectedWatermark)
+          ? bodyText
+          : applyBottomWatermark(bodyText, watermarkTarget);
+        upsertDraftEntry({
+          id: existingDraft?.id ?? `draft-agi-${sourcePost?.id ?? nowMs}`,
+          sourceText,
+          amharicText: formattedText,
+          sourceName,
+          sourceHandle,
+          mediaItems,
+          updatedAt: existingDraft?.updatedAt ?? nowMs,
+          timestampLabel: existingDraft?.timestampLabel ?? (sourcePost?.timestamp || 'now'),
+          status: 'scheduled',
+          scheduledFor: fallbackSlot,
+          queueOrder: 1,
+          pacingReason: sharedWorkspaceState.publisherConfig.autonomousPostEnabled
+            ? `Priority #1 (${AGI_ADMIN_TITLE}) — awaiting bot admin verification`
+            : `Priority #1 (${AGI_ADMIN_TITLE}) — ready for live send`,
+          sourcePostId,
+          sourceViewsCount,
+          storyThreadId,
+          editorialVerdict,
+          urgency: decision.urgency,
+          preferredDaypart: 'now',
+          scheduledByAdmin: AGI_ADMIN_TITLE,
+        });
+        decisionRecords.push(
+          toAgiDecisionRecord({
+            decision,
+            previewText: formattedText,
+            executed: false,
+            decidedAt: nowMs,
+          })
+        );
+        continue;
+      }
+
+      // schedule_slot or hold_for_window
+      const formattedText = bodyText.includes(expectedWatermark)
+        ? bodyText
+        : applyBottomWatermark(bodyText, watermarkTarget);
+      const targetSlotMs =
+        typeof decision.scheduledForMs === 'number' && Number.isFinite(decision.scheduledForMs)
+          ? decision.scheduledForMs
+          : director.temporal.nextOpeningAtMs;
+
+      upsertDraftEntry({
+        id: existingDraft?.id ?? `draft-agi-${sourcePost?.id ?? nowMs}`,
+        sourceText,
+        amharicText: formattedText,
+        sourceName,
+        sourceHandle,
+        mediaItems,
+        updatedAt: existingDraft?.updatedAt ?? nowMs,
+        timestampLabel: existingDraft?.timestampLabel ?? (sourcePost?.timestamp || 'now'),
+        status: 'scheduled',
+        scheduledFor: targetSlotMs,
+        queueOrder: decision.queueOrder > 0 ? decision.queueOrder : undefined,
+        pacingReason: decision.reasoning,
+        sourcePostId,
+        sourceViewsCount,
+        storyThreadId,
+        editorialVerdict,
+        urgency: decision.urgency,
+        preferredDaypart: decision.preferredDaypart,
+        scheduledByAdmin: AGI_ADMIN_TITLE,
+      });
+
+      decisionRecords.push(
+        toAgiDecisionRecord({
+          decision,
+          previewText: formattedText,
+          executed: true,
+          decidedAt: nowMs,
+        })
+      );
+    }
+
+    const nextDeletedDraftIds = Array.from(
+      new Set([...(sharedWorkspaceState.deletedDraftIds ?? []), ...removedDraftIds])
+    ).slice(-300);
+    const nextDeletedPostIds = Array.from(
+      new Set([...(sharedWorkspaceState.deletedPostIds ?? []), ...removedPostIds])
+    ).slice(-300);
+    const removedPostSet = new Set(removedPostIds);
+
+    const sanitizedDrafts = sanitizeDraftQueue(nextDrafts, {
+      deletedDraftIds: nextDeletedDraftIds,
+    });
+
+    const scheduledTimes = sanitizedDrafts
+      .filter(
+        (d) =>
+          d.status === 'scheduled' &&
+          typeof d.scheduledFor === 'number' &&
+          Number.isFinite(d.scheduledFor)
+      )
+      .map((d) => d.scheduledFor as number)
+      .sort((a, b) => a - b);
+
+    const nextAgiState: AgiWorkspaceState = {
+      adminTitle: AGI_ADMIN_TITLE,
+      lastCycleAt: nowMs,
+      lastCycleSummary: director.situationAnalysis,
+      lastTemporalNote: director.temporalAssessment,
+      publishedTodayCount: director.publishedTodayCount + publishedNowCount,
+      nextScheduledAt: scheduledTimes[0] ?? null,
+      recentDecisions: [
+        ...decisionRecords,
+        ...(sharedWorkspaceState.agiState?.recentDecisions ?? []),
+      ].slice(0, 20),
+    };
+
+    sharedWorkspaceState = {
+      ...sharedWorkspaceState,
+      posts:
+        removedPostSet.size > 0
+          ? sharedWorkspaceState.posts.filter((p) => !removedPostSet.has(p.id))
+          : sharedWorkspaceState.posts,
+      rawQueue:
+        removedPostSet.size > 0
+          ? (sharedWorkspaceState.rawQueue ?? []).filter((q) => !removedPostSet.has(q.id))
+          : sharedWorkspaceState.rawQueue,
+      drafts: sanitizedDrafts,
+      deletedPostIds: nextDeletedPostIds,
+      deletedDraftIds: nextDeletedDraftIds,
+      publisherConfig: {
+        ...sharedWorkspaceState.publisherConfig,
+        lastPublishedAt: lastPublishedAtNext,
+      },
+      agiState: nextAgiState,
+      updatedAt: nowMs,
+    };
+    persistWorkspaceState();
+
+    return {
+      ok: true,
+      ran: true,
+      publishedNowCount,
+      report: {
+        adminTitle: director.adminTitle,
+        temporal: director.temporal,
+        situationAnalysis: director.situationAnalysis,
+        temporalAssessment: director.temporalAssessment,
+        usedFallback: director.usedFallback,
+        decisionCount: director.decisions.length,
+        aiWarning: director.aiWarning ?? null,
+      },
+      agiState: nextAgiState,
+    };
+  } finally {
+    agiCycleBusy = false;
+  }
 }
 
 function syncRegisteredInvitesFromAdmins(admins: TelegramUserProfile[]) {
@@ -2804,6 +3180,12 @@ async function processNextRawQueueItemOnServer(targetPostId?: string | null): Pr
       updatedAt: Date.now(),
     };
     persistWorkspaceState();
+    if (sharedWorkspaceState.publisherConfig.autonomousPostEnabled && !nextStatus.paused) {
+      void runAutonomousAgiCycleOnServer({
+        executeLive: true,
+        reason: 'post_accepted',
+      }).catch(() => null);
+    }
     return {
       outcome: 'accepted',
       processedPostId: targetItem.id,
@@ -4439,6 +4821,100 @@ app.post('/api/ai/consistency-verdict', async (req, res) => {
   res.json(verdict);
 });
 
+app.get('/api/agi/status', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  await syncSharedStateFromRemote(req, res);
+  const caller = verifyWorkspaceCaller(req);
+  if (!caller.ok) {
+    res.status(caller.statusCode).json({ ok: false, error: caller.error });
+    return;
+  }
+
+  const workingHours = getEffectiveWorkingHours(sharedWorkspaceState.publisherConfig);
+  const temporal = getTemporalContext(Date.now(), {
+    workingStartHour: workingHours.startHour,
+    workingEndHour: workingHours.endHour,
+    timezone: workingHours.timezone,
+  });
+
+  res.json({
+    ok: true,
+    adminTitle: AGI_ADMIN_TITLE,
+    temporal,
+    workingHours,
+    agiState: sharedWorkspaceState.agiState ?? null,
+    autonomousPostEnabled: Boolean(sharedWorkspaceState.publisherConfig.autonomousPostEnabled),
+  });
+});
+
+app.post('/api/agi/run', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  await syncSharedStateFromRemote(req, res);
+  const caller = verifyWorkspaceCaller(req);
+  if (!caller.ok) {
+    res.status(caller.statusCode).json({ ok: false, error: caller.error });
+    return;
+  }
+  if (caller.role === 'admin' && caller.muted) {
+    res.status(403).json({
+      ok: false,
+      error: 'Read-only admin cannot trigger autonomous editorial cycles.',
+    });
+    return;
+  }
+
+  const hasConfigOverride =
+    typeof req.body?.workingHoursStartHour === 'number' ||
+    typeof req.body?.workingHoursEndHour === 'number' ||
+    typeof req.body?.autonomousPostEnabled === 'boolean' ||
+    typeof req.body?.defaultGapMinutes === 'number';
+
+  if (hasConfigOverride) {
+    sharedWorkspaceState = {
+      ...sharedWorkspaceState,
+      publisherConfig: {
+        ...sharedWorkspaceState.publisherConfig,
+        ...(typeof req.body?.workingHoursStartHour === 'number'
+          ? { workingHoursStartHour: req.body.workingHoursStartHour }
+          : {}),
+        ...(typeof req.body?.workingHoursEndHour === 'number'
+          ? { workingHoursEndHour: req.body.workingHoursEndHour }
+          : {}),
+        ...(typeof req.body?.autonomousPostEnabled === 'boolean'
+          ? { autonomousPostEnabled: req.body.autonomousPostEnabled }
+          : {}),
+        ...(typeof req.body?.defaultGapMinutes === 'number'
+          ? { defaultGapMinutes: req.body.defaultGapMinutes }
+          : {}),
+      },
+      updatedAt: Date.now(),
+    };
+    persistWorkspaceState();
+  }
+
+  const executeLive = req.body?.executeLive !== false;
+  const outcome = await runAutonomousAgiCycleOnServer({
+    executeLive,
+    reason: 'manual_trigger',
+  });
+
+  res.json({
+    ...outcome,
+    workspace: {
+      ...sharedWorkspaceState,
+      posts: sharedWorkspaceState.posts.filter((p) => !p.publishedToChannelAt),
+      rawQueue: sanitizeRawQueue(sharedWorkspaceState.rawQueue ?? [], {
+        deletedPostIds: sharedWorkspaceState.deletedPostIds,
+        existingPostIds: sharedWorkspaceState.posts.map((p) => p.id),
+      }),
+      drafts: sanitizeDraftQueue(sharedWorkspaceState.drafts, {
+        deletedDraftIds: sharedWorkspaceState.deletedDraftIds,
+      }),
+      admins: sanitizeAdminsForRole(sharedWorkspaceState.admins, caller.role),
+    },
+  });
+});
+
 if (process.env.NODE_ENV !== 'production') {
   const viteModule = 'vite';
   const { createServer: createViteServer } = (await import(
@@ -4470,6 +4946,18 @@ if (process.env.NODE_ENV !== 'production' || !process.env.VERCEL) {
   setInterval(() => {
     void processDueScheduledDraftsOnServer().catch(() => 0);
   }, 15_000);
+
+  setInterval(() => {
+    if (
+      sharedWorkspaceState.publisherConfig.autonomousPostEnabled &&
+      !geminiKeyPool.isPaused()
+    ) {
+      void runAutonomousAgiCycleOnServer({
+        executeLive: true,
+        reason: 'scheduler_tick',
+      }).catch(() => null);
+    }
+  }, 30_000);
 
   setInterval(() => {
     void disconnectIdleMtprotoClient().catch(() => {});

@@ -25,14 +25,20 @@ import {
 } from 'lucide-react';
 import type {
   AdminGroupConfig,
+  AgiWorkspaceState,
   DirectMessage,
   DirectMessageReply,
   GeminiWarningStatus,
   GroupMessage,
   PinnedMessageInfo,
   ProfileTab,
+  PublisherConfig,
   TelegramUserProfile,
 } from '../types';
+import {
+  AGI_ADMIN_TITLE,
+  getEffectiveWorkingHours,
+} from '../utils/publishingLogic';
 import {
   buildGroupMembersList,
   computeChatStats,
@@ -52,6 +58,8 @@ interface ProfileViewProps {
   isOwner?: boolean;
   readOnly?: boolean;
   admins: TelegramUserProfile[];
+  agiState?: AgiWorkspaceState | null;
+  publisherConfig?: PublisherConfig;
   messagesByAdmin: Record<string, DirectMessage[]>;
   pinnedByAdmin: Record<string, PinnedMessageInfo | null>;
   adminGroup: AdminGroupConfig;
@@ -101,6 +109,8 @@ export function ProfileView({
   isOwner = true,
   readOnly = false,
   admins,
+  agiState,
+  publisherConfig,
   messagesByAdmin,
   pinnedByAdmin,
   adminGroup,
@@ -728,7 +738,44 @@ export function ProfileView({
                 <span>{addAdminOpen ? 'Close' : 'Add admin'}</span>
               </button>
             )}
-          </div>
+            </div>
+
+          {(() => {
+            const wh = getEffectiveWorkingHours(publisherConfig);
+            const startLabel = `${String(wh.startHour).padStart(2, '0')}:00`;
+            return (
+              <div
+                data-testid="agi-peer-admin-card"
+                className="px-4 py-3.5 border-b border-neutral-200 dark:border-neutral-900 bg-neutral-50/70 dark:bg-neutral-950/60 flex items-center justify-between gap-3"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="w-11 h-11 rounded-full bg-neutral-950 text-white dark:bg-white dark:text-black flex items-center justify-center text-xs font-bold shrink-0">
+                    21
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-sm font-semibold text-neutral-950 dark:text-white truncate">
+                        {AGI_ADMIN_TITLE}
+                      </span>
+                      <BadgeCheck className="w-3.5 h-3.5 text-neutral-700 dark:text-neutral-300 shrink-0" />
+                      <span className="text-[11px] font-mono text-neutral-500">
+                        · Channel Admin
+                      </span>
+                    </div>
+                    <p className="text-xs text-neutral-500 mt-0.5 truncate">
+                      Autonomous Temporal Director · 7d Memory · {startLabel}–00:00 EAT
+                      {typeof agiState?.publishedTodayCount === 'number'
+                        ? ` · ${agiState.publishedTodayCount} today`
+                        : ''}
+                    </p>
+                  </div>
+                </div>
+                <span className="text-[11px] font-mono text-neutral-700 dark:text-neutral-300 shrink-0">
+                  {publisherConfig?.autonomousPostEnabled ? 'Live Auto' : 'Queue Mode'}
+                </span>
+              </div>
+            );
+          })()}
 
           {isOwner && addAdminOpen && (
             <form

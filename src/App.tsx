@@ -12,6 +12,7 @@ import {
 } from './data/seedPosts';
 import type {
   AdminGroupConfig,
+  AgiWorkspaceState,
   ComposerSessionDraft,
   DirectMessage,
   DirectMessageReply,
@@ -105,6 +106,7 @@ import {
   type SharedWorkspaceState,
 } from './utils/workspaceSync';
 import {
+  AGI_ADMIN_TITLE,
   computeFeedAverageViews,
   computeLogicalDraftSchedule,
   createDefaultPublisherConfig,
@@ -367,6 +369,8 @@ export default function App() {
   const [processingQueuePostId, setProcessingQueuePostId] = useState<string | null>(null);
   const [drainingRawQueue, setDrainingRawQueue] = useState(false);
   const [drafts, setDrafts] = useState<DraftPost[]>(loadInitialDrafts);
+  const [agiState, setAgiState] = useState<AgiWorkspaceState | null>(null);
+  const [agiRunning, setAgiRunning] = useState(false);
   const [publisherConfig, setPublisherConfig] = useState<PublisherConfig>(
     loadInitialPublisherConfig
   );
@@ -718,6 +722,7 @@ export default function App() {
             (remote.deletedDraftIds && remote.deletedDraftIds.length > 0) ||
             (remote.drafts && remote.drafts.length > 0) ||
             remote.publisherConfig?.targetChannel ||
+            Boolean(remote.agiState) ||
             (remote.groupMessages && remote.groupMessages.length > 0)
         );
 
@@ -814,6 +819,9 @@ export default function App() {
           }
           if (merged.publisherConfig) {
             setPublisherConfig(merged.publisherConfig);
+          }
+          if (merged.agiState !== undefined) {
+            setAgiState(merged.agiState ?? null);
           }
           setAdminGroup(merged.adminGroup);
           if (merged.groupMessages.length > 0) {
@@ -2351,6 +2359,115 @@ export default function App() {
     }));
   }
 
+  function handleUpdateWorkingHours(startHour: number) {
+    if (!canWrite) return;
+    const normalizedStart = startHour === 13 ? 13 : 7;
+    lastLocalMutationAtRef.current = Date.now();
+    setPublisherConfig((prev) => ({
+      ...prev,
+      workingHoursStartHour: normalizedStart,
+      workingHoursEndHour: 24,
+      workingTimezone: 'Africa/Addis_Ababa',
+    }));
+  }
+
+  async function handleRunAgiCycle(): Promise<{
+    ok: boolean;
+    summary?: string;
+    error?: string;
+  }> {
+    if (!canWrite || !inviteSession?.code) {
+      return { ok: false, error: 'Read-only permission active.' };
+    }
+    if (agiRunning) {
+      return { ok: false, error: `${AGI_ADMIN_TITLE} is already running a cycle.` };
+    }
+    setAgiRunning(true);
+    try {
+      const cfg = publisherConfigRef.current;
+      const response = await fetch('/api/agi/run', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-invite-code': inviteSession.code,
+        },
+        body: JSON.stringify({
+          executeLive: true,
+          workingHoursStartHour: cfg.workingHoursStartHour ?? 7,
+          workingHoursEndHour: cfg.workingHoursEndHour ?? 24,
+          autonomousPostEnabled: cfg.autonomousPostEnabled,
+          defaultGapMinutes: cfg.defaultGapMinutes,
+        }),
+      });
+      const data = (await response.json()) as {
+        ok?: boolean;
+        error?: string;
+        report?: {
+          situationAnalysis?: string;
+          aiWarning?: GeminiWarningStatus | null;
+        };
+        agiState?: AgiWorkspaceState | null;
+        workspace?: Partial<SharedWorkspaceState>;
+      };
+      if (data.report?.aiWarning) {
+        handleGeminiStatusUpdate(data.report.aiWarning);
+      }
+      if (!response.ok || !data.ok) {
+        return { ok: false, error: data.error || 'Could not run AGI editorial director.' };
+      }
+
+      const nextWs = data.workspace;
+      if (nextWs) {
+        const now = Date.now();
+        lastLocalMutationAtRef.current = now;
+        lastPushedUpdatedAtRef.current = Math.max(
+          lastPushedUpdatedAtRef.current,
+          nextWs.updatedAt ?? now
+        );
+        if (Array.isArray(nextWs.deletedPostIds)) {
+          deletedPostIdsRef.current = nextWs.deletedPostIds;
+          setDeletedPostIds(nextWs.deletedPostIds);
+        }
+        if (Array.isArray(nextWs.deletedDraftIds)) {
+          deletedDraftIdsRef.current = nextWs.deletedDraftIds;
+          setDeletedDraftIds(nextWs.deletedDraftIds);
+        }
+        if (Array.isArray(nextWs.posts)) {
+          postsRef.current = nextWs.posts;
+          setPosts(nextWs.posts);
+        }
+        if (Array.isArray(nextWs.rawQueue)) {
+          rawQueueRef.current = nextWs.rawQueue;
+          setRawQueue(nextWs.rawQueue);
+        }
+        if (Array.isArray(nextWs.drafts)) {
+          const clean = sanitizeDraftQueue(nextWs.drafts, {
+            deletedDraftIds: nextWs.deletedDraftIds ?? deletedDraftIdsRef.current,
+          });
+          draftsRef.current = clean;
+          setDrafts(clean);
+        }
+        if (nextWs.publisherConfig) {
+          setPublisherConfig(nextWs.publisherConfig);
+        }
+      }
+      if (data.agiState !== undefined) {
+        setAgiState(data.agiState ?? null);
+      }
+      return {
+        ok: true,
+        summary:
+          data.report?.situationAnalysis ||
+          data.agiState?.lastCycleSummary ||
+          `${AGI_ADMIN_TITLE} updated the schedule.`,
+      };
+    } catch {
+      return { ok: false, error: 'Network error running AGI editorial director.' };
+    } finally {
+      setAgiRunning(false);
+    }
+  }
+
   async function handleSendComposerToChannel(
     currentDraft: ComposerSessionDraft
   ): Promise<{ ok: boolean; error?: string }> {
@@ -3788,6 +3905,8 @@ export default function App() {
               isOwner={isOwnerSession}
               readOnly={isReadOnly}
               admins={admins}
+              agiState={agiState}
+              publisherConfig={publisherConfig}
               messagesByAdmin={messagesByAdmin}
               pinnedByAdmin={pinnedByAdmin}
               adminGroup={adminGroup}
@@ -3862,6 +3981,8 @@ export default function App() {
               drafts={drafts}
               publisherConfig={publisherConfig}
               averageViews={averageViews}
+              agiState={agiState}
+              agiRunning={agiRunning}
               readOnly={isReadOnly}
               onOpenDraft={handleOpenSavedDraft}
               onDeleteDraft={handleDeleteDraft}
@@ -3871,6 +3992,8 @@ export default function App() {
               onApplyScheduleInstruction={handleApplyScheduleInstruction}
               onScheduleSingleDraft={handleScheduleSingleDraft}
               onToggleAutonomousPost={handleToggleAutonomousPost}
+              onRunAgiCycle={handleRunAgiCycle}
+              onUpdateWorkingHours={handleUpdateWorkingHours}
               onOpenChannelSetup={() => handleSelectTab('sources')}
               onClearPublishedDrafts={handleClearPublishedDrafts}
             />

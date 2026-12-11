@@ -184,6 +184,51 @@ export interface DraftPost {
   polisherMode?: string;
   polisherDirective?: string;
   storyThreadId?: string;
+  urgency?: AgiUrgency;
+  preferredDaypart?: AgiDaypart;
+  scheduledByAdmin?: string;
+}
+
+export type AgiDaypart =
+  | 'now'
+  | 'morning'
+  | 'lunch'
+  | 'afternoon'
+  | 'tonight'
+  | 'next_opening'
+  | 'off_hours';
+
+export type AgiUrgency = 'breaking' | 'high' | 'normal' | 'low';
+
+export type AgiDecisionAction =
+  | 'post_now'
+  | 'schedule_slot'
+  | 'hold_for_window'
+  | 'skip_reject';
+
+export interface AgiDecisionRecord {
+  id: string;
+  itemId: string;
+  itemKind: 'post' | 'draft';
+  action: AgiDecisionAction;
+  urgency: AgiUrgency;
+  preferredDaypart: AgiDaypart;
+  scheduledForMs: number | null;
+  queueOrder?: number;
+  previewText: string;
+  reasoning: string;
+  executed: boolean;
+  decidedAt: number;
+}
+
+export interface AgiWorkspaceState {
+  adminTitle: string;
+  lastCycleAt: number | null;
+  lastCycleSummary: string | null;
+  lastTemporalNote: string | null;
+  publishedTodayCount: number;
+  nextScheduledAt: number | null;
+  recentDecisions: AgiDecisionRecord[];
 }
 
 export interface PublisherConfig {
@@ -195,6 +240,9 @@ export interface PublisherConfig {
   scheduleInstruction: string;
   defaultGapMinutes: number;
   lastPublishedAt: number | null;
+  workingHoursStartHour?: number;
+  workingHoursEndHour?: number;
+  workingTimezone?: string;
 }
 
 export interface ComposerSessionDraft {

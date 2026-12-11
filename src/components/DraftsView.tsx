@@ -14,13 +14,19 @@ import {
   Trash2,
   Wand2,
 } from 'lucide-react';
-import type { DraftPost, PublisherConfig } from '../types';
-import { formatScheduledTimeLabel } from '../utils/publishingLogic';
+import type { AgiDaypart, AgiWorkspaceState, DraftPost, PublisherConfig } from '../types';
+import {
+  AGI_ADMIN_TITLE,
+  formatScheduledTimeLabel,
+  getEffectiveWorkingHours,
+} from '../utils/publishingLogic';
 
 interface DraftsViewProps {
   drafts: DraftPost[];
   publisherConfig: PublisherConfig;
   averageViews: number;
+  agiState?: AgiWorkspaceState | null;
+  agiRunning?: boolean;
   readOnly?: boolean;
   onOpenDraft: (draftId: string) => void;
   onDeleteDraft: (draftId: string) => void;
@@ -30,9 +36,21 @@ interface DraftsViewProps {
   onApplyScheduleInstruction: (instruction: string) => { summary: string };
   onScheduleSingleDraft: (draftId: string) => void;
   onToggleAutonomousPost: (enabled: boolean) => void;
+  onRunAgiCycle?: () => Promise<{ ok: boolean; summary?: string; error?: string }>;
+  onUpdateWorkingHours?: (startHour: number) => void;
   onOpenChannelSetup: () => void;
   onClearPublishedDrafts?: () => void;
 }
+
+const DAYPART_LABELS: Record<AgiDaypart, string> = {
+  now: 'Now',
+  morning: 'Morning',
+  lunch: 'Lunch',
+  afternoon: 'Afternoon',
+  tonight: 'Tonight',
+  next_opening: 'Next Opening',
+  off_hours: 'Off Hours',
+};
 
 const PACING_PRESETS = [
   { id: '1h', label: '1h gap', instruction: 'Pace drafts every 1 hour in logical order' },
@@ -49,6 +67,8 @@ export function DraftsView({
   drafts,
   publisherConfig,
   averageViews,
+  agiState,
+  agiRunning = false,
   readOnly = false,
   onOpenDraft,
   onDeleteDraft,
@@ -58,6 +78,8 @@ export function DraftsView({
   onApplyScheduleInstruction,
   onScheduleSingleDraft,
   onToggleAutonomousPost,
+  onRunAgiCycle,
+  onUpdateWorkingHours,
   onOpenChannelSetup,
   onClearPublishedDrafts,
 }: DraftsViewProps) {
@@ -65,6 +87,11 @@ export function DraftsView({
   const [sendingDraftId, setSendingDraftId] = useState<string | null>(null);
   const [polishingDraftId, setPolishingDraftId] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const workingHours = useMemo(
+    () => getEffectiveWorkingHours(publisherConfig),
+    [publisherConfig]
+  );
 
   useEffect(() => {
     setInstructionInput(publisherConfig.scheduleInstruction);
@@ -91,6 +118,18 @@ export function DraftsView({
   const pendingCount = drafts.filter((d) => d.status !== 'published').length;
   const scheduledCount = drafts.filter((d) => d.status === 'scheduled').length;
   const publishedCount = drafts.filter((d) => d.status === 'published').length;
+
+  async function handleRunAgiDirectorClick() {
+    if (readOnly || agiRunning || !onRunAgiCycle) return;
+    setBanner(null);
+    const res = await onRunAgiCycle();
+    setBanner({
+      ok: res.ok,
+      text: res.ok
+        ? res.summary || `${AGI_ADMIN_TITLE} updated the channel schedule.`
+        : res.error || 'Could not run autonomous director cycle.',
+    });
+  }
 
   async function handleDirectSend(draftId: string) {
     if (readOnly || sendingDraftId) return;
@@ -286,6 +325,70 @@ export function DraftsView({
             ))}
           </div>
 
+          {!readOnly && (
+            <div
+              data-testid="agi-director-panel"
+              className="pt-2 border-t border-neutral-200 dark:border-neutral-800/80 space-y-2"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-xs font-semibold text-neutral-950 dark:text-white">
+                      {AGI_ADMIN_TITLE}
+                    </span>
+                    <span className="text-[11px] font-mono text-neutral-500">
+                      · Channel Director · EAT
+                    </span>
+                    {typeof agiState?.publishedTodayCount === 'number' && (
+                      <span className="text-[11px] font-mono text-neutral-500">
+                        · {agiState.publishedTodayCount} today
+                      </span>
+                    )}
+                  </div>
+                  {(agiState?.lastTemporalNote || agiState?.lastCycleSummary) && (
+                    <p
+                      data-testid="agi-director-summary"
+                      className="text-[11px] text-neutral-600 dark:text-neutral-400 mt-0.5 leading-snug line-clamp-2"
+                    >
+                      {agiState.lastTemporalNote || agiState.lastCycleSummary}
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {onUpdateWorkingHours && (
+                    <select
+                      aria-label="Working hours window"
+                      data-testid="agi-working-hours-select"
+                      value={workingHours.startHour === 13 ? '13' : '7'}
+                      onChange={(e) => onUpdateWorkingHours(Number(e.target.value))}
+                      className="h-8 px-2 rounded-lg border border-neutral-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 text-[11px] font-mono text-neutral-800 dark:text-neutral-200 cursor-pointer"
+                    >
+                      <option value="7">07:00 Morning – 00:00</option>
+                      <option value="13">13:00 (1 PM) – 00:00</option>
+                    </select>
+                  )}
+                  {onRunAgiCycle && (
+                    <button
+                      type="button"
+                      disabled={agiRunning}
+                      onClick={() => void handleRunAgiDirectorClick()}
+                      data-testid="run-agi-cycle-btn"
+                      className="h-8 px-3 rounded-lg bg-neutral-950 text-white dark:bg-white dark:text-black text-[11px] font-medium flex items-center gap-1.5 hover:opacity-85 disabled:opacity-45 cursor-pointer shrink-0"
+                    >
+                      {agiRunning ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        <Bot className="w-3 h-3" />
+                      )}
+                      <span>{agiRunning ? 'Directing' : 'Run AGI Plan'}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          )}
+
           {banner && (
             <div
               role={banner.ok ? 'status' : 'alert'}
@@ -377,6 +480,9 @@ export function DraftsView({
                           <CalendarClock className="w-3 h-3" />
                           <span>
                             {draft.queueOrder ? `#${draft.queueOrder} · ` : ''}
+                            {draft.preferredDaypart && draft.preferredDaypart !== 'off_hours'
+                              ? `${DAYPART_LABELS[draft.preferredDaypart] ?? draft.preferredDaypart} · `
+                              : ''}
                             {formatScheduledTimeLabel(draft.scheduledFor)}
                           </span>
                         </span>

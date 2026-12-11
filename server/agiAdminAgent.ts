@@ -1,0 +1,1294 @@
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import type {
+  AgiDaypart,
+  AgiDecisionAction,
+  AgiDecisionRecord,
+  AgiUrgency,
+  DraftPost,
+  NewsPost,
+} from '../src/types.js';
+import {
+  AGI_ADMIN_TITLE,
+  DEFAULT_WORKING_END_HOUR,
+  DEFAULT_WORKING_START_HOUR,
+  DEFAULT_WORKING_TIMEZONE,
+  computeFeedAverageViews,
+} from '../src/utils/publishingLogic.js';
+import { normalizeDraftDedupBody } from '../src/utils/workspaceSync.js';
+import {
+  GEMINI_TEXT_MODEL,
+  isThinkingUnsupportedError,
+  type GeminiKeyPool,
+  type GeminiPoolStatus,
+} from './geminiKeyPool.js';
+import { buildAgiAdminSystemInstruction } from './prompts.js';
+import {
+  findFastDeterministicDuplicate,
+  getCurrentWeekMemories,
+  type StoryMemoryRecord,
+} from './storyMemory.js';
+
+export interface AgiTemporalContext {
+  nowMs: number;
+  timezone: string;
+  utcIso: string;
+  dateKey: string;
+  weekday: string;
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  minutesSinceMidnight: number;
+  formattedTime: string;
+  formattedDateTime: string;
+  workingStartHour: number;
+  workingEndHour: number;
+  isWithinWorkingHours: boolean;
+  currentDaypart: AgiDaypart;
+  nextOpeningAtMs: number;
+  windowEndAtMs: number;
+}
+
+export interface AgiCandidateItem {
+  itemId: string;
+  itemKind: 'post' | 'draft';
+  rawId: string;
+  sourcePostId?: string;
+  sourceHandle: string;
+  sourceName: string;
+  postedAtMs: number;
+  ageMinutes: number;
+  viewsCount: number;
+  amharicText: string;
+  sourceText: string;
+  editorialVerdict?: string;
+  storyThreadId?: string;
+  hasMedia: boolean;
+}
+
+export interface AgiPlannedDecision {
+  itemId: string;
+  itemKind: 'post' | 'draft';
+  action: AgiDecisionAction;
+  urgency: AgiUrgency;
+  preferredDaypart: AgiDaypart;
+  scheduledForMs: number | null;
+  queueOrder: number;
+  reasoning: string;
+}
+
+export interface AgiDirectorResult {
+  ok: boolean;
+  adminTitle: string;
+  temporal: AgiTemporalContext;
+  publishedTodayCount: number;
+  situationAnalysis: string;
+  temporalAssessment: string;
+  decisions: AgiPlannedDecision[];
+  usedFallback: boolean;
+  aiWarning?: GeminiPoolStatus;
+}
+
+function createAiClient(apiKey: string): GoogleGenAI {
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        'User-Agent': 'aistudio-build',
+      },
+    },
+  });
+}
+
+function getZonedDateParts(
+  utcMs: number,
+  timezone = DEFAULT_WORKING_TIMEZONE
+): {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  weekday: string;
+} {
+  const formatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: timezone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    weekday: 'long',
+    hour: '2-digit',
+    minute: '2-digit',
+    hourCycle: 'h23',
+  });
+  const parts = formatter.formatToParts(new Date(utcMs));
+  const map: Record<string, string> = {};
+  for (const part of parts) {
+    map[part.type] = part.value;
+  }
+  const year = Number.parseInt(map.year ?? '2026', 10);
+  const month = Number.parseInt(map.month ?? '1', 10);
+  const day = Number.parseInt(map.day ?? '1', 10);
+  const rawHour = Number.parseInt(map.hour ?? '0', 10);
+  const hour = rawHour === 24 ? 0 : rawHour;
+  const minute = Number.parseInt(map.minute ?? '0', 10);
+  const weekday = map.weekday ?? 'Monday';
+  return { year, month, day, hour, minute, weekday };
+}
+
+/**
+ * Converts a wall-clock date/time in the given IANA timezone into an exact UTC epoch ms.
+ */
+export function zonedWallClockToUtcMs(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timezone = DEFAULT_WORKING_TIMEZONE
+): number {
+  const guessUtc = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  const zoned = getZonedDateParts(guessUtc, timezone);
+  const zonedAsUtc = Date.UTC(zoned.year, zoned.month - 1, zoned.day, zoned.hour, zoned.minute, 0, 0);
+  const offsetMs = zonedAsUtc - guessUtc;
+  return guessUtc - offsetMs;
+}
+
+export function addCalendarDays(
+  year: number,
+  month: number,
+  day: number,
+  deltaDays: number
+): { year: number; month: number; day: number } {
+  const d = new Date(Date.UTC(year, month - 1, day + deltaDays, 12, 0, 0));
+  return {
+    year: d.getUTCFullYear(),
+    month: d.getUTCMonth() + 1,
+    day: d.getUTCDate(),
+  };
+}
+
+export function classifyDaypartForHour(
+  hour: number,
+  minute: number,
+  workingStartHour: number,
+  workingEndHour: number
+): AgiDaypart {
+  if (hour < workingStartHour || hour >= workingEndHour) {
+    return 'off_hours';
+  }
+  if (hour < 11 || (hour === 11 && minute < 30)) {
+    return 'morning';
+  }
+  if (hour < 14 || (hour === 14 && minute < 30)) {
+    return 'lunch';
+  }
+  if (hour < 18) {
+    return 'afternoon';
+  }
+  return 'tonight';
+}
+
+export function getTemporalContext(
+  nowMs = Date.now(),
+  options?: {
+    workingStartHour?: number;
+    workingEndHour?: number;
+    timezone?: string;
+  }
+): AgiTemporalContext {
+  const workingStartHour =
+    typeof options?.workingStartHour === 'number' &&
+    Number.isFinite(options.workingStartHour) &&
+    options.workingStartHour >= 0 &&
+    options.workingStartHour <= 23
+      ? Math.floor(options.workingStartHour)
+      : DEFAULT_WORKING_START_HOUR;
+  const rawEnd = options?.workingEndHour ?? DEFAULT_WORKING_END_HOUR;
+  const workingEndHour =
+    typeof rawEnd === 'number' && Number.isFinite(rawEnd) && rawEnd > workingStartHour && rawEnd <= 24
+      ? Math.floor(rawEnd)
+      : DEFAULT_WORKING_END_HOUR;
+  const timezone =
+    typeof options?.timezone === 'string' && options.timezone.trim()
+      ? options.timezone.trim()
+      : DEFAULT_WORKING_TIMEZONE;
+
+  const { year, month, day, hour, minute, weekday } = getZonedDateParts(nowMs, timezone);
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const dateKey = `${year}-${pad2(month)}-${pad2(day)}`;
+  const formattedTime = `${pad2(hour)}:${pad2(minute)}`;
+  const tzShort = timezone === 'Africa/Addis_Ababa' ? 'EAT' : timezone;
+  const formattedDateTime = `${weekday}, ${dateKey} ${formattedTime} ${tzShort}`;
+  const isWithinWorkingHours = hour >= workingStartHour && hour < workingEndHour;
+  const currentDaypart = classifyDaypartForHour(hour, minute, workingStartHour, workingEndHour);
+
+  const windowEndAtMs = zonedWallClockToUtcMs(
+    year,
+    month,
+    day,
+    workingEndHour,
+    0,
+    timezone
+  );
+
+  let nextOpeningAtMs = nowMs;
+  if (!isWithinWorkingHours) {
+    if (hour < workingStartHour) {
+      nextOpeningAtMs = zonedWallClockToUtcMs(
+        year,
+        month,
+        day,
+        workingStartHour,
+        0,
+        timezone
+      );
+    } else {
+      const nextDay = addCalendarDays(year, month, day, 1);
+      nextOpeningAtMs = zonedWallClockToUtcMs(
+        nextDay.year,
+        nextDay.month,
+        nextDay.day,
+        workingStartHour,
+        0,
+        timezone
+      );
+    }
+  }
+
+  return {
+    nowMs,
+    timezone,
+    utcIso: new Date(nowMs).toISOString(),
+    dateKey,
+    weekday,
+    year,
+    month,
+    day,
+    hour,
+    minute,
+    minutesSinceMidnight: hour * 60 + minute,
+    formattedTime,
+    formattedDateTime,
+    workingStartHour,
+    workingEndHour,
+    isWithinWorkingHours,
+    currentDaypart,
+    nextOpeningAtMs,
+    windowEndAtMs,
+  };
+}
+
+export function formatTimeInTimezone(
+  utcMs: number,
+  timezone = DEFAULT_WORKING_TIMEZONE
+): string {
+  const { year, month, day, hour, minute } = getZonedDateParts(utcMs, timezone);
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  return `${year}-${pad2(month)}-${pad2(day)} ${pad2(hour)}:${pad2(minute)}`;
+}
+
+const BREAKING_PATTERNS = [
+  /🚨/u,
+  /\bbreaking\b/i,
+  /\bhere\s+we\s+go\b/i,
+  /\bofficial\b/i,
+  /\bexclusive\b/i,
+  /#new\b/i,
+  /ሰበር/,
+  /ይፋ\s*ሆኗል/,
+  /በይፋ\s*ተፈርሟል|በይፋ\s*አስታውቋል/,
+  /\bstarting\s*xi\b|\bteam\s*news\b|\blineup\b/i,
+  /\bfull[\s-]?time\b|\bmatch\s*report\b/i,
+  /ቀይ\s*ካርድ|\bsacked\b|\bmedical\s+(?:completed|booked|underway)\b/i,
+];
+
+const HIGH_PRIORITY_PATTERNS = [
+  /fabrizio\s*romano|david\s*ornstein|the\s*athletic|sky\s*sports?/i,
+  /ፋብሪዝዮ\s*ሮማኖ|ዴቪድ\s*ኦርንስታይን|ኦርኔስቴን|ዘ\s*አትሌቲክ|ስካይ\s*ስፖርት/,
+  /\| 🎖/,
+  /#update\b/i,
+  /አረጋግጦታል/,
+];
+
+const LUNCH_AFFINITY_PATTERNS = [
+  /#ጥሩ_እይታ/i,
+  /tactical|analysis|breakdown|glazer|ineos|ratcliffe|ownership|board|director|finance/i,
+  /ተባባሪ\s*ባለቤት|ግሌዘር|ስፖርት\s*ዳይሬክተር|ትንታኔ|ገበያ/,
+];
+
+const TONIGHT_AFFINITY_PATTERNS = [
+  /🐐|😭|🔥/u,
+  /🗣️|🎙/u,
+  /ካራገር|ጋሪ\s*ኔቪል|ሮይ\s*ኪን|carragher|neville|keane|rooney|ronaldo|fernandes/i,
+  /ባሎን\s*ዶር|ballon\s*d'?or|anniversary|record|milestone/i,
+  /\bwin\b|\bdefeat\b|\bcomeback\b|ድል|ሽንፈት|ካምባክ/,
+];
+
+const EXPIRY_PREMATCH_PATTERNS = [
+  /predicted\s*(?:lineup|xi)|expected\s*xi|kickoff\s*(?:is|in)\s*(?:tonight|today|soon)/i,
+  /የሚገመተው\s*አሰላለፍ|ዛሬ\s*ምሽት\s*የሚደረገው\s*ጨዋታ/,
+];
+
+export function classifyStoryUrgencyAndDaypart(params: {
+  amharicText: string;
+  sourceText: string;
+  editorialVerdict?: string;
+  viewsCount: number;
+  averageViews: number;
+  ageMinutes: number;
+  temporal: AgiTemporalContext;
+}): {
+  urgency: AgiUrgency;
+  preferredDaypart: AgiDaypart;
+  staleExpired: boolean;
+} {
+  const combined = `${params.sourceText}\n${params.amharicText}`;
+  const isVeryFresh = params.ageMinutes <= 180;
+  const isBreakingText = BREAKING_PATTERNS.some((re) => re.test(combined));
+  const isStalePrematch =
+    params.ageMinutes > 18 * 60 && EXPIRY_PREMATCH_PATTERNS.some((re) => re.test(combined));
+
+  if (isStalePrematch || params.ageMinutes > 72 * 60) {
+    return {
+      urgency: 'low',
+      preferredDaypart: 'off_hours',
+      staleExpired: true,
+    };
+  }
+
+  if (isBreakingText && params.ageMinutes <= 360) {
+    return {
+      urgency: 'breaking',
+      preferredDaypart: params.temporal.isWithinWorkingHours ? 'now' : 'next_opening',
+      staleExpired: false,
+    };
+  }
+
+  const isHighTier =
+    HIGH_PRIORITY_PATTERNS.some((re) => re.test(combined)) ||
+    params.editorialVerdict === 'confirm_with_new_detail' ||
+    (params.averageViews > 0 && params.viewsCount >= params.averageViews && isVeryFresh);
+
+  const lunchMatch = LUNCH_AFFINITY_PATTERNS.some((re) => re.test(combined));
+  const tonightMatch = TONIGHT_AFFINITY_PATTERNS.some((re) => re.test(combined));
+
+  let preferredDaypart: AgiDaypart;
+  if (!params.temporal.isWithinWorkingHours) {
+    preferredDaypart = 'next_opening';
+  } else if (lunchMatch && params.temporal.hour < 14) {
+    preferredDaypart = 'lunch';
+  } else if (tonightMatch) {
+    preferredDaypart = params.temporal.hour >= 18 ? 'tonight' : 'tonight';
+  } else if (params.temporal.currentDaypart === 'morning') {
+    preferredDaypart = isHighTier ? 'morning' : 'lunch';
+  } else if (params.temporal.currentDaypart === 'lunch') {
+    preferredDaypart = isHighTier ? 'lunch' : 'afternoon';
+  } else if (params.temporal.currentDaypart === 'afternoon') {
+    preferredDaypart = isHighTier ? 'afternoon' : 'tonight';
+  } else {
+    preferredDaypart = 'tonight';
+  }
+
+  return {
+    urgency: isHighTier ? 'high' : 'normal',
+    preferredDaypart,
+    staleExpired: false,
+  };
+}
+
+/**
+ * Computes the anchor UTC ms for a preferred daypart relative to current EAT temporal context,
+ * strictly enforcing working hours [workingStartHour, workingEndHour).
+ */
+export function resolveDaypartAnchorMs(
+  preferredDaypart: AgiDaypart,
+  temporal: AgiTemporalContext,
+  minSlotMs: number
+): number {
+  const { year, month, day, workingStartHour, workingEndHour, timezone } = temporal;
+
+  const daypartTargets: Record<AgiDaypart, { hour: number; minute: number }> = {
+    now: { hour: temporal.hour, minute: temporal.minute },
+    morning: { hour: Math.max(workingStartHour, 8), minute: 0 },
+    lunch: { hour: Math.max(workingStartHour, 12), minute: 0 },
+    afternoon: { hour: Math.max(workingStartHour, 15), minute: 30 },
+    tonight: { hour: Math.max(workingStartHour, 19), minute: 30 },
+    next_opening: { hour: workingStartHour, minute: 15 },
+    off_hours: { hour: workingStartHour, minute: 15 },
+  };
+
+  const target = daypartTargets[preferredDaypart] ?? { hour: workingStartHour, minute: 15 };
+  let candidateMs = zonedWallClockToUtcMs(
+    year,
+    month,
+    day,
+    Math.min(target.hour, workingEndHour - 1),
+    target.minute,
+    timezone
+  );
+
+  candidateMs = Math.max(candidateMs, minSlotMs);
+  return clampIntoWorkingWindow(candidateMs, temporal);
+}
+
+/**
+ * Ensures any scheduled timestamp falls strictly inside [workingStartHour, workingEndHour)
+ * in the configured editorial timezone, rolling cleanly to the next day's opening slot if past midnight/close.
+ */
+export function clampIntoWorkingWindow(
+  utcMs: number,
+  temporal: Pick<AgiTemporalContext, 'workingStartHour' | 'workingEndHour' | 'timezone'>
+): number {
+  const { year, month, day, hour } = getZonedDateParts(utcMs, temporal.timezone);
+  if (hour < temporal.workingStartHour) {
+    return zonedWallClockToUtcMs(
+      year,
+      month,
+      day,
+      temporal.workingStartHour,
+      10,
+      temporal.timezone
+    );
+  }
+  if (hour >= temporal.workingEndHour) {
+    const nextDay = addCalendarDays(year, month, day, 1);
+    return zonedWallClockToUtcMs(
+      nextDay.year,
+      nextDay.month,
+      nextDay.day,
+      temporal.workingStartHour,
+      10,
+      temporal.timezone
+    );
+  }
+  return utcMs;
+}
+
+export function countPublishedTodayInTimezone(params: {
+  drafts: DraftPost[];
+  memories: StoryMemoryRecord[];
+  temporal: AgiTemporalContext;
+}): {
+  count: number;
+  recentSummaries: string[];
+  latestPublishedAtMs: number | null;
+} {
+  const seenKeys = new Set<string>();
+  const items: Array<{ at: number; text: string }> = [];
+
+  for (const draft of params.drafts) {
+    if (draft.status === 'published' && draft.publishedAt) {
+      const parts = getZonedDateParts(draft.publishedAt, params.temporal.timezone);
+      const dk = `${parts.year}-${String(parts.month).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`;
+      if (dk === params.temporal.dateKey) {
+        const key = normalizeDraftDedupBody(draft.amharicText || draft.sourceText).slice(0, 80);
+        if (key && seenKeys.has(key)) continue;
+        if (key) seenKeys.add(key);
+        items.push({
+          at: draft.publishedAt,
+          text: (draft.amharicText || draft.sourceText).split('\n')[0].slice(0, 120),
+        });
+      }
+    }
+  }
+
+  for (const mem of params.memories) {
+    if (!mem.publishedToChannel) continue;
+    const parts = getZonedDateParts(mem.createdAt, params.temporal.timezone);
+    const dk = `${parts.year}-${String(parts.month).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`;
+    if (dk === params.temporal.dateKey) {
+      const key = normalizeDraftDedupBody(mem.amharicText || mem.originalText).slice(0, 80);
+      if (key && seenKeys.has(key)) continue;
+      if (key) seenKeys.add(key);
+      items.push({
+        at: mem.createdAt,
+        text: (mem.summary || mem.amharicText).slice(0, 120),
+      });
+    }
+  }
+
+  items.sort((a, b) => b.at - a.at);
+  return {
+    count: items.length,
+    recentSummaries: items.slice(0, 10).map((it) => `[${formatTimeInTimezone(it.at, params.temporal.timezone)}] ${it.text}`),
+    latestPublishedAtMs: items[0]?.at ?? null,
+  };
+}
+
+export function buildCandidatePool(params: {
+  posts: NewsPost[];
+  drafts: DraftPost[];
+  nowMs: number;
+}): AgiCandidateItem[] {
+  const candidates: AgiCandidateItem[] = [];
+  const draftSourceIds = new Set<string>();
+  const draftBodyKeys = new Set<string>();
+
+  for (const draft of params.drafts) {
+    if (draft.sourcePostId) draftSourceIds.add(draft.sourcePostId);
+    const bodyKey = normalizeDraftDedupBody(draft.amharicText || draft.sourceText || '');
+    if (bodyKey.length >= 24) draftBodyKeys.add(bodyKey);
+
+    if (draft.status === 'published') continue;
+    const body = draft.amharicText.trim() || draft.sourceText.trim();
+    if (!body) continue;
+
+    const postedAtMs = draft.updatedAt || params.nowMs;
+    candidates.push({
+      itemId: `draft:${draft.id}`,
+      itemKind: 'draft',
+      rawId: draft.id,
+      sourcePostId: draft.sourcePostId,
+      sourceHandle: draft.sourceHandle || '@united_editor',
+      sourceName: draft.sourceName || 'Draft',
+      postedAtMs,
+      ageMinutes: Math.max(0, Math.round((params.nowMs - postedAtMs) / 60_000)),
+      viewsCount: draft.sourceViewsCount ?? 0,
+      amharicText: draft.amharicText.trim(),
+      sourceText: draft.sourceText.trim(),
+      editorialVerdict: draft.editorialVerdict,
+      storyThreadId: draft.storyThreadId,
+      hasMedia: draft.mediaItems.length > 0,
+    });
+  }
+
+  for (const post of params.posts) {
+    if (post.publishedToChannelAt || post.rawPulled) continue;
+    const amharic = post.amharicText.trim();
+    if (!amharic) continue;
+    if (draftSourceIds.has(post.id)) continue;
+    const bodyKey = normalizeDraftDedupBody(amharic || post.originalText || '');
+    if (bodyKey.length >= 24 && draftBodyKeys.has(bodyKey)) continue;
+
+    const postedAtMs = post.postedAtMs || params.nowMs;
+    candidates.push({
+      itemId: `post:${post.id}`,
+      itemKind: 'post',
+      rawId: post.id,
+      sourcePostId: post.id,
+      sourceHandle: post.sourceHandle || '@source',
+      sourceName: post.sourceName || 'Channel',
+      postedAtMs,
+      ageMinutes: Math.max(0, Math.round((params.nowMs - postedAtMs) / 60_000)),
+      viewsCount: post.viewsCount ?? 0,
+      amharicText: amharic,
+      sourceText: post.originalText.trim(),
+      editorialVerdict: post.editorialVerdict,
+      storyThreadId: post.storyThreadId,
+      hasMedia: (post.mediaItems?.length ?? 0) > 0,
+    });
+  }
+
+  return candidates;
+}
+
+export function checkCandidateAgainst7DayMemory(params: {
+  candidate: AgiCandidateItem;
+  weekMemories: StoryMemoryRecord[];
+  publishedDrafts: DraftPost[];
+  seenBodiesInBatch: Set<string>;
+}): { duplicate: boolean; reason: string } {
+  const bodyKey = normalizeDraftDedupBody(
+    params.candidate.amharicText || params.candidate.sourceText
+  );
+  if (bodyKey.length >= 24 && params.seenBodiesInBatch.has(bodyKey)) {
+    return {
+      duplicate: true,
+      reason: 'Duplicate of a higher-priority dispatch already selected in this cycle.',
+    };
+  }
+
+  for (const pub of params.publishedDrafts) {
+    if (params.candidate.sourcePostId && pub.sourcePostId === params.candidate.sourcePostId) {
+      return {
+        duplicate: true,
+        reason: 'Already published to Telegram from Drafts.',
+      };
+    }
+    const pubKey = normalizeDraftDedupBody(pub.amharicText || pub.sourceText);
+    if (bodyKey.length >= 24 && pubKey === bodyKey) {
+      return {
+        duplicate: true,
+        reason: 'Exact same Amharic dispatch already published to Telegram.',
+      };
+    }
+  }
+
+  const publishedMemories = params.weekMemories.filter((m) => m.publishedToChannel !== false);
+  const fastDup = findFastDeterministicDuplicate({
+    originalText: params.candidate.sourceText || params.candidate.amharicText,
+    amharicText: params.candidate.amharicText,
+    channelHandle: params.candidate.sourceHandle,
+    postId: params.candidate.sourcePostId,
+    excludeIds: [params.candidate.rawId, params.candidate.sourcePostId].filter(
+      (id): id is string => Boolean(id)
+    ),
+    weekMemories: publishedMemories,
+  });
+
+  if (fastDup) {
+    return {
+      duplicate: true,
+      reason: `7-day memory block: ${fastDup.reason}`,
+    };
+  }
+
+  return { duplicate: false, reason: '' };
+}
+
+export function planAgiDecisionsDeterministically(params: {
+  candidates: AgiCandidateItem[];
+  publishedDrafts: DraftPost[];
+  weekMemories: StoryMemoryRecord[];
+  temporal: AgiTemporalContext;
+  lastPublishedAt: number | null;
+  defaultGapMinutes: number;
+  averageViews: number;
+  autonomousPostEnabled: boolean;
+}): {
+  decisions: AgiPlannedDecision[];
+  situationAnalysis: string;
+  temporalAssessment: string;
+} {
+  const { temporal } = params;
+  const gapMinutes = Math.max(20, Math.min(480, Math.round(params.defaultGapMinutes || 120)));
+  const gapMs = gapMinutes * 60_000;
+  const minBreakingGapMs = 10 * 60_000;
+
+  const seenBodies = new Set<string>();
+  const rejected: AgiPlannedDecision[] = [];
+  const scored: Array<{
+    candidate: AgiCandidateItem;
+    urgency: AgiUrgency;
+    preferredDaypart: AgiDaypart;
+    priorityScore: number;
+  }> = [];
+
+  for (const cand of params.candidates) {
+    const dupCheck = checkCandidateAgainst7DayMemory({
+      candidate: cand,
+      weekMemories: params.weekMemories,
+      publishedDrafts: params.publishedDrafts,
+      seenBodiesInBatch: seenBodies,
+    });
+    if (dupCheck.duplicate) {
+      rejected.push({
+        itemId: cand.itemId,
+        itemKind: cand.itemKind,
+        action: 'skip_reject',
+        urgency: 'low',
+        preferredDaypart: 'off_hours',
+        scheduledForMs: null,
+        queueOrder: 0,
+        reasoning: dupCheck.reason,
+      });
+      continue;
+    }
+
+    const bodyKey = normalizeDraftDedupBody(cand.amharicText || cand.sourceText);
+    if (bodyKey.length >= 24) seenBodies.add(bodyKey);
+
+    const triaged = classifyStoryUrgencyAndDaypart({
+      amharicText: cand.amharicText,
+      sourceText: cand.sourceText,
+      editorialVerdict: cand.editorialVerdict,
+      viewsCount: cand.viewsCount,
+      averageViews: params.averageViews,
+      ageMinutes: cand.ageMinutes,
+      temporal,
+    });
+
+    if (triaged.staleExpired) {
+      rejected.push({
+        itemId: cand.itemId,
+        itemKind: cand.itemKind,
+        action: 'skip_reject',
+        urgency: 'low',
+        preferredDaypart: 'off_hours',
+        scheduledForMs: null,
+        queueOrder: 0,
+        reasoning: `Temporally expired story (${Math.round(cand.ageMinutes / 60)}h old) — suppressed to keep channel current.`,
+      });
+      continue;
+    }
+
+    const urgencyRank =
+      triaged.urgency === 'breaking'
+        ? 400
+        : triaged.urgency === 'high'
+          ? 250
+          : triaged.urgency === 'normal'
+            ? 120
+            : 40;
+    const viewsBoost =
+      params.averageViews > 0
+        ? Math.min(60, Math.round((cand.viewsCount / Math.max(1, params.averageViews)) * 30))
+        : Math.min(30, Math.round(cand.viewsCount / 50));
+    const freshnessBoost = Math.max(0, 40 - Math.floor(cand.ageMinutes / 30));
+    const breakingFirstBoost = triaged.urgency === 'breaking' ? 100 : 0;
+
+    scored.push({
+      candidate: cand,
+      urgency: triaged.urgency,
+      preferredDaypart: triaged.preferredDaypart,
+      priorityScore: urgencyRank + viewsBoost + freshnessBoost + breakingFirstBoost,
+    });
+  }
+
+  const daypartRank = (dp: AgiDaypart): number => {
+    switch (dp) {
+      case 'now':
+        return 0;
+      case 'morning':
+        return 1;
+      case 'lunch':
+        return 2;
+      case 'afternoon':
+        return 3;
+      case 'tonight':
+        return 4;
+      case 'next_opening':
+        return 5;
+      case 'off_hours':
+      default:
+        return 6;
+    }
+  };
+
+  scored.sort(
+    (a, b) =>
+      b.priorityScore - a.priorityScore ||
+      b.candidate.postedAtMs - a.candidate.postedAtMs
+  );
+
+  const lastPub = params.lastPublishedAt ?? 0;
+  const minutesSinceLast = lastPub > 0 ? Math.max(0, Math.round((temporal.nowMs - lastPub) / 60_000)) : null;
+  let postNowItem: (typeof scored)[number] | null = null;
+
+  if (temporal.isWithinWorkingHours) {
+    for (const item of scored) {
+      const canPostNow =
+        (item.urgency === 'breaking' && (lastPub === 0 || temporal.nowMs - lastPub >= minBreakingGapMs)) ||
+        (item.urgency === 'high' && (lastPub === 0 || temporal.nowMs - lastPub >= gapMs));
+      if (canPostNow) {
+        postNowItem = item;
+        break;
+      }
+    }
+  }
+
+  const remainingForSchedule = scored
+    .filter((item) => item !== postNowItem)
+    .sort(
+      (a, b) =>
+        daypartRank(a.preferredDaypart) - daypartRank(b.preferredDaypart) ||
+        b.priorityScore - a.priorityScore ||
+        b.candidate.postedAtMs - a.candidate.postedAtMs
+    );
+
+  let nextSlotCursor = temporal.isWithinWorkingHours
+    ? Math.max(
+        temporal.nowMs + 5 * 60_000,
+        lastPub > 0 ? lastPub + gapMs : temporal.nowMs + 10 * 60_000
+      )
+    : temporal.nextOpeningAtMs;
+
+  const activeDecisions: AgiPlannedDecision[] = [];
+
+  if (postNowItem) {
+    nextSlotCursor = Math.max(nextSlotCursor, temporal.nowMs + gapMs);
+    activeDecisions.push({
+      itemId: postNowItem.candidate.itemId,
+      itemKind: postNowItem.candidate.itemKind,
+      action: 'post_now',
+      urgency: postNowItem.urgency,
+      preferredDaypart: 'now',
+      scheduledForMs: null,
+      queueOrder: 0,
+      reasoning:
+        postNowItem.urgency === 'breaking'
+          ? `Breaking football update (${postNowItem.candidate.ageMinutes}m old) inside working hours (${temporal.formattedTime} EAT) — sending immediately.`
+          : `High-priority story ready with clear cadence gap (${minutesSinceLast ?? 'no recent'}m since last post) — sending live now.`,
+    });
+  }
+
+  let queueRank = 0;
+
+  for (const item of remainingForSchedule) {
+    const { candidate, urgency, preferredDaypart } = item;
+    queueRank += 1;
+
+    if (!temporal.isWithinWorkingHours) {
+      const slotMs = clampIntoWorkingWindow(nextSlotCursor, temporal);
+      nextSlotCursor = slotMs + gapMs;
+      activeDecisions.push({
+        itemId: candidate.itemId,
+        itemKind: candidate.itemKind,
+        action: 'hold_for_window',
+        urgency,
+        preferredDaypart: 'next_opening',
+        scheduledForMs: slotMs,
+        queueOrder: queueRank,
+        reasoning: `Outside working hours (${temporal.formattedTime} EAT, window ${temporal.workingStartHour}:00–00:00). Holding #${queueRank} cleanly for ${formatTimeInTimezone(slotMs, temporal.timezone)} EAT.`,
+      });
+      continue;
+    }
+
+    const daypartAnchor = resolveDaypartAnchorMs(preferredDaypart, temporal, nextSlotCursor);
+    const slotMs = clampIntoWorkingWindow(Math.max(nextSlotCursor, daypartAnchor), temporal);
+    nextSlotCursor = slotMs + (urgency === 'high' ? Math.round(gapMs * 0.75) : gapMs);
+
+    activeDecisions.push({
+      itemId: candidate.itemId,
+      itemKind: candidate.itemKind,
+      action: 'schedule_slot',
+      urgency,
+      preferredDaypart,
+      scheduledForMs: slotMs,
+      queueOrder: queueRank,
+      reasoning: `Placed #${queueRank} in ${preferredDaypart} slot (${formatTimeInTimezone(slotMs, temporal.timezone)} EAT) preserving coherent ${gapMinutes}m channel pacing.`,
+    });
+  }
+
+  const todayStatus =
+    temporal.isWithinWorkingHours
+      ? `Active ${temporal.currentDaypart} window (${temporal.workingStartHour}:00–00:00 EAT)`
+      : `Quiet off-hours (${temporal.formattedTime} EAT; next window at ${temporal.workingStartHour}:00 EAT)`;
+
+  return {
+    decisions: [...activeDecisions, ...rejected],
+    situationAnalysis: `${AGI_ADMIN_TITLE} reviewed ${params.candidates.length} candidate(s) (${activeDecisions.length} active, ${rejected.length} suppressed) with ${params.autonomousPostEnabled ? 'Autonomous Live ON' : 'Safe Schedule Mode'}.`,
+    temporalAssessment: `${temporal.formattedDateTime} · ${todayStatus}${minutesSinceLast !== null ? ` · Last sent ${minutesSinceLast}m ago` : ' · Channel ready for dispatch'}.`,
+  };
+}
+
+export async function runAgiAutonomousDirector(params: {
+  pool: GeminiKeyPool;
+  targetChannel: string;
+  posts: NewsPost[];
+  drafts: DraftPost[];
+  storyMemories: StoryMemoryRecord[];
+  lastPublishedAt: number | null;
+  defaultGapMinutes: number;
+  workingStartHour?: number;
+  workingEndHour?: number;
+  workingTimezone?: string;
+  autonomousPostEnabled: boolean;
+  botConfigured: boolean;
+  botIsAdmin: boolean;
+  mtprotoConnected: boolean;
+  nowMs?: number;
+}): Promise<AgiDirectorResult> {
+  const nowMs = params.nowMs ?? Date.now();
+  const temporal = getTemporalContext(nowMs, {
+    workingStartHour: params.workingStartHour,
+    workingEndHour: params.workingEndHour,
+    timezone: params.workingTimezone,
+  });
+  const weekMemories = getCurrentWeekMemories(params.storyMemories, nowMs);
+  const publishedDrafts = params.drafts.filter((d) => d.status === 'published');
+  const todayStats = countPublishedTodayInTimezone({
+    drafts: params.drafts,
+    memories: weekMemories,
+    temporal,
+  });
+  const candidates = buildCandidatePool({
+    posts: params.posts,
+    drafts: params.drafts,
+    nowMs,
+  });
+  const averageViews = computeFeedAverageViews(params.posts);
+  const effectiveLastPublished = Math.max(
+    params.lastPublishedAt ?? 0,
+    todayStats.latestPublishedAtMs ?? 0
+  ) || null;
+
+  if (candidates.length === 0) {
+    const daypartSummary = temporal.isWithinWorkingHours
+      ? `${temporal.currentDaypart} window (${String(temporal.workingStartHour).padStart(2, '0')}:00–00:00 EAT)`
+      : `quiet off-hours (next window at ${String(temporal.workingStartHour).padStart(2, '0')}:00 EAT)`;
+    return {
+      ok: true,
+      adminTitle: AGI_ADMIN_TITLE,
+      temporal,
+      publishedTodayCount: todayStats.count,
+      situationAnalysis: `${AGI_ADMIN_TITLE} checked feed & drafts — queue is clear with no pending stories.`,
+      temporalAssessment: `${temporal.formattedDateTime} · ${daypartSummary} · ${todayStats.count} posted today.`,
+      decisions: [],
+      usedFallback: true,
+      aiWarning: params.pool.getStatus(),
+    };
+  }
+
+  const deterministicPlan = planAgiDecisionsDeterministically({
+    candidates,
+    publishedDrafts,
+    weekMemories,
+    temporal,
+    lastPublishedAt: effectiveLastPublished,
+    defaultGapMinutes: params.defaultGapMinutes,
+    averageViews,
+    autonomousPostEnabled: params.autonomousPostEnabled,
+  });
+
+  if (!params.pool.hasKeys() || params.pool.isPaused()) {
+    return {
+      ok: true,
+      adminTitle: AGI_ADMIN_TITLE,
+      temporal,
+      publishedTodayCount: todayStats.count,
+      ...deterministicPlan,
+      usedFallback: true,
+      aiWarning: params.pool.getStatus(),
+    };
+  }
+
+  const systemInstruction = buildAgiAdminSystemInstruction(params.targetChannel);
+  const minutesSinceLast =
+    effectiveLastPublished !== null
+      ? Math.max(0, Math.round((nowMs - effectiveLastPublished) / 60_000))
+      : null;
+
+  // Pre-filter definite 7-day deterministic duplicates so Gemini focuses cleanly on real editorial ordering
+  const detDecisionMap = new Map(deterministicPlan.decisions.map((d) => [d.itemId, d]));
+  const eligibleCandidates = candidates.filter(
+    (c) => detDecisionMap.get(c.itemId)?.action !== 'skip_reject'
+  );
+
+  if (eligibleCandidates.length === 0) {
+    return {
+      ok: true,
+      adminTitle: AGI_ADMIN_TITLE,
+      temporal,
+      publishedTodayCount: todayStats.count,
+      ...deterministicPlan,
+      usedFallback: true,
+      aiWarning: params.pool.getStatus(),
+    };
+  }
+
+  const memoryDigest = weekMemories.slice(0, 60).map((m) => {
+    const ageHours = Math.max(0, Math.round((nowMs - m.createdAt) / 3_600_000));
+    return `- [${m.id}] (${ageHours}h ago | ${m.publishedToChannel !== false ? 'PUBLISHED' : 'IN_FEED'} | ${m.sourceKind} | thread:${m.storyThreadId}) ${m.summary}`;
+  });
+
+  const candidateDigest = eligibleCandidates.slice(0, 20).map((c) => ({
+    itemId: c.itemId,
+    itemKind: c.itemKind,
+    sourceHandle: c.sourceHandle,
+    postedAtEat: formatTimeInTimezone(c.postedAtMs, temporal.timezone),
+    ageMinutes: c.ageMinutes,
+    viewsCount: c.viewsCount,
+    editorialVerdict: c.editorialVerdict ?? 'approve_new',
+    hasMedia: c.hasMedia,
+    amharicPreview: c.amharicText.slice(0, 420),
+    sourcePreview: c.sourceText.slice(0, 260),
+  }));
+
+  const userPrompt = [
+    `AUTONOMOUS CHANNEL DIRECTOR BRIEFING — ADMIN: ${AGI_ADMIN_TITLE}`,
+    `1. ENVIRONMENT:`,
+    `- Destination channel: ${params.targetChannel || '@united_editor'}`,
+    `- Telegram Bot API configured: ${params.botConfigured} | Bot channel admin verified: ${params.botIsAdmin}`,
+    `- MTProto account live: ${params.mtprotoConnected}`,
+    `- Autonomous Live Mode: ${params.autonomousPostEnabled}`,
+    `- Working hours (7 days/week): ${String(temporal.workingStartHour).padStart(2, '0')}:00 to ${temporal.workingEndHour === 24 ? '00:00 (Midnight)' : `${String(temporal.workingEndHour).padStart(2, '0')}:00`} ${temporal.timezone}`,
+    `- Preferred gap cadence: ${params.defaultGapMinutes} minutes | Feed average views: ${averageViews}`,
+    ``,
+    `2. TEMPORAL GROUNDING (CURRENT CLOCK):`,
+    `- Current EAT Date/Time: ${temporal.formattedDateTime}`,
+    `- Current UTC ISO: ${temporal.utcIso}`,
+    `- Current Unix Epoch (ms): ${nowMs}`,
+    `- Active Working Window Right Now: ${temporal.isWithinWorkingHours} (Daypart: ${temporal.currentDaypart})`,
+    `- Next Opening Window Epoch (ms): ${temporal.nextOpeningAtMs} (${formatTimeInTimezone(temporal.nextOpeningAtMs, temporal.timezone)})`,
+    ``,
+    `3. PUBLISHED TODAY (${todayStats.count} dispatches on ${temporal.dateKey}):`,
+    todayStats.recentSummaries.length > 0
+      ? todayStats.recentSummaries.join('\n')
+      : '- Nothing published today yet.',
+    `- Minutes since last channel publish: ${minutesSinceLast !== null ? minutesSinceLast : 'N/A (no recent publish recorded)'}`,
+    ``,
+    `4. ROLLING 7-DAY NEWS MEMORY (${weekMemories.length} entries — ZERO DUPLICATION MANDATE):`,
+    memoryDigest.length > 0 ? memoryDigest.join('\n') : '- Empty weekly memory.',
+    ``,
+    `5. CANDIDATE READY POLISHED POSTS (${eligibleCandidates.length}):`,
+    JSON.stringify(candidateDigest, null, 2),
+    ``,
+    `Make autonomous editorial decisions for EVERY candidate above. Set scheduledOffsetMinutes >= 0 relative to nowMs (${nowMs}) when using schedule_slot or hold_for_window (0 when post_now or skip_reject). Keep at most 1 post_now item for immediate dispatch so channel flow stays smooth and coherent.`,
+  ].join('\n');
+
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      situationAnalysis: {
+        type: Type.STRING,
+        description: 'Brief 1-sentence executive summary of channel state, today supply, and priority.',
+      },
+      temporalAssessment: {
+        type: Type.STRING,
+        description: 'Explicit assessment of current EAT date/time, daypart, working window, and post ages.',
+      },
+      decisions: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            itemId: { type: Type.STRING },
+            action: {
+              type: Type.STRING,
+              description: 'One of: post_now, schedule_slot, hold_for_window, skip_reject',
+            },
+            urgency: {
+              type: Type.STRING,
+              description: 'One of: breaking, high, normal, low',
+            },
+            preferredDaypart: {
+              type: Type.STRING,
+              description: 'One of: now, morning, lunch, afternoon, tonight, next_opening, off_hours',
+            },
+            scheduledOffsetMinutes: {
+              type: Type.NUMBER,
+              description: 'Minutes from nowMs to schedule the post (0 for post_now or skip_reject).',
+            },
+            queueOrder: {
+              type: Type.NUMBER,
+              description: 'Logical order rank starting at 1 for scheduled/held posts (0 otherwise).',
+            },
+            reasoning: {
+              type: Type.STRING,
+              description: 'Concise 1-sentence justification citing post age, daypart fit, and 7-day memory check.',
+            },
+          },
+          required: [
+            'itemId',
+            'action',
+            'urgency',
+            'preferredDaypart',
+            'scheduledOffsetMinutes',
+            'queueOrder',
+            'reasoning',
+          ],
+        },
+      },
+    },
+    required: ['situationAnalysis', 'temporalAssessment', 'decisions'],
+  };
+
+  const result = await params.pool.executeWithFallback(async (apiKey, _idx, reportUsage) => {
+    const ai = createAiClient(apiKey);
+    let response;
+    try {
+      response = await ai.models.generateContent({
+        model: GEMINI_TEXT_MODEL,
+        contents: userPrompt,
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
+          responseMimeType: 'application/json',
+          responseSchema,
+        },
+      });
+    } catch (err) {
+      if (!isThinkingUnsupportedError(err)) {
+        throw err;
+      }
+      response = await ai.models.generateContent({
+        model: GEMINI_TEXT_MODEL,
+        contents: userPrompt,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema,
+        },
+      });
+    }
+
+    reportUsage({ tokens: response.usageMetadata?.totalTokenCount ?? 0 });
+
+    const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+      situationAnalysis?: string;
+      temporalAssessment?: string;
+      decisions?: Array<{
+        itemId?: string;
+        action?: string;
+        urgency?: string;
+        preferredDaypart?: string;
+        scheduledOffsetMinutes?: number;
+        queueOrder?: number;
+        reasoning?: string;
+      }>;
+    };
+
+    const validActions = new Set<AgiDecisionAction>([
+      'post_now',
+      'schedule_slot',
+      'hold_for_window',
+      'skip_reject',
+    ]);
+    const validUrgencies = new Set<AgiUrgency>(['breaking', 'high', 'normal', 'low']);
+    const validDayparts = new Set<AgiDaypart>([
+      'now',
+      'morning',
+      'lunch',
+      'afternoon',
+      'tonight',
+      'next_opening',
+      'off_hours',
+    ]);
+
+    const aiById = new Map<string, NonNullable<typeof parsed.decisions>[number]>();
+    for (const d of parsed.decisions ?? []) {
+      if (d && typeof d.itemId === 'string' && d.itemId.trim()) {
+        aiById.set(d.itemId.trim(), d);
+      }
+    }
+
+    let postNowUsed = false;
+    let lastScheduledSlotMs = nowMs;
+    const minSlotGapMs = 20 * 60_000;
+
+    const mergedDecisions: AgiPlannedDecision[] = [];
+    for (const det of deterministicPlan.decisions) {
+      if (det.action === 'skip_reject') {
+        mergedDecisions.push(det);
+        continue;
+      }
+
+      const aiPick = aiById.get(det.itemId);
+      if (!aiPick) {
+        mergedDecisions.push(det);
+        continue;
+      }
+
+      let action: AgiDecisionAction =
+        typeof aiPick.action === 'string' && validActions.has(aiPick.action as AgiDecisionAction)
+          ? (aiPick.action as AgiDecisionAction)
+          : det.action;
+
+      const urgency: AgiUrgency =
+        typeof aiPick.urgency === 'string' && validUrgencies.has(aiPick.urgency as AgiUrgency)
+          ? (aiPick.urgency as AgiUrgency)
+          : det.urgency;
+
+      const preferredDaypart: AgiDaypart =
+        typeof aiPick.preferredDaypart === 'string' &&
+        validDayparts.has(aiPick.preferredDaypart as AgiDaypart)
+          ? (aiPick.preferredDaypart as AgiDaypart)
+          : det.preferredDaypart;
+
+      // Enforce working hours & anti-burst invariants cleanly
+      if (action === 'post_now') {
+        if (!temporal.isWithinWorkingHours || postNowUsed) {
+          action = temporal.isWithinWorkingHours ? 'schedule_slot' : 'hold_for_window';
+        } else {
+          postNowUsed = true;
+        }
+      }
+
+      let scheduledForMs: number | null = null;
+      if (action === 'schedule_slot' || action === 'hold_for_window') {
+        const offsetMin =
+          typeof aiPick.scheduledOffsetMinutes === 'number' &&
+          Number.isFinite(aiPick.scheduledOffsetMinutes) &&
+          aiPick.scheduledOffsetMinutes >= 5
+            ? Math.min(48 * 60, Math.round(aiPick.scheduledOffsetMinutes))
+            : null;
+        const rawTargetMs =
+          offsetMin !== null
+            ? nowMs + offsetMin * 60_000
+            : (det.scheduledForMs ?? temporal.nextOpeningAtMs);
+        const clampedMs = clampIntoWorkingWindow(
+          Math.max(rawTargetMs, lastScheduledSlotMs + minSlotGapMs),
+          temporal
+        );
+        scheduledForMs = clampedMs;
+        lastScheduledSlotMs = clampedMs;
+      }
+
+      mergedDecisions.push({
+        itemId: det.itemId,
+        itemKind: det.itemKind,
+        action,
+        urgency,
+        preferredDaypart: action === 'post_now' ? 'now' : preferredDaypart,
+        scheduledForMs,
+        queueOrder:
+          action === 'schedule_slot' || action === 'hold_for_window'
+            ? typeof aiPick.queueOrder === 'number' && aiPick.queueOrder > 0
+              ? Math.floor(aiPick.queueOrder)
+              : det.queueOrder
+            : 0,
+        reasoning:
+          typeof aiPick.reasoning === 'string' && aiPick.reasoning.trim()
+            ? aiPick.reasoning.trim()
+            : det.reasoning,
+      });
+    }
+
+    // Ensure sequential 1..N queueOrder for scheduled/held decisions sorted chronologically
+    const queuedSorted = mergedDecisions
+      .filter((d) => d.action === 'schedule_slot' || d.action === 'hold_for_window')
+      .sort((a, b) => (a.scheduledForMs ?? 0) - (b.scheduledForMs ?? 0));
+    queuedSorted.forEach((d, idx) => {
+      d.queueOrder = idx + 1;
+    });
+
+    return {
+      situationAnalysis:
+        (typeof parsed.situationAnalysis === 'string' && parsed.situationAnalysis.trim()) ||
+        deterministicPlan.situationAnalysis,
+      temporalAssessment:
+        (typeof parsed.temporalAssessment === 'string' && parsed.temporalAssessment.trim()) ||
+        deterministicPlan.temporalAssessment,
+      decisions: mergedDecisions,
+    };
+  });
+
+  if (!result.ok || !result.value) {
+    return {
+      ok: true,
+      adminTitle: AGI_ADMIN_TITLE,
+      temporal,
+      publishedTodayCount: todayStats.count,
+      ...deterministicPlan,
+      usedFallback: true,
+      aiWarning: result.status,
+    };
+  }
+
+  return {
+    ok: true,
+    adminTitle: AGI_ADMIN_TITLE,
+    temporal,
+    publishedTodayCount: todayStats.count,
+    situationAnalysis: result.value.situationAnalysis,
+    temporalAssessment: result.value.temporalAssessment,
+    decisions: result.value.decisions,
+    usedFallback: false,
+    aiWarning: result.status,
+  };
+}
+
+export function toAgiDecisionRecord(params: {
+  decision: AgiPlannedDecision;
+  previewText: string;
+  executed: boolean;
+  decidedAt: number;
+}): AgiDecisionRecord {
+  return {
+    id: `agi-${params.decidedAt}-${params.decision.itemId}`,
+    itemId: params.decision.itemId,
+    itemKind: params.decision.itemKind,
+    action: params.decision.action,
+    urgency: params.decision.urgency,
+    preferredDaypart: params.decision.preferredDaypart,
+    scheduledForMs: params.decision.scheduledForMs,
+    ...(params.decision.queueOrder > 0 ? { queueOrder: params.decision.queueOrder } : {}),
+    previewText: params.previewText.replace(/\s+/g, ' ').trim().slice(0, 140),
+    reasoning: params.decision.reasoning,
+    executed: params.executed,
+    decidedAt: params.decidedAt,
+  };
+}
