@@ -1,6 +1,6 @@
 kind: wasmer.io/App.v0
 name: journalistai
-owner: tadi0781
+owner: nexuss0781
 package: .
 locality:
   regions:
@@ -33,4 +33,4 @@ annotations:
   anybuild.run/version: 0.34.0
   wasmer.io/version: 7.6.0
 enableDatabase: false
-app_id: da_2dAIdtrU5XQe
+app_id: da_R4qIGtmUX7e0
