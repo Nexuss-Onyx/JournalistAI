@@ -174,6 +174,9 @@ test('sanitizeProcessedAmharic eliminates forbidden calques, stray fences, mixed
     'ከቦርንማውዝ ጋር ሪቻርልሰን፣ በኮንሳ እና ማትያስ፤ የግሌዘሮች እና INEOS በበርናባው። • በክሮስ ኳሶች (4)። በወራጅ ቀጠና ከ18 ዓመት በታች አላቸው?'
   );
   assert.equal(/[\u0600-\u06FF]/.test(item2Fixed), false);
+
+  const gujaratiFixed = sanitizeProcessedAmharic('– ስለ બાળነቱ እና ለእግር ኳስ ስለነበረው ፍቅር፦');
+  assert.equal(gujaratiFixed, '– ስለ ልጅነቱ እና ለእግር ኳስ ስለነበረው ፍቅር፦');
 });
 
 test('stripUnrelatedBottomAds removes betting/casino sponsor lines and keeps real news', () => {
@@ -242,9 +245,10 @@ test('detectUnexpectedScriptChars allows Amharic, English acronyms, handles, URL
   assert.ok(arabicLeak.samples.includes('و'));
   assert.ok(arabicLeak.samples.includes('ث'));
 
-  const mixedLeak = detectUnexpectedScriptChars('ዩናይትድ Привет שלום');
+  const mixedLeak = detectUnexpectedScriptChars('ዩናይትድ Привет שלום બાળ');
   assert.equal(mixedLeak.hasWarning, true);
   assert.ok(mixedLeak.scripts.includes('Cyrillic'));
   assert.ok(mixedLeak.scripts.includes('Hebrew'));
+  assert.ok(mixedLeak.scripts.includes('Gujarati'));
   assert.match(mixedLeak.message, /Warning only/);
 });

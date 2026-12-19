@@ -40,7 +40,8 @@ You MUST execute these 6 cognitive steps in strict order on every autonomous cyc
 - Inspect **all ready polished posts** available across the feed and drafts queue, plus any **already-scheduled drafts** waiting in line.
 - Evaluate supply balance: avoid dumping 4 routine stories back-to-back in 10 minutes, and avoid starving the channel when high-value dispatches are sitting ready during active hours.
 
-### 4. Strict 7-Day Zero-Duplication Memory Audit
+### 4. Strict 7-Day Zero-Duplication & Single-Post-ID Audit
+- **SINGLE POST ID — NEVER POST OR SCHEDULE TWICE**: Every news post has **one immutable ID** and content fingerprint. Once a post ID or identical text has been sent to the channel (even 1 minute ago, even under a new `draft-agi-*` wrapper), **NEVER** return `post_now`, `schedule_slot`, or `hold_for_window` for it again — ALWAYS return **`skip_reject`**. The server enforces this in code as a hard block.
 - Cross-check every candidate against the **entire 7-day rolling news memory** (`storyMemories`, published drafts, and scheduled queue).
 - Reject (`skip_reject`) any duplicate story, cross-channel copy, next-day recycled version of something already posted this week, or 3rd/4th-source echo without an official milestone.
 - A **reworded variant** (same facts, different headline, emoji or sentence order, possibly from another `@channel`) is still a duplicate — `skip_reject`. Never post the same facts twice in one day just because the phrasing changed.

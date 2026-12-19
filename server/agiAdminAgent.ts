@@ -21,6 +21,10 @@ import {
 } from '../src/utils/publishingLogic.js';
 import { normalizeDraftDedupBody } from '../src/utils/workspaceSync.js';
 import {
+  computePublishFingerprint,
+  normalizeClaimId,
+} from './publishGuard.js';
+import {
   isThinkingUnsupportedError,
   type GeminiKeyPool,
   type GeminiPoolStatus,
@@ -512,10 +516,34 @@ export function buildCandidatePool(params: {
   posts: NewsPost[];
   drafts: DraftPost[];
   nowMs: number;
+  publishedIds?: Set<string>;
+  publishedFingerprints?: Set<string>;
 }): AgiCandidateItem[] {
   const candidates: AgiCandidateItem[] = [];
   const draftSourceIds = new Set<string>();
   const draftBodyKeys = new Set<string>();
+  const pubIds = params.publishedIds;
+  const pubFps = params.publishedFingerprints;
+
+  const isAlreadyPublishedEntry = (
+    ids: Array<string | null | undefined>,
+    text: string,
+    mediaItems?: NewsPost['mediaItems']
+  ): boolean => {
+    if (pubIds && pubIds.size > 0) {
+      for (const rawId of ids) {
+        const clean = rawId ? rawId.trim().replace(/^(?:post|draft):/i, '').toLowerCase() : '';
+        if (clean && pubIds.has(clean)) return true;
+        const canon = normalizeClaimId(rawId);
+        if (canon && pubIds.has(canon)) return true;
+      }
+    }
+    if (pubFps && pubFps.size > 0) {
+      const fp = computePublishFingerprint(text, mediaItems);
+      if (fp && pubFps.has(fp)) return true;
+    }
+    return false;
+  };
 
   for (const draft of params.drafts) {
     if (draft.sourcePostId) draftSourceIds.add(draft.sourcePostId);
@@ -535,6 +563,9 @@ export function buildCandidatePool(params: {
     }
     const body = draft.amharicText.trim() || draft.sourceText.trim();
     if (!body) continue;
+    if (isAlreadyPublishedEntry([draft.id, draft.sourcePostId], body, draft.mediaItems)) {
+      continue;
+    }
 
     const postedAtMs = draft.updatedAt || params.nowMs;
     candidates.push({
@@ -562,6 +593,9 @@ export function buildCandidatePool(params: {
     if (draftSourceIds.has(post.id)) continue;
     const bodyKey = normalizeDraftDedupBody(amharic || post.originalText || '');
     if (bodyKey.length >= 24 && draftBodyKeys.has(bodyKey)) continue;
+    if (isAlreadyPublishedEntry([post.id], amharic || post.originalText, post.mediaItems)) {
+      continue;
+    }
 
     const postedAtMs = post.postedAtMs || params.nowMs;
     candidates.push({
@@ -1040,6 +1074,8 @@ export async function runAgiAutonomousDirector(params: {
   mtprotoConnected: boolean;
   nowMs?: number;
   preVerifiedCandidates?: AgiCandidateItem[];
+  publishedIds?: Set<string>;
+  publishedFingerprints?: Set<string>;
 }): Promise<AgiDirectorResult> {
   const nowMs = params.nowMs ?? Date.now();
   const temporal = getTemporalContext(nowMs, {
@@ -1060,6 +1096,8 @@ export async function runAgiAutonomousDirector(params: {
       posts: params.posts,
       drafts: params.drafts,
       nowMs,
+      publishedIds: params.publishedIds,
+      publishedFingerprints: params.publishedFingerprints,
     });
   const averageViews = computeFeedAverageViews(params.posts);
   const effectiveLastPublished = Math.max(
@@ -1192,7 +1230,7 @@ export async function runAgiAutonomousDirector(params: {
     `5. CANDIDATE READY POLISHED POSTS (${eligibleCandidates.length}):`,
     JSON.stringify(candidateDigest, null, 2),
     ``,
-    `Make autonomous editorial decisions for EVERY candidate above. Explicitly reason using BOTH standard EAT time AND Ethiopian local clock time (e.g., "${temporal.formatted12hTime} EAT / ${temporal.ethiopianTime}"). Set scheduledOffsetMinutes >= 0 relative to nowMs (${nowMs}) when using schedule_slot or hold_for_window (0 when post_now or skip_reject). Keep at most 1 post_now item for immediate dispatch so channel flow stays smooth and coherent.`,
+    `Make autonomous editorial decisions for EVERY candidate above. HARD SINGLE-POST-ID RULE: Each post has ONE immutable ID — NEVER select any already-published post ID or identical/duplicate story (see PUBLISHED TODAY and ROLLING 7-DAY NEWS MEMORY above) for \`post_now\`, \`schedule_slot\`, or \`hold_for_window\`. If it has already gone out to the channel (even minutes ago or under a new draft ID), ALWAYS emit \`skip_reject\`. Explicitly reason using BOTH standard EAT time AND Ethiopian local clock time (e.g., "${temporal.formatted12hTime} EAT / ${temporal.ethiopianTime}"). Set scheduledOffsetMinutes >= 0 relative to nowMs (${nowMs}) when using schedule_slot or hold_for_window (0 when post_now or skip_reject). Keep at most 1 post_now item for immediate dispatch so channel flow stays smooth and coherent.`,
   ].join('\n');
 
   const responseSchema = {

@@ -47,6 +47,7 @@ Never let the channel repeat itself within a 7-day window:
 
 | Case Against 7-Day Memory / Today's Queue | Action | Rule |
 | :--- | :--- | :--- |
+| **Same Post ID or identical text already sent to the channel (even 1 min ago, even under a new draft ID)** | **`skip_reject`** | **ABSOLUTE HARD RULE**: one post = one ID = posted at most ONCE. Never `post_now`, `schedule_slot`, or `hold_for_window` an already-posted item. |
 | Same core story already published or scheduled this week (even from another `@channel`) | **`skip_reject`** | Zero cross-channel or next-day repeats. |
 | A reworded variant of an already published story (different headline, emoji or sentence order, same facts) | **`skip_reject`** | Paraphrase is still a duplicate. Never repost the same facts because a second channel phrased them differently. |
 | 3rd, 4th, or 5th journalist repeating the exact same rumor/claim already covered by 2 sources | **`skip_reject`** | Silence redundant echo spam. |

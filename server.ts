@@ -85,6 +85,10 @@ import {
   verifyBotChannelAccess,
   type TelegramBotProfile,
 } from './server/telegramPublisher.js';
+import {
+  isAmbiguousTelegramFailure,
+  PublishGuard,
+} from './server/publishGuard.js';
 import { runPublisherAgent } from './server/agentTools.js';
 import { runFinalJournalistAgent } from './server/journalistAgent.js';
 import {
@@ -924,6 +928,17 @@ if (sharedWorkspaceState.admins.length > 0) {
 let storyMemories: StoryMemoryRecord[] = getCurrentWeekMemories(
   sharedSessionStore.loadSync().storyMemories ?? []
 );
+
+const publishGuard = new PublishGuard({
+  onPersist: (claims) => wasmerStorage.savePublishClaims(claims),
+});
+publishGuard.hydrateFromClaims(wasmerStorage.loadPublishClaims());
+publishGuard.seedPublishedRecords({
+  targetChannel: sharedWorkspaceState.publisherConfig.targetChannel || DEFAULT_TARGET_CHANNEL,
+  drafts: sharedWorkspaceState.drafts,
+  memories: storyMemories,
+});
+
 let memoryVerdictMutex: Promise<void> = Promise.resolve();
 
 function withMemoryVerdictLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -1238,7 +1253,7 @@ async function resolveCachedBotProfile(): Promise<{
 }
 
 async function processDueScheduledDraftsOnServer(): Promise<number> {
-  if (schedulerBusy) return 0;
+  if (schedulerBusy || agiCycleBusy) return 0;
   const now = Date.now();
   if (now - lastSchedulerCheckAt < 5_000) return 0;
   lastSchedulerCheckAt = now;
@@ -1257,6 +1272,33 @@ async function processDueScheduledDraftsOnServer(): Promise<number> {
     const nextDraft = dueDrafts[0];
     const bodyText = nextDraft.amharicText.trim() || nextDraft.sourceText.trim();
     if (!bodyText) return 0;
+
+    // Hard single-post-ID & fingerprint guard before polishing/sending
+    const preGuardCheck = publishGuard.isAlreadyPublished(
+      {
+        targetChannel,
+        postIds: [nextDraft.id, nextDraft.sourcePostId],
+        text: bodyText,
+        mediaItems: nextDraft.mediaItems,
+      },
+      now
+    );
+    if (preGuardCheck.blocked) {
+      if (preGuardCheck.reason === 'already_published') {
+        const dropIds = [nextDraft.sourcePostId].filter((id): id is string => Boolean(id && id.trim()));
+        removePublishedPostsFromServerWorkspace(dropIds);
+        sharedWorkspaceState = {
+          ...sharedWorkspaceState,
+          drafts: sharedWorkspaceState.drafts.filter((d) => d.id !== nextDraft.id),
+          deletedDraftIds: Array.from(
+            new Set([...(sharedWorkspaceState.deletedDraftIds ?? []), nextDraft.id])
+          ).slice(-300),
+          updatedAt: Date.now(),
+        };
+        persistWorkspaceState();
+      }
+      return 0;
+    }
 
     const pool = getSyncedGeminiPool();
     const linkedSourcePost = nextDraft.sourcePostId
@@ -1337,16 +1379,65 @@ async function processDueScheduledDraftsOnServer(): Promise<number> {
     const finalText =
       polished.ok && polished.polishedText ? polished.polishedText : bodyText;
 
-    const result = await publishToTelegramChannel({
-      botToken,
+    const claim = publishGuard.acquire({
       targetChannel,
+      postIds: [nextDraft.id, nextDraft.sourcePostId],
       text: finalText,
       mediaItems: nextDraft.mediaItems,
-      downloadMtprotoMediaFn: downloadMtprotoMessageMedia,
     });
+    if (!claim.allowed) {
+      if (claim.reason === 'already_published') {
+        const dropIds = [nextDraft.sourcePostId].filter((id): id is string => Boolean(id && id.trim()));
+        removePublishedPostsFromServerWorkspace(dropIds);
+        sharedWorkspaceState = {
+          ...sharedWorkspaceState,
+          drafts: sharedWorkspaceState.drafts.filter((d) => d.id !== nextDraft.id),
+          deletedDraftIds: Array.from(
+            new Set([...(sharedWorkspaceState.deletedDraftIds ?? []), nextDraft.id])
+          ).slice(-300),
+          updatedAt: Date.now(),
+        };
+        persistWorkspaceState();
+      }
+      return 0;
+    }
+
+    let result: Awaited<ReturnType<typeof publishToTelegramChannel>>;
+    try {
+      result = await publishToTelegramChannel({
+        botToken,
+        targetChannel,
+        text: finalText,
+        mediaItems: nextDraft.mediaItems,
+        downloadMtprotoMediaFn: downloadMtprotoMessageMedia,
+      });
+    } catch (err) {
+      publishGuard.markFailed(claim.keys, { uncertain: true });
+      throw err;
+    }
+
+    if (!result.ok) {
+      publishGuard.markFailed(claim.keys, {
+        uncertain: isAmbiguousTelegramFailure(result.error),
+      });
+    }
 
     if (result.ok) {
       const sentAt = Date.now();
+      publishGuard.markSent(claim.keys, result.messageId ?? null, sentAt);
+      // Also record the raw pre-polish body fingerprint so re-polishing cannot duplicate
+      publishGuard.seedPublishedRecords({
+        targetChannel: result.chatId ?? targetChannel,
+        drafts: [
+          {
+            ...nextDraft,
+            amharicText: bodyText,
+            status: 'published',
+            publishedAt: sentAt,
+            telegramMessageId: result.messageId ?? null,
+          },
+        ],
+      });
       await withMemoryVerdictLock(async () => {
         const baseMem = verification.enrichedMemory;
         storyMemories = recordStoryMemory(storyMemories, {
@@ -1443,10 +1534,17 @@ async function runAutonomousAgiCycleOnServer(options?: {
     const workingHours = getEffectiveWorkingHours(sharedWorkspaceState.publisherConfig);
     const mtprotoConnected = Boolean(getMtprotoStatusSnapshot().connected);
 
+    const { publishedIds, publishedFingerprints } = publishGuard.getPublishedSetsForChannel(
+      targetChannel,
+      nowMs
+    );
+
     const rawCandidates = buildCandidatePool({
       posts: sharedWorkspaceState.posts,
       drafts: sharedWorkspaceState.drafts,
       nowMs,
+      publishedIds,
+      publishedFingerprints,
     });
 
     // Dedicated Pre-AGI Loop Verification Agent runs strictly BEFORE the AGI Director's verdict
@@ -1485,6 +1583,8 @@ async function runAutonomousAgiCycleOnServer(options?: {
       mtprotoConnected,
       nowMs,
       preVerifiedCandidates: preAgiLoop.approvedCandidates,
+      publishedIds,
+      publishedFingerprints,
     });
 
     if (director.aiWarning?.paused) {
@@ -1596,6 +1696,43 @@ async function runAutonomousAgiCycleOnServer(options?: {
         continue;
       }
 
+      // HARD CODE GUARD: Even if the model tries to post_now, schedule_slot, or hold_for_window
+      // an already-published post ID or duplicate fingerprint, reject it permanently.
+      const guardCheck = publishGuard.isAlreadyPublished(
+        {
+          targetChannel: watermarkTarget,
+          postIds: [sourcePost?.id, existingDraft?.id, existingDraft?.sourcePostId],
+          text: bodyText,
+          mediaItems,
+        },
+        nowMs
+      );
+      if (guardCheck.blocked && guardCheck.reason === 'already_published') {
+        if (sourcePost) removedPostIds.push(sourcePost.id);
+        if (existingDraft) {
+          removedDraftIds.push(existingDraft.id);
+          if (existingDraft.sourcePostId) removedPostIds.push(existingDraft.sourcePostId);
+        }
+        decisionRecords.push(
+          toAgiDecisionRecord({
+            decision: {
+              ...decision,
+              action: 'skip_reject',
+              scheduledForMs: null,
+              queueOrder: 0,
+              reasoning: `[Hard Dedup Guard] Blocked re-${decision.action}: already published to ${watermarkTarget}.`,
+            },
+            previewText: bodyText,
+            executed: true,
+            decidedAt: nowMs,
+          })
+        );
+        continue;
+      }
+      if (guardCheck.blocked) {
+        continue;
+      }
+
       if (decision.action === 'post_now') {
         const canSendLive =
           options?.executeLive !== false &&
@@ -1607,17 +1744,65 @@ async function runAutonomousAgiCycleOnServer(options?: {
           const finalText = bodyText.includes(expectedWatermark)
             ? bodyText
             : applyBottomWatermark(bodyText, watermarkTarget);
-          const pubResult = await publishToTelegramChannel({
-            botToken,
+          const claim = publishGuard.acquire({
             targetChannel,
+            postIds: [sourcePost?.id, existingDraft?.id, existingDraft?.sourcePostId],
             text: finalText,
             mediaItems,
-            downloadMtprotoMediaFn: downloadMtprotoMessageMedia,
           });
+          if (!claim.allowed) {
+            if (claim.reason === 'already_published') {
+              if (sourcePost) removedPostIds.push(sourcePost.id);
+              if (existingDraft) {
+                removedDraftIds.push(existingDraft.id);
+                if (existingDraft.sourcePostId) removedPostIds.push(existingDraft.sourcePostId);
+              }
+            }
+            decisionRecords.push(
+              toAgiDecisionRecord({
+                decision: {
+                  ...decision,
+                  action: 'skip_reject',
+                  scheduledForMs: null,
+                  queueOrder: 0,
+                  reasoning: `[Hard Dedup Guard] Blocked post_now (${claim.reason}) for ${targetChannel}.`,
+                },
+                previewText: finalText,
+                executed: true,
+                decidedAt: nowMs,
+              })
+            );
+            continue;
+          }
+
+          let pubResult: Awaited<ReturnType<typeof publishToTelegramChannel>>;
+          try {
+            pubResult = await publishToTelegramChannel({
+              botToken,
+              targetChannel,
+              text: finalText,
+              mediaItems,
+              downloadMtprotoMediaFn: downloadMtprotoMessageMedia,
+            });
+          } catch (err) {
+            publishGuard.markFailed(claim.keys, { uncertain: true });
+            throw err;
+          }
+
+          if (!pubResult.ok) {
+            publishGuard.markFailed(claim.keys, {
+              uncertain: isAmbiguousTelegramFailure(pubResult.error),
+            });
+          }
 
           if (pubResult.ok) {
             publishedNowCount += 1;
             lastPublishedAtNext = nowMs;
+            publishGuard.markSent(claim.keys, pubResult.messageId ?? null, nowMs);
+            if (sourcePostId) {
+              removePublishedPostsFromServerWorkspace([sourcePostId]);
+              persistWorkspaceState();
+            }
             const memPostId = sourcePostId ?? existingDraft?.id ?? `agi-${nowMs}`;
 
             await withMemoryVerdictLock(async () => {
@@ -4582,15 +4767,49 @@ app.post('/api/ai/journalist-polish', async (req, res) => {
     return;
   }
 
-  const pubResult = await publishToTelegramChannel({
-    botToken: token,
+  const claim = publishGuard.acquire({
     targetChannel,
+    postIds: [postId, sourcePostId, draftId],
     text: polished.polishedText,
     mediaItems,
-    downloadMtprotoMediaFn: downloadMtprotoMessageMedia,
   });
+  if (!claim.allowed) {
+    res.status(409).json({
+      ok: false,
+      duplicate: true,
+      reason: claim.reason,
+      polishedText: polished.polishedText,
+      archetype: polished.archetype,
+      editSummary: polished.editSummary,
+      usedFallback: Boolean(polished.usedFallback),
+      published: false,
+      error:
+        claim.reason === 'in_flight'
+          ? 'This post is currently being sent to Telegram. Duplicate send blocked.'
+          : 'This post (or identical content) was already published to the channel. Duplicate send blocked.',
+      aiWarning: polished.aiWarning,
+    });
+    return;
+  }
+
+  let pubResult: Awaited<ReturnType<typeof publishToTelegramChannel>>;
+  try {
+    pubResult = await publishToTelegramChannel({
+      botToken: token,
+      targetChannel,
+      text: polished.polishedText,
+      mediaItems,
+      downloadMtprotoMediaFn: downloadMtprotoMessageMedia,
+    });
+  } catch (err) {
+    publishGuard.markFailed(claim.keys, { uncertain: true });
+    throw err;
+  }
 
   if (!pubResult.ok) {
+    publishGuard.markFailed(claim.keys, {
+      uncertain: isAmbiguousTelegramFailure(pubResult.error),
+    });
     res.status(400).json({
       ok: false,
       polishedText: polished.polishedText,
@@ -4606,6 +4825,7 @@ app.post('/api/ai/journalist-polish', async (req, res) => {
 
   const publishedAt = Date.now();
   const resolvedChatId = pubResult.chatId ?? targetChannel;
+  publishGuard.markSent(claim.keys, pubResult.messageId ?? null, publishedAt);
 
   await withMemoryVerdictLock(async () => {
     const targetMemPostId = postId ?? sourcePostId ?? draftId ?? `pub-${publishedAt}`;
@@ -4863,21 +5083,53 @@ app.post('/api/telegram/publish', async (req, res) => {
   const draftId = typeof req.body?.draftId === 'string' ? req.body.draftId : null;
   const postId = typeof req.body?.postId === 'string' ? req.body.postId : null;
 
-  const result = await publishToTelegramChannel({
-    botToken: token,
+  const linkedDraftCheck = draftId
+    ? sharedWorkspaceState.drafts.find((d) => d.id === draftId)
+    : undefined;
+  const claim = publishGuard.acquire({
     targetChannel,
+    postIds: [postId, draftId, linkedDraftCheck?.sourcePostId],
     text,
     mediaItems,
-    downloadMtprotoMediaFn: downloadMtprotoMessageMedia,
   });
+  if (!claim.allowed) {
+    res.status(409).json({
+      ok: false,
+      duplicate: true,
+      reason: claim.reason,
+      error:
+        claim.reason === 'in_flight'
+          ? 'This post is currently being sent to Telegram. Duplicate send blocked.'
+          : 'This post (or identical content) was already published to the channel. Duplicate send blocked.',
+    });
+    return;
+  }
+
+  let result: Awaited<ReturnType<typeof publishToTelegramChannel>>;
+  try {
+    result = await publishToTelegramChannel({
+      botToken: token,
+      targetChannel,
+      text,
+      mediaItems,
+      downloadMtprotoMediaFn: downloadMtprotoMessageMedia,
+    });
+  } catch (err) {
+    publishGuard.markFailed(claim.keys, { uncertain: true });
+    throw err;
+  }
 
   if (!result.ok) {
+    publishGuard.markFailed(claim.keys, {
+      uncertain: isAmbiguousTelegramFailure(result.error),
+    });
     res.status(400).json({ ok: false, error: result.error });
     return;
   }
 
   const publishedAt = Date.now();
   const resolvedChatId = result.chatId ?? targetChannel;
+  publishGuard.markSent(claim.keys, result.messageId ?? null, publishedAt);
   const linkedPost = postId
     ? sharedWorkspaceState.posts.find((p) => p.id === postId)
     : undefined;
@@ -5155,16 +5407,49 @@ app.post('/api/ai/agent', async (req, res) => {
     }
     const finalText = polished.ok && polished.polishedText ? polished.polishedText : decision.amharicText;
     const token = getEffectiveBotToken();
-    const pubResult = await publishToTelegramChannel({
-      botToken: token,
+    const claim = publishGuard.acquire({
       targetChannel,
+      postIds: [postId, sourcePostId],
       text: finalText,
       mediaItems,
-      downloadMtprotoMediaFn: downloadMtprotoMessageMedia,
     });
+    if (!claim.allowed) {
+      res.status(409).json({
+        ok: false,
+        duplicate: true,
+        published: false,
+        reason: claim.reason,
+        error:
+          claim.reason === 'in_flight'
+            ? 'This post is currently being sent to Telegram. Duplicate send blocked.'
+            : 'This post (or identical content) was already published to the channel. Duplicate send blocked.',
+      });
+      return;
+    }
+
+    let pubResult: Awaited<ReturnType<typeof publishToTelegramChannel>>;
+    try {
+      pubResult = await publishToTelegramChannel({
+        botToken: token,
+        targetChannel,
+        text: finalText,
+        mediaItems,
+        downloadMtprotoMediaFn: downloadMtprotoMessageMedia,
+      });
+    } catch (err) {
+      publishGuard.markFailed(claim.keys, { uncertain: true });
+      throw err;
+    }
+
+    if (!pubResult.ok) {
+      publishGuard.markFailed(claim.keys, {
+        uncertain: isAmbiguousTelegramFailure(pubResult.error),
+      });
+    }
 
     if (pubResult.ok) {
       const publishedAt = Date.now();
+      publishGuard.markSent(claim.keys, pubResult.messageId ?? null, publishedAt);
       await withMemoryVerdictLock(async () => {
         const memPostId = postId ?? sourcePostId ?? `agent-${publishedAt}`;
         const existingMem = storyMemories.find(

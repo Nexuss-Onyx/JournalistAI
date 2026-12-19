@@ -405,6 +405,44 @@ class DiskStorageBackend {
     }
   }
 
+  loadPublishClaims(): Record<
+    string,
+    { state: string; claimed_at: number; message_id?: number | null }
+  > {
+    try {
+      const data = this.readFileSync();
+      return data?.publishClaims && typeof data.publishClaims === 'object'
+        ? { ...data.publishClaims }
+        : {};
+    } catch (err) {
+      this.lastDiskError = err instanceof Error ? err.message : String(err);
+      return {};
+    }
+  }
+
+  async savePublishClaims(
+    claims: Record<
+      string,
+      { state: string; claimed_at: number; message_id?: number | null }
+    >
+  ): Promise<void> {
+    try {
+      const existing = this.readFileSync();
+      const next: PersistedDataFile = {
+        version: 1,
+        updatedAt: Date.now(),
+        appState: existing?.appState ?? createEmptyPersistedAppStateInline(),
+        lastPublishedAt: existing?.lastPublishedAt ?? 0,
+        publishClaims: claims,
+        clientSessions: existing?.clientSessions ?? {},
+        mediaObjects: existing?.mediaObjects ?? {},
+      };
+      await this.persistDataFile(next);
+    } catch (err) {
+      this.lastDiskError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   async tryClaimPublish(
     claimKey: string,
     options: { staleMs?: number; retryMs?: number } = {}
@@ -419,33 +457,26 @@ class DiskStorageBackend {
       const claims = existing?.publishClaims ?? {};
 
       for (const [key, c] of Object.entries(claims)) {
-        if (
-          c.state === 'sent' &&
-          (key === claimKey || key.endsWith(`:${identity}`))
-        ) {
+        if (key !== claimKey && !key.endsWith(`:${identity}`)) continue;
+        if (c.state === 'sent') {
           return { claimed: false, alreadySent: true };
         }
-      }
-
-      let claimed = false;
-      const nextClaims: Record<string, { state: string; claimed_at: number; message_id?: number | null }> = { ...claims };
-      for (const [key, c] of Object.entries(nextClaims)) {
-        const isSameOrStale = key === claimKey;
-        const isStaleSending =
-          c.state === 'sending' && typeof c.claimed_at === 'number' && now - c.claimed_at >= staleMs;
-        const isStaleFailed =
-          c.state === 'failed' && typeof c.claimed_at === 'number' && now - c.claimed_at >= retryMs;
-        if (isSameOrStale || isStaleSending || isStaleFailed) {
-          nextClaims[key] = { state: 'sending', claimed_at: now };
-          claimed = true;
-          break;
+        if (c.state === 'sending' && typeof c.claimed_at === 'number' && now - c.claimed_at < staleMs) {
+          return { claimed: false, alreadySent: false };
+        }
+        if (
+          (c.state === 'failed' || c.state === 'uncertain') &&
+          typeof c.claimed_at === 'number' &&
+          now - c.claimed_at < retryMs
+        ) {
+          return { claimed: false, alreadySent: false };
         }
       }
 
-      if (!claimed) {
-        nextClaims[claimKey] = { state: 'sending', claimed_at: now };
-        claimed = true;
-      }
+      const nextClaims: Record<string, { state: string; claimed_at: number; message_id?: number | null }> = {
+        ...claims,
+        [claimKey]: { state: 'sending', claimed_at: now },
+      };
 
       const next: PersistedDataFile = {
         version: 1,
@@ -459,8 +490,9 @@ class DiskStorageBackend {
       await this.persistDataFile(next);
 
       return { claimed: true, alreadySent: false };
-    } catch {
-      return { claimed: true, alreadySent: false };
+    } catch (err) {
+      this.lastDiskError = err instanceof Error ? err.message : String(err);
+      return { claimed: false, alreadySent: false };
     }
   }
 

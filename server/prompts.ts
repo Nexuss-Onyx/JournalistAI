@@ -450,6 +450,7 @@ export function sanitizeProcessedAmharic(rawOutput: string): string {
     .replace(/[\u10A0-\u10FF]ን\s+ቻፕማን/g, 'ጆን ቻፕማን')
     // Fix mixed-script club/name corruption BEFORE stripping foreign script glyphs
     .replace(/ቦርንማ(?:وث|ውث|وዝ)/g, 'ቦርንማውዝ')
+    .replace(/ስለ\s*બાળነቱ/g, 'ስለ ልጅነቱ')
     .replace(/ሪሻርሊሶን/g, 'ሪቻርልሰን')
     .replace(/ኳንሳህ/g, 'ኮንሳ')
     .replace(/ማቴኡስ/g, 'ማትያስ')
@@ -473,8 +474,8 @@ export function sanitizeProcessedAmharic(rawOutput: string): string {
     .replace(/አርጀንቲናዊው\s+ሰልጣኝ/g, 'አርጀንቲናዊው አሰልጣኝ')
     // Fix chopped/dropped-letter hair-shaving typo ("እንደሚላ" -> "እንደሚላጭ")
     .replace(/ፀጉሩን\s+እንደሚላ(?=\s|[።፣»")]|$)/g, 'ፀጉሩን እንደሚላጭ')
-    // Strip stray Georgian, Bengali, Greek, Arabic, Cyrillic script glyphs mixed into Amharic output
-    .replace(/[\u10A0-\u10FF\u0980-\u09FF\u0370-\u03FF\u0600-\u06FF\u0400-\u04FF]/g, '')
+    // Strip stray Georgian, Bengali, Gujarati, Greek, Arabic, Cyrillic script glyphs mixed into Amharic output
+    .replace(/[\u10A0-\u10FF\u0980-\u09FF\u0A80-\u0AFF\u0370-\u03FF\u0600-\u06FF\u0400-\u04FF]/g, '')
     // Clean up spacing artifacts caused by stripped glyphs or punctuation
     .replace(/[ \t]+\n/g, '\n')
     .replace(/[ \t]{2,}/g, ' ')
@@ -497,6 +498,7 @@ const SCRIPT_DETECTORS: Array<[string, RegExp]> = [
   ['Cyrillic', /\p{Script=Cyrillic}/u],
   ['Georgian', /\p{Script=Georgian}/u],
   ['Bengali', /\p{Script=Bengali}/u],
+  ['Gujarati', /\p{Script=Gujarati}/u],
   ['Greek', /\p{Script=Greek}/u],
   ['Hebrew', /\p{Script=Hebrew}/u],
   ['Devanagari', /\p{Script=Devanagari}/u],
