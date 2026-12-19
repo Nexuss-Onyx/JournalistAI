@@ -41,6 +41,11 @@ export interface LoadedPreAgiVerdictPrompts {
   skillGuide: string;
 }
 
+export interface LoadedGoodMorningNightPrompts {
+  systemPrompt: string;
+  skillGuide: string;
+}
+
 const FALLBACK_SYSTEM_PROMPT =
   'You are a strict bilingual Ethiopian sports translator-journalist. First reject pure ads or empty noise and strip unrelated bottom sponsor lines. Stage 1: translate completely and line by line into natural native football English (resolving all names and idioms accurately in English first). Stage 2: translate ONLY from that clean English into very natural, everyday conversational Ethiopian Amharic—casual simple singular he/she verbs (e.g. ቢያደርገውም / ብታደርገውም, ጽፏል, አለ), NEVER stiff honorific plurals like ቢያደርጉትም—preserving exact meaning, line breaks, and direct 1st/2nd person inside quotes. Always put spaces between first and last names (e.g. ማውሪሲዮ ፖቼቲኖ, ፋብሪዝዮ ሮማኖ, ሳሙኤል ላክኸርስት), never chop or stutter words, and output pure Ethiopic script with zero foreign glyphs.';
 
@@ -89,6 +94,7 @@ let cachedCoherenceAuditorPrompts: LoadedCoherenceAuditorPrompts | null = null;
 let cachedTriagePrompts: LoadedTriagePrompts | null = null;
 let cachedAgiAdminPrompts: LoadedAgiAdminPrompts | null = null;
 let cachedPreAgiVerdictPrompts: LoadedPreAgiVerdictPrompts | null = null;
+let cachedGoodMorningNightPrompts: LoadedGoodMorningNightPrompts | null = null;
 
 function resolvePromptFile(fileName: string): string | null {
   const candidates = [
@@ -619,4 +625,40 @@ export function loadTriagePrompts(forceReload = false): LoadedTriagePrompts {
 
   cachedTriagePrompts = { systemPrompt, skillGuide };
   return cachedTriagePrompts;
+}
+
+const FALLBACK_GOOD_MORNING_NIGHT_SYSTEM =
+  'You are a warm, loyal Ethiopian Manchester United fan-family host writing fresh, varied Good Morning and Good Night posts. Never repeat fixed templates. For Good Night, open with a warm wish, summarize all of today\'s published news in one effortless coherent bullet list with ZERO timestamps or generic time-of-day phrases (never በከሰአቱ, በጠዋቱ, በምሽቱ, or clock times), add a friendly invite to join our other community pages, include all 5 exact promo links verbatim, and end with the double channel watermark.';
+
+const FALLBACK_GOOD_MORNING_NIGHT_SKILL =
+  'Rotate opening tone naturally against recentGreetings. Zero invented facts, zero mocking club emojis, zero Bible-style endings. Include exact 5 links: @Man_united_ethio_fans_group, https://t.me/+hktBjWsqFv5lNjU0, https://t.me/+LgcQJWI36JZhZmY0, https://www.youtube.com/live/ALv4pOFnpZc?si=WU_q4ehfHC2KeYaR, https://vt.tiktok.com/ZSpNX1uyg/.';
+
+export function loadGoodMorningNightPrompts(
+  forceReload = false
+): LoadedGoodMorningNightPrompts {
+  if (cachedGoodMorningNightPrompts && !forceReload) {
+    return cachedGoodMorningNightPrompts;
+  }
+
+  const systemPrompt =
+    resolvePromptFile('good-morning-night-system-prompt.md') ||
+    FALLBACK_GOOD_MORNING_NIGHT_SYSTEM;
+  const skillGuide =
+    resolvePromptFile('good-morning-night-skill.md') ||
+    FALLBACK_GOOD_MORNING_NIGHT_SKILL;
+
+  cachedGoodMorningNightPrompts = { systemPrompt, skillGuide };
+  return cachedGoodMorningNightPrompts;
+}
+
+export function buildGoodMorningNightSystemInstruction(
+  watermarkHandle = '@united_editor'
+): string {
+  const { systemPrompt, skillGuide } = loadGoodMorningNightPrompts();
+  const normalizedHandle = normalizeWatermarkHandle(watermarkHandle);
+  const base = `${systemPrompt}\n\n---\n\n${skillGuide}`;
+  if (normalizedHandle === '@united_editor') {
+    return base;
+  }
+  return `${base}\n\n---\n\nActive destination watermark handle for this post: \`${normalizedHandle}\` (place stacked twice at the very bottom).`;
 }

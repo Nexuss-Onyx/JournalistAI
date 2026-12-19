@@ -73,10 +73,10 @@ Most items below require **substantial, high-precision markdown upgrades** (syst
 ---
 
 ## Priority 2 — Good Morning / Good Night Posts (Markdown + Minimal Code)
-- [ ] Good Morning: dynamic model post, warm natural Man Utd voice, group promotion block
-- [ ] Good Night: dynamic model post, good-night wish + one coherent flowing day summary + group promotion links at bottom
-- [ ] No timestamps, no `በከሰአቱ`, no generic time/location indicators
-- [ ] Group promotion links block:
+- [x] Good Morning: dynamic AI post (`prompts/good-morning-night-{system-prompt,skill}.md` + `server/dailyGreetingAgent.ts`), warm natural Man Utd voice, group promotion block, fires FIRST at `07:00 EAT` (`1:00 ጠዋት`)
+- [x] Good Night: dynamic AI post, good-night wish + one coherent flowing bullet-point day summary + group promotion links at bottom, fires in closing window before `00:00 EAT` (`6:00 ሌሊት`)
+- [x] No timestamps, no `በከሰአቱ`, no generic time/location indicators (enforced in prompt + deterministic stripper `stripTimeLocationPhrases`)
+- [x] Group promotion links block (guaranteed exact 5 verbatim via `ensurePromoLinksFooter`):
   - ግሩፓችን `@Man_united_ethio_fans_group`
   - የፎቶ ቻናላችን `https://t.me/+hktBjWsqFv5lNjU0`
   - የጎል ቻናላችን `https://t.me/+LgcQJWI36JZhZmY0`

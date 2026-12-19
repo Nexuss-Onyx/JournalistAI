@@ -75,6 +75,11 @@ import {
   toAgiDecisionRecord,
 } from './server/agiAdminAgent.js';
 import {
+  collectTodaysPublishedStories,
+  generateDailyGreetingPost,
+  type DailyGreetingKind,
+} from './server/dailyGreetingAgent.js';
+import {
   GEMINI_TEXT_MODEL,
   GeminiKeyPool,
   isThinkingUnsupportedError,
@@ -1572,10 +1577,12 @@ async function runAutonomousAgiCycleOnServer(options?: {
     // - 00:10–05:59 EAT (6:10–11:59 ሌሊት): CLOSED deep sleep — zero LLM calls, queue held untouched.
     // - 06:00–06:59 EAT (12:00–12:59 ጠዋት): pre-dawn prep — LLM dedup/reorder allowed, zero channel posts.
     // - 00:00–00:09 EAT (6:00–6:09 ሌሊት): midnight hard no-post stop — settle only, zero channel posts.
+    const prevAgiState = sharedWorkspaceState.agiState;
     const sleepState = getSleepWakePhase(nowMs, {
       timezone: workingHours.timezone,
       workingStartHour: workingHours.startHour,
       workingEndHour: workingHours.endHour,
+      morningGreetingSentDateKey: prevAgiState?.morningGreetingSentDateKey ?? null,
     });
     if (!sleepState.allowLlmCalls) {
       if (sharedWorkspaceState.agiState) {
@@ -1599,6 +1606,127 @@ async function runAutonomousAgiCycleOnServer(options?: {
     }
 
     const effectiveExecuteLive = options?.executeLive !== false && sleepState.allowChannelPost;
+
+    // Daily Good Morning (FIRST post at 07:00 EAT / 1:00 ጠዋት) & Good Night (23:50–23:59 EAT / 5:50–5:59 ምሽት)
+    // Dynamic AI-generated copy with exact 5 promo links; ZERO hardcoded greeting fallback.
+    let morningGreetingSentDateKey = prevAgiState?.morningGreetingSentDateKey ?? null;
+    let nightGreetingSentDateKey = prevAgiState?.nightGreetingSentDateKey ?? null;
+    let recentGreetings = [...(prevAgiState?.recentGreetings ?? [])].slice(-6);
+    if (
+      effectiveExecuteLive &&
+      Boolean(sharedWorkspaceState.publisherConfig.autonomousPostEnabled) &&
+      Boolean(botToken) &&
+      Boolean(targetChannel) &&
+      !pool.isPaused() &&
+      pool.hasKeys()
+    ) {
+      const clockNow = getTemporalContext(nowMs, {
+        workingStartHour: workingHours.startHour,
+        workingEndHour: workingHours.endHour,
+        timezone: workingHours.timezone,
+        morningGreetingSentDateKey,
+      });
+      const todayKey = clockNow.dateKey;
+      const shouldSendMorning =
+        sleepState.phase === 'active' &&
+        clockNow.hour >= 7 &&
+        clockNow.hour < 12 &&
+        morningGreetingSentDateKey !== todayKey;
+      const shouldSendNight =
+        sleepState.phase === 'closing_grace' &&
+        sleepState.allowChannelPost &&
+        nightGreetingSentDateKey !== todayKey;
+      const greetingKind: DailyGreetingKind | null = shouldSendMorning
+        ? 'morning'
+        : shouldSendNight
+          ? 'night'
+          : null;
+
+      if (greetingKind) {
+        const canonicalId = `daily-greeting:${greetingKind}:${todayKey}`;
+        const preCheck = publishGuard.isAlreadyPublished(
+          { targetChannel, postIds: [canonicalId], text: canonicalId },
+          nowMs
+        );
+        if (!preCheck.blocked) {
+          const todaysStories =
+            greetingKind === 'night'
+              ? collectTodaysPublishedStories({
+                  drafts: sharedWorkspaceState.drafts,
+                  storyMemories,
+                  dateKey: todayKey,
+                  timezone: workingHours.timezone,
+                })
+              : [];
+          const greeting = await generateDailyGreetingPost({
+            kind: greetingKind,
+            pool,
+            dateKey: todayKey,
+            targetChannel,
+            todaysStories,
+            recentGreetings,
+          });
+          if (greeting.ok && greeting.text) {
+            const claim = publishGuard.acquire({
+              targetChannel,
+              postIds: [canonicalId],
+              text: greeting.text,
+            });
+            if (claim.allowed) {
+              try {
+                const pub = await publishToTelegramChannel({
+                  botToken,
+                  targetChannel,
+                  text: greeting.text,
+                  mediaItems: [],
+                });
+                if (pub.ok) {
+                  publishGuard.markSent(claim.keys, pub.messageId ?? null, nowMs);
+                  if (greetingKind === 'morning') {
+                    morningGreetingSentDateKey = todayKey;
+                  } else {
+                    nightGreetingSentDateKey = todayKey;
+                  }
+                  recentGreetings = [...recentGreetings, greeting.text.slice(0, 320)].slice(-6);
+                  sharedWorkspaceState = {
+                    ...sharedWorkspaceState,
+                    publisherConfig: {
+                      ...sharedWorkspaceState.publisherConfig,
+                      lastPublishedAt: nowMs,
+                    },
+                    agiState: {
+                      ...(sharedWorkspaceState.agiState ?? {
+                        adminTitle: AGI_ADMIN_TITLE,
+                        lastCycleAt: nowMs,
+                        lastCycleSummary: null,
+                        lastTemporalNote: null,
+                        publishedTodayCount: 0,
+                        nextScheduledAt: null,
+                        recentDecisions: [],
+                      }),
+                      morningGreetingSentDateKey,
+                      nightGreetingSentDateKey,
+                      recentGreetings,
+                    },
+                    updatedAt: nowMs,
+                  };
+                  persistWorkspaceState();
+                } else {
+                  publishGuard.markFailed(claim.keys, {
+                    uncertain: isAmbiguousTelegramFailure(pub.error),
+                  });
+                }
+              } catch {
+                publishGuard.markFailed(claim.keys, { uncertain: true });
+              }
+            }
+          }
+        } else if (preCheck.reason === 'already_published') {
+          if (greetingKind === 'morning') morningGreetingSentDateKey = todayKey;
+          else nightGreetingSentDateKey = todayKey;
+        }
+      }
+    }
 
     const { publishedIds, publishedFingerprints } = publishGuard.getPublishedSetsForChannel(
       targetChannel,
@@ -2113,6 +2241,9 @@ async function runAutonomousAgiCycleOnServer(options?: {
         ...decisionRecords,
         ...(sharedWorkspaceState.agiState?.recentDecisions ?? []),
       ].slice(0, 20),
+      morningGreetingSentDateKey,
+      nightGreetingSentDateKey,
+      recentGreetings,
     };
 
     sharedWorkspaceState = {

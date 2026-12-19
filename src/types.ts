@@ -253,6 +253,9 @@ export interface AgiWorkspaceState {
   publishedTodayCount: number;
   nextScheduledAt: number | null;
   recentDecisions: AgiDecisionRecord[];
+  morningGreetingSentDateKey?: string | null;
+  nightGreetingSentDateKey?: string | null;
+  recentGreetings?: string[];
 }
 
 export interface PublisherConfig {
