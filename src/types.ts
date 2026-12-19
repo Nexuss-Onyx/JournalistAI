@@ -272,6 +272,46 @@ export interface PublisherConfig {
   workingTimezone?: string;
 }
 
+export type ReinforcementStage =
+  | 'translation'
+  | 'coherence'
+  | 'journalist'
+  | 'pre_agi'
+  | 'consistency'
+  | 'agi_admin'
+  | 'daily_greeting'
+  | 'all';
+
+export type ReinforcementScope =
+  | 'word_ban'
+  | 'term_fix'
+  | 'grammar_tense'
+  | 'tone_voice'
+  | 'formatting'
+  | 'filter_reject'
+  | 'freshness'
+  | 'general';
+
+export interface ReinforcementRule {
+  id: string;
+  header: string;
+  description: string;
+  content: string;
+  scope: ReinforcementScope;
+  stages: ReinforcementStage[];
+  avoidPatterns?: string[];
+  preferPatterns?: string[];
+  sourcePostId?: string | null;
+  sourceMessageId?: number | null;
+  highlightedQuote?: string | null;
+  createdByAdminId?: string | null;
+  createdAt: number;
+  updatedAt: number;
+  isSeed?: boolean;
+  hitCount?: number;
+  active: boolean;
+}
+
 export interface ComposerSessionDraft {
   editingDraftId: string | null;
   sourceText: string;

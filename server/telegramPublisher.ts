@@ -660,3 +660,63 @@ export async function publishToTelegramChannel(params: {
     chatId: normalized.chatId,
   };
 }
+
+/**
+ * Verifies via Telegram Bot API `getChatMember` that the caller is an admin or creator
+ * of the group/channel before accepting `/reinforce` feedback.
+ */
+export async function verifyTelegramGroupAdmin(params: {
+  botToken: string;
+  chatId: string;
+  userId: number;
+}): Promise<{ ok: boolean; isAdmin: boolean; status?: string; error?: string }> {
+  const res = await callTelegramBotApi<{ status?: string }>(params.botToken, 'getChatMember', {
+    chat_id: params.chatId,
+    user_id: params.userId,
+  });
+  if (!res.ok) {
+    return { ok: false, isAdmin: false, error: res.description };
+  }
+  const status = res.result?.status ?? '';
+  const isAdmin = status === 'creator' || status === 'administrator';
+  return { ok: true, isAdmin, status };
+}
+
+/**
+ * Silently edits a published Telegram channel message in place (caption for media posts,
+ * text for text-only posts). Treats Telegram's "message is not modified" as success.
+ */
+export async function editTelegramChannelMessage(params: {
+  botToken: string;
+  chatId: string;
+  messageId: number;
+  text: string;
+  hasMedia?: boolean;
+}): Promise<{ ok: boolean; unchanged?: boolean; error?: string }> {
+  const cleanText = normalizeCustomEmojiText(params.text).trim();
+  if (!cleanText) {
+    return { ok: false, error: 'Edited text is empty.' };
+  }
+
+  const method = params.hasMedia ? 'editMessageCaption' : 'editMessageText';
+  const payload = params.hasMedia
+    ? {
+        chat_id: params.chatId,
+        message_id: params.messageId,
+        caption: cleanText.slice(0, 1024),
+      }
+    : {
+        chat_id: params.chatId,
+        message_id: params.messageId,
+        text: cleanText.slice(0, 4096),
+      };
+
+  const res = await callTelegramBotApi(params.botToken, method, payload);
+  if (res.ok) {
+    return { ok: true };
+  }
+  if ((res.description ?? '').toLowerCase().includes('message is not modified')) {
+    return { ok: true, unchanged: true };
+  }
+  return { ok: false, error: res.description || `Failed to edit message via ${method}.` };
+}

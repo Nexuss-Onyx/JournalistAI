@@ -86,15 +86,15 @@ Most items below require **substantial, high-precision markdown upgrades** (syst
 ---
 
 ## Priority 3 — `/reinforce` Feedback System (Code Task)
-- [ ] Add `reinforcementFeedback` type to `src/types.ts`
-- [ ] Add reinforcement CRUD to `server/diskStorage.ts` (save/load/list/clear)
-- [ ] Create `server/reinforcement.ts` — load feedback, build reinforcement system prompt, apply to all AI stages
-- [ ] Add `/api/reinforce` POST route in `server.ts` — admin-only, reply to post/channel comment, store structured feedback
-- [ ] Wire reinforcement feedback into every AI stage via system prompt injection
+- [x] Add `ReinforcementRule` / `ReinforcementScope` / `ReinforcementStage` types to `src/types.ts`
+- [x] Add reinforcement persistence (`reinforcement-rules.json`) to `server/diskStorage.ts` (atomic load/save, isolated from main state overwrites)
+- [x] Create `server/reinforcement.ts` + `prompts/reinforce-{system-prompt,skill}.md` — silent edit-then-save agent, quote-and-reply parsing, seed-once starter rules, and stage-filtered runtime rendering
+- [x] Add `GET /api/reinforce`, `DELETE /api/reinforce/:id`, and dual-mode `POST /api/reinforce` (Telegram Bot webhook + authenticated workspace admin API) in `server.ts`
+- [x] Wire reinforcement feedback into every AI stage via runtime system prompt injection (`setReinforcementBlockProvider` in `server/prompts.ts`)
 
 ---
 
 ## Priority 4 — Verification & Release
 - [x] `npx --yes tsx --test src/utils/*.test.ts server/*.test.ts` passes
-- [ ] `npx tsc --noEmit` & `npm run build` pass after any future code changes
+- [x] `npx tsc --noEmit` & `npm run build` pass after any future code changes
 - [ ] Live deployment verification of `/api/health`, `/api/status`, `/api/cron/refresh`, `/api/reinforce`

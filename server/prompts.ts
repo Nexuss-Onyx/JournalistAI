@@ -46,6 +46,38 @@ export interface LoadedGoodMorningNightPrompts {
   skillGuide: string;
 }
 
+export interface LoadedReinforcePrompts {
+  systemPrompt: string;
+  skillGuide: string;
+}
+
+export type ReinforcementStageKey =
+  | 'translation'
+  | 'coherence'
+  | 'journalist'
+  | 'pre_agi'
+  | 'consistency'
+  | 'agi_admin'
+  | 'daily_greeting';
+
+let reinforcementBlockProvider: ((stage: ReinforcementStageKey) => string) | null = null;
+
+export function setReinforcementBlockProvider(
+  provider: ((stage: ReinforcementStageKey) => string) | null
+): void {
+  reinforcementBlockProvider = provider;
+}
+
+function appendRuntimeReinforcement(base: string, stage: ReinforcementStageKey): string {
+  if (!reinforcementBlockProvider) return base;
+  try {
+    const block = reinforcementBlockProvider(stage).trim();
+    return block ? `${base}\n\n---\n\n${block}` : base;
+  } catch {
+    return base;
+  }
+}
+
 const FALLBACK_SYSTEM_PROMPT =
   'You are a strict bilingual Ethiopian sports translator-journalist. First reject pure ads or empty noise and strip unrelated bottom sponsor lines. Stage 1: translate completely and line by line into natural native football English (resolving all names and idioms accurately in English first). Stage 2: translate ONLY from that clean English into very natural, everyday conversational Ethiopian Amharic—casual simple singular he/she verbs (e.g. ቢያደርገውም / ብታደርገውም, ጽፏል, አለ), NEVER stiff honorific plurals like ቢያደርጉትም—preserving exact meaning, line breaks, and direct 1st/2nd person inside quotes. Always put spaces between first and last names (e.g. ማውሪሲዮ ፖቼቲኖ, ፋብሪዝዮ ሮማኖ, ሳሙኤል ላክኸርስት), never chop or stutter words, and output pure Ethiopic script with zero foreign glyphs.';
 
@@ -95,6 +127,7 @@ let cachedTriagePrompts: LoadedTriagePrompts | null = null;
 let cachedAgiAdminPrompts: LoadedAgiAdminPrompts | null = null;
 let cachedPreAgiVerdictPrompts: LoadedPreAgiVerdictPrompts | null = null;
 let cachedGoodMorningNightPrompts: LoadedGoodMorningNightPrompts | null = null;
+let cachedReinforcePrompts: LoadedReinforcePrompts | null = null;
 
 function resolvePromptFile(fileName: string): string | null {
   const candidates = [
@@ -155,7 +188,7 @@ export function computeLengthGuidance(sourceText: string): {
 
 export function buildTranslationSystemInstruction(): string {
   const { systemPrompt, translationSkill } = loadEditorialPrompts();
-  return `${systemPrompt}\n\n---\n\n${translationSkill}`;
+  return appendRuntimeReinforcement(`${systemPrompt}\n\n---\n\n${translationSkill}`, 'translation');
 }
 
 export function buildStage2AmharicSystemInstruction(): string {
@@ -186,10 +219,11 @@ export function buildFinalJournalistSystemInstruction(watermarkHandle = '@united
   const { systemPrompt, skillGuide } = loadFinalJournalistPrompts();
   const normalizedHandle = normalizeWatermarkHandle(watermarkHandle);
   const base = `${systemPrompt}\n\n---\n\n${skillGuide}`;
-  if (normalizedHandle === '@united_editor') {
-    return base;
-  }
-  return `${base}\n\n---\n\nActive destination watermark handle for this post: \`${normalizedHandle}\` (place stacked twice at the very bottom).`;
+  const withHandle =
+    normalizedHandle === '@united_editor'
+      ? base
+      : `${base}\n\n---\n\nActive destination watermark handle for this post: \`${normalizedHandle}\` (place stacked twice at the very bottom).`;
+  return appendRuntimeReinforcement(withHandle, 'journalist');
 }
 
 export function loadConsistencyVerdictPrompts(
@@ -212,7 +246,7 @@ export function loadConsistencyVerdictPrompts(
 
 export function buildConsistencyVerdictSystemInstruction(): string {
   const { systemPrompt, skillGuide } = loadConsistencyVerdictPrompts();
-  return `${systemPrompt}\n\n---\n\n${skillGuide}`;
+  return appendRuntimeReinforcement(`${systemPrompt}\n\n---\n\n${skillGuide}`, 'consistency');
 }
 
 export function loadCoherenceAuditorPrompts(
@@ -236,10 +270,10 @@ export function loadCoherenceAuditorPrompts(
 export function buildCoherenceAuditorSystemInstruction(preserveFormatting = false): string {
   const { systemPrompt, skillGuide } = loadCoherenceAuditorPrompts();
   const base = `${systemPrompt}\n\n---\n\n${skillGuide}`;
-  if (!preserveFormatting) {
-    return base;
-  }
-  return `${base}\n\n---\n\n## Preserve Telegram Formatting Mode\nThis text is already formatted for Telegram. Keep clean \\n\\n paragraph pacing, bracketed source attributions, and stacked bottom watermark handles (e.g., @united_editor) intact while fixing any grammar, nickname/spelling errors (ማንኩኒያኖቹ -> ማንቹሪያኖቹ, አብሮ-ባለቤት -> ተባባሪ ባለቤት), archaic እነሆ connectors, stiff calques, lifeless phrasing, doubled ◍◍ bullets, or ungrounded top hashtags.`;
+  const modeBase = !preserveFormatting
+    ? base
+    : `${base}\n\n---\n\n## Preserve Telegram Formatting Mode\nThis text is already formatted for Telegram. Keep clean \\n\\n paragraph pacing, bracketed source attributions, and stacked bottom watermark handles (e.g., @united_editor) intact while fixing any grammar, nickname/spelling errors (ማንኩኒያኖቹ -> ማንቹሪያኖቹ, አብሮ-ባለቤት -> ተባባሪ ባለቤት), archaic እነሆ connectors, stiff calques, lifeless phrasing, doubled ◍◍ bullets, or ungrounded top hashtags.`;
+  return appendRuntimeReinforcement(modeBase, 'coherence');
 }
 
 export function loadAgiAdminPrompts(forceReload = false): LoadedAgiAdminPrompts {
@@ -259,7 +293,10 @@ export function loadAgiAdminPrompts(forceReload = false): LoadedAgiAdminPrompts 
 export function buildAgiAdminSystemInstruction(targetChannel = '@united_editor'): string {
   const { systemPrompt, skillGuide } = loadAgiAdminPrompts();
   const handle = normalizeWatermarkHandle(targetChannel);
-  return `${systemPrompt}\n\n---\n\n${skillGuide}\n\n---\n\nActive Destination Channel: \`${handle}\``;
+  return appendRuntimeReinforcement(
+    `${systemPrompt}\n\n---\n\n${skillGuide}\n\n---\n\nActive Destination Channel: \`${handle}\``,
+    'agi_admin'
+  );
 }
 
 export function loadPreAgiVerdictPrompts(
@@ -282,7 +319,7 @@ export function loadPreAgiVerdictPrompts(
 
 export function buildPreAgiVerdictSystemInstruction(): string {
   const { systemPrompt, skillGuide } = loadPreAgiVerdictPrompts();
-  return `${systemPrompt}\n\n---\n\n${skillGuide}`;
+  return appendRuntimeReinforcement(`${systemPrompt}\n\n---\n\n${skillGuide}`, 'pre_agi');
 }
 
 export function normalizeWatermarkHandle(handle?: string): string {
@@ -657,8 +694,35 @@ export function buildGoodMorningNightSystemInstruction(
   const { systemPrompt, skillGuide } = loadGoodMorningNightPrompts();
   const normalizedHandle = normalizeWatermarkHandle(watermarkHandle);
   const base = `${systemPrompt}\n\n---\n\n${skillGuide}`;
-  if (normalizedHandle === '@united_editor') {
-    return base;
+  const withHandle =
+    normalizedHandle === '@united_editor'
+      ? base
+      : `${base}\n\n---\n\nActive destination watermark handle for this post: \`${normalizedHandle}\` (place stacked twice at the very bottom).`;
+  return appendRuntimeReinforcement(withHandle, 'daily_greeting');
+}
+
+const FALLBACK_REINFORCE_SYSTEM =
+  'You are the silent Channel Reinforcement Learning & Post-Correction Agent triggered by admins via /reinforce. NEVER reply back to admins in chat. Return strict JSON: (1) editedPostText (surgically corrected channel post preserving untouched text, facts, and double watermark; or null for general feedback), (2) editSummary, and (3) rules array of atomic Header/Description/Content rules splitting multi-point feedback cleanly with corrected grammar.';
+
+const FALLBACK_REINFORCE_SKILL =
+  'Respect highlightedQuote (Telegram Quote & Reply) as the primary surgical edit anchor. Decompose long multi-point feedback into atomic rules with header, description, content, scope, stages, avoidPatterns, and preferPatterns. Refine existing matching headers instead of duplicating.';
+
+export function loadReinforcePrompts(forceReload = false): LoadedReinforcePrompts {
+  if (cachedReinforcePrompts && !forceReload) {
+    return cachedReinforcePrompts;
   }
-  return `${base}\n\n---\n\nActive destination watermark handle for this post: \`${normalizedHandle}\` (place stacked twice at the very bottom).`;
+
+  const systemPrompt =
+    resolvePromptFile('reinforce-system-prompt.md') || FALLBACK_REINFORCE_SYSTEM;
+  const skillGuide =
+    resolvePromptFile('reinforce-skill.md') || FALLBACK_REINFORCE_SKILL;
+
+  cachedReinforcePrompts = { systemPrompt, skillGuide };
+  return cachedReinforcePrompts;
+}
+
+export function buildReinforceSystemInstruction(watermarkHandle = '@united_editor'): string {
+  const { systemPrompt, skillGuide } = loadReinforcePrompts();
+  const handle = normalizeWatermarkHandle(watermarkHandle);
+  return `${systemPrompt}\n\n---\n\n${skillGuide}\n\n---\n\nActive destination watermark handle: \`${handle}\``;
 }

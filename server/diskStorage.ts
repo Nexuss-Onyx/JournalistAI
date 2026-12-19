@@ -644,6 +644,53 @@ class DiskStorageBackend {
     }
   }
 
+  private getReinforcementFilePath(): string {
+    return path.join(path.dirname(this.filePath), 'reinforcement-rules.json');
+  }
+
+  loadReinforcementRules(): { initialized: boolean; rules: unknown[] } {
+    try {
+      const target = this.getReinforcementFilePath();
+      if (!fs.existsSync(target)) {
+        return { initialized: false, rules: [] };
+      }
+      const raw = fs.readFileSync(target, 'utf-8');
+      if (!raw.trim()) return { initialized: false, rules: [] };
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) {
+        return { initialized: true, rules: parsed };
+      }
+      if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { rules?: unknown[] }).rules)) {
+        return {
+          initialized: true,
+          rules: (parsed as { rules: unknown[] }).rules,
+        };
+      }
+      return { initialized: false, rules: [] };
+    } catch (err) {
+      this.lastDiskError = err instanceof Error ? err.message : String(err);
+      return { initialized: false, rules: [] };
+    }
+  }
+
+  async saveReinforcementRules(rules: unknown[]): Promise<void> {
+    const target = this.getReinforcementFilePath();
+    const dir = path.dirname(target);
+    const snapshot = JSON.stringify(
+      { version: 1, updatedAt: Date.now(), rules },
+      null,
+      2
+    );
+    try {
+      await fs.promises.mkdir(dir, { recursive: true });
+      const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+      await fs.promises.writeFile(tmp, snapshot, { encoding: 'utf-8', mode: 0o600 });
+      await fs.promises.rename(tmp, target);
+    } catch (err) {
+      this.lastDiskError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   close(): void {
     // No native handle to close.
   }

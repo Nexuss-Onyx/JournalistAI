@@ -27,6 +27,7 @@ import type {
   NewsPost,
   PulledTelegramPost,
   QueuedRawPost,
+  ReinforcementRule,
   TelegramUserProfile,
 } from './src/types.js';
 import {
@@ -63,6 +64,7 @@ import {
   normalizeTextCacheKey,
   normalizeWatermarkHandle,
   sanitizeProcessedAmharic,
+  setReinforcementBlockProvider,
   stripUnrelatedBottomAds,
 } from './server/prompts.js';
 import {
@@ -88,11 +90,20 @@ import {
   type GeminiPoolStatus,
 } from './server/geminiKeyPool.js';
 import {
+  editTelegramChannelMessage,
   getTelegramBotProfile,
   publishToTelegramChannel,
   verifyBotChannelAccess,
+  verifyTelegramGroupAdmin,
   type TelegramBotProfile,
 } from './server/telegramPublisher.js';
+import {
+  initializeReinforcementStore,
+  parseTelegramReinforceUpdate,
+  renderReinforcementPromptBlock,
+  runReinforceAgent,
+  upsertReinforcementRules,
+} from './server/reinforcement.js';
 import {
   isAmbiguousTelegramFailure,
   PublishGuard,
@@ -946,6 +957,37 @@ publishGuard.seedPublishedRecords({
   drafts: sharedWorkspaceState.drafts,
   memories: storyMemories,
 });
+
+const initializedReinforcement = initializeReinforcementStore(
+  wasmerStorage.loadReinforcementRules()
+);
+let reinforcementRules: ReinforcementRule[] = initializedReinforcement.rules;
+
+function persistReinforcementRules(): void {
+  void wasmerStorage.saveReinforcementRules(reinforcementRules).catch((err) => {
+    console.warn('[Reinforce] Failed to persist reinforcement rules:', err);
+  });
+}
+
+if (initializedReinforcement.needsSave) {
+  persistReinforcementRules();
+}
+
+// Register runtime provider so every AI stage obeys active `/reinforce` rules
+// without introducing circular imports between prompts.ts and reinforcement.ts.
+setReinforcementBlockProvider((stage) =>
+  renderReinforcementPromptBlock(reinforcementRules, stage)
+);
+
+let reinforceMutex: Promise<void> = Promise.resolve();
+function withReinforceLock<T>(fn: () => Promise<T>): Promise<T> {
+  const prev = reinforceMutex;
+  let release!: () => void;
+  reinforceMutex = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return prev.then(fn).finally(release);
+}
 
 let memoryVerdictMutex: Promise<void> = Promise.resolve();
 
@@ -6007,6 +6049,297 @@ app.post('/api/agi/run', async (req, res) => {
       admins: sanitizeAdminsForRole(sharedWorkspaceState.admins, caller.role),
     },
   });
+});
+
+function parseReinforceAdminIdAllowlist(): Set<string> {
+  const raw = process.env.REINFORCE_ADMIN_IDS || '';
+  return new Set(
+    raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+}
+
+function isValidTelegramWebhookSecret(req: express.Request): {
+  configured: boolean;
+  valid: boolean;
+} {
+  const expected = (process.env.TELEGRAM_WEBHOOK_SECRET || '').trim();
+  if (!expected) return { configured: false, valid: true };
+  const received = String(req.header('x-telegram-bot-api-secret-token') || '').trim();
+  if (!received || received.length !== expected.length) {
+    return { configured: true, valid: false };
+  }
+  const ok = crypto.timingSafeEqual(Buffer.from(received), Buffer.from(expected));
+  return { configured: true, valid: ok };
+}
+
+app.get('/api/reinforce', (req, res) => {
+  const caller = verifyWorkspaceCaller(req);
+  if (!caller.ok) {
+    res.status(caller.statusCode).json({ ok: false, error: caller.error });
+    return;
+  }
+  res.json({
+    ok: true,
+    rules: reinforcementRules,
+  });
+});
+
+app.delete('/api/reinforce/:id', (req, res) => {
+  const caller = verifyWorkspaceCaller(req);
+  if (!caller.ok) {
+    res.status(caller.statusCode).json({ ok: false, error: caller.error });
+    return;
+  }
+  if (caller.muted) {
+    res.status(403).json({ ok: false, error: 'Read-only admin cannot delete reinforcement rules.' });
+    return;
+  }
+  const targetId = String(req.params.id || '').trim();
+  if (!targetId) {
+    res.status(400).json({ ok: false, error: 'Rule ID is required.' });
+    return;
+  }
+  const before = reinforcementRules.length;
+  reinforcementRules = reinforcementRules.filter((r) => r.id !== targetId);
+  if (reinforcementRules.length === before) {
+    res.status(404).json({ ok: false, error: 'Reinforcement rule not found.' });
+    return;
+  }
+  persistReinforcementRules();
+  res.json({ ok: true, rules: reinforcementRules });
+});
+
+app.post('/api/reinforce', async (req, res) => {
+  const body = req.body as Record<string, unknown> | undefined;
+  const isTelegramUpdate = Boolean(
+    body &&
+      (body.update_id !== undefined ||
+        body.message !== undefined ||
+        body.channel_post !== undefined ||
+        body.edited_message !== undefined)
+  );
+
+  // Mode 1: Telegram Bot API Webhook Update (silent edit-then-save; NEVER replies in chat)
+  if (isTelegramUpdate) {
+    const secretCheck = isValidTelegramWebhookSecret(req);
+    if (!secretCheck.valid) {
+      res.status(403).json({ ok: false, error: 'Invalid Telegram webhook secret.' });
+      return;
+    }
+
+    const parsed = parseTelegramReinforceUpdate(body);
+    if (!parsed.isReinforceCommand || !parsed.feedbackText) {
+      res.status(200).json({ ok: true, ignored: true });
+      return;
+    }
+
+    // Acknowledge immediately so Telegram never retries slow LLM executions.
+    res.status(200).json({ ok: true, accepted: true });
+
+    void withReinforceLock(async () => {
+      try {
+        const botToken = getEffectiveBotToken();
+        const targetChannel =
+          sharedWorkspaceState.publisherConfig.targetChannel || DEFAULT_TARGET_CHANNEL;
+        const allowedIds = parseReinforceAdminIdAllowlist();
+
+        let isAuthorizedAdmin = false;
+        if (parsed.userId !== null && allowedIds.has(String(parsed.userId))) {
+          isAuthorizedAdmin = true;
+        } else if (botToken && parsed.userId !== null && parsed.chatId) {
+          const chatCheck = await verifyTelegramGroupAdmin({
+            botToken,
+            chatId: parsed.chatId,
+            userId: parsed.userId,
+          });
+          isAuthorizedAdmin = chatCheck.isAdmin;
+          if (!isAuthorizedAdmin && parsed.targetChannelChatId) {
+            const channelCheck = await verifyTelegramGroupAdmin({
+              botToken,
+              chatId: parsed.targetChannelChatId,
+              userId: parsed.userId,
+            });
+            isAuthorizedAdmin = channelCheck.isAdmin;
+          }
+        } else if (
+          secretCheck.configured &&
+          parsed.userId === null &&
+          body?.channel_post !== undefined &&
+          parsed.chatId
+        ) {
+          isAuthorizedAdmin = true;
+        }
+
+        if (!isAuthorizedAdmin) {
+          return;
+        }
+
+        const result = await runReinforceAgent({
+          pool: getSyncedGeminiPool(),
+          feedbackText: parsed.feedbackText,
+          repliedPostText: parsed.repliedPostText,
+          highlightedQuote: parsed.highlightedQuote,
+          targetChannel,
+          existingRules: reinforcementRules,
+        });
+        if (!result.ok) {
+          console.warn('[Reinforce] Agent failed silently:', result.error);
+          return;
+        }
+
+        // Step 1: Surgically edit the bot's own channel message FIRST.
+        if (
+          result.editedPostText &&
+          parsed.targetChannelChatId &&
+          parsed.targetChannelMessageId !== null &&
+          botToken
+        ) {
+          const editRes = await editTelegramChannelMessage({
+            botToken,
+            chatId: parsed.targetChannelChatId,
+            messageId: parsed.targetChannelMessageId,
+            text: result.editedPostText,
+            hasMedia: parsed.hasMedia,
+          });
+          if (!editRes.ok) {
+            console.warn('[Reinforce] Channel message edit failed:', editRes.error);
+          }
+        }
+
+        // Step 2: Persist structured Header/Description/Content rules SECOND.
+        if (result.rules.length > 0) {
+          const upserted = upsertReinforcementRules(
+            reinforcementRules,
+            result.rules.map((rule) => ({
+              ...rule,
+              sourceMessageId: parsed.targetChannelMessageId,
+              createdByAdminId: parsed.userId !== null ? String(parsed.userId) : 'channel_admin',
+            }))
+          );
+          reinforcementRules = upserted.rules;
+          persistReinforcementRules();
+        }
+      } catch (err) {
+        console.warn('[Reinforce] Webhook processing error:', err);
+      }
+    });
+    return;
+  }
+
+  // Mode 2: Authenticated Workspace Admin API
+  const caller = verifyWorkspaceCaller(req);
+  if (!caller.ok) {
+    res.status(caller.statusCode).json({ ok: false, error: caller.error });
+    return;
+  }
+  if (caller.muted) {
+    res.status(403).json({ ok: false, error: 'Read-only admin cannot submit /reinforce feedback.' });
+    return;
+  }
+
+  const feedbackText = typeof body?.feedbackText === 'string' ? body.feedbackText.trim() : '';
+  if (!feedbackText) {
+    res.status(400).json({ ok: false, error: 'feedbackText is required.' });
+    return;
+  }
+
+  const repliedPostText =
+    typeof body?.repliedPostText === 'string' ? body.repliedPostText : '';
+  const highlightedQuote =
+    typeof body?.highlightedQuote === 'string' && body.highlightedQuote.trim()
+      ? body.highlightedQuote.trim()
+      : null;
+  const channelChatId =
+    typeof body?.channelChatId === 'string' && body.channelChatId.trim()
+      ? body.channelChatId.trim()
+      : null;
+  const channelMessageId =
+    typeof body?.channelMessageId === 'number' && Number.isFinite(body.channelMessageId)
+      ? body.channelMessageId
+      : null;
+  const hasMedia = Boolean(body?.hasMedia);
+  const sourcePostId =
+    typeof body?.sourcePostId === 'string' && body.sourcePostId.trim()
+      ? body.sourcePostId.trim()
+      : null;
+
+  try {
+    const outcome = await withReinforceLock(async () => {
+      const targetChannel =
+        sharedWorkspaceState.publisherConfig.targetChannel || DEFAULT_TARGET_CHANNEL;
+      const result = await runReinforceAgent({
+        pool: getSyncedGeminiPool(),
+        feedbackText,
+        repliedPostText,
+        highlightedQuote,
+        targetChannel,
+        existingRules: reinforcementRules,
+      });
+      if (!result.ok) {
+        return {
+          ok: false as const,
+          statusCode: 502,
+          error: result.error || 'Reinforcement agent failed.',
+          aiWarning: result.aiWarning,
+        };
+      }
+
+      // Step 1: Edit channel message first if target coordinates & bot token are supplied.
+      let editResult: { ok: boolean; unchanged?: boolean; error?: string } | null = null;
+      const botToken = getEffectiveBotToken();
+      if (result.editedPostText && channelChatId && channelMessageId !== null && botToken) {
+        editResult = await editTelegramChannelMessage({
+          botToken,
+          chatId: channelChatId,
+          messageId: channelMessageId,
+          text: result.editedPostText,
+          hasMedia,
+        });
+      }
+
+      // Step 2: Save structured rules second.
+      const adminId =
+        caller.role === 'owner' ? 'owner' : caller.admin.telegramId || caller.admin.id;
+      const upserted = upsertReinforcementRules(
+        reinforcementRules,
+        result.rules.map((rule) => ({
+          ...rule,
+          sourcePostId,
+          sourceMessageId: channelMessageId,
+          createdByAdminId: adminId,
+        }))
+      );
+      if (upserted.addedCount > 0 || upserted.updatedCount > 0) {
+        reinforcementRules = upserted.rules;
+        persistReinforcementRules();
+      }
+
+      return {
+        ok: true as const,
+        editedPostText: result.editedPostText,
+        editSummary: result.editSummary,
+        editResult,
+        addedCount: upserted.addedCount,
+        updatedCount: upserted.updatedCount,
+        touchedRules: upserted.touched,
+        rules: reinforcementRules,
+      };
+    });
+
+    if (!outcome.ok) {
+      res.status(outcome.statusCode).json(outcome);
+      return;
+    }
+    res.json(outcome);
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unexpected reinforcement error.',
+    });
+  }
 });
 
 const isProductionRuntime =
