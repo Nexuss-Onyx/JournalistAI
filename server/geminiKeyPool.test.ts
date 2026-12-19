@@ -8,7 +8,9 @@ import {
   GeminiKeyPool,
   isThinkingUnsupportedError,
   parseGeminiApiKeys,
+  readEnvGeminiApiKeys,
 } from './geminiKeyPool';
+import { readNvidiaKeys } from './providerRouter';
 
 test('model constants lock strictly to gemini-3.5-flash-lite with 15 RPM, 250K TPM, 500 RPD limits', () => {
   assert.equal(GEMINI_TEXT_MODEL, 'gemini-3.5-flash-lite');
@@ -28,6 +30,24 @@ test('parseGeminiApiKeys splits comma-separated keys, trims whitespace, ignores 
   assert.deepEqual(parseGeminiApiKeys(',,,'), []);
   assert.deepEqual(parseGeminiApiKeys('MY_GEMINI_API_KEY'), []);
   assert.deepEqual(parseGeminiApiKeys(undefined), []);
+});
+
+test('readEnvGeminiApiKeys and readNvidiaKeys collect named *_KEY_* variables and deduplicate', () => {
+  const gemKeys = readEnvGeminiApiKeys({
+    GEMINI_API_KEY: 'main-k, MY_GEMINI_API_KEY',
+    GEMINI_API_KEY_TADD4212: 'k-alpha',
+    GEMINI_API_KEY_UNIQUE0781: 'k-beta, main-k',
+    OTHER_VAR: 'ignored',
+  });
+  assert.deepEqual(gemKeys, ['main-k', 'k-alpha', 'k-beta']);
+
+  const nvKeys = readNvidiaKeys({
+    NVIDIA_API_KEY_N1: 'nv-1',
+    NVIDIA_API_KEY_N2: 'nv-2',
+    NVIDIA_API_KEY_1: 'nv-3',
+    NVIDIA_API_KEY: 'MY_NVIDIA_API_KEY, nv-1',
+  });
+  assert.deepEqual(nvKeys, ['nv-1', 'nv-3', 'nv-2']);
 });
 
 test('classifyGeminiError recognizes 429 RESOURCE_EXHAUSTED, auth errors, and transient 503s', () => {

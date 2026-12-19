@@ -89,6 +89,7 @@ import {
   GeminiKeyPool,
   isThinkingUnsupportedError,
   parseGeminiApiKeys,
+  readEnvGeminiApiKeys,
   type GeminiPauseReason,
   type GeminiPoolStatus,
 } from './server/geminiKeyPool.js';
@@ -190,7 +191,7 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number.parseInt(process.env.PORT || '3000', 10);
 
-const geminiKeyPool = new GeminiKeyPool(parseGeminiApiKeys(process.env.GEMINI_API_KEY));
+const geminiKeyPool = new GeminiKeyPool(readEnvGeminiApiKeys());
 let lastPoolPauseControlAt = 0;
 
 function syncAiPauseToWorkspace(status: GeminiPoolStatus): void {
@@ -220,7 +221,7 @@ function syncAiPauseToWorkspace(status: GeminiPoolStatus): void {
 }
 
 function getSyncedGeminiPool(): GeminiKeyPool {
-  geminiKeyPool.syncKeys(parseGeminiApiKeys(process.env.GEMINI_API_KEY));
+  geminiKeyPool.syncKeys(readEnvGeminiApiKeys());
   return geminiKeyPool;
 }
 

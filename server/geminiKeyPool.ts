@@ -77,6 +77,31 @@ export function parseGeminiApiKeys(rawValue: string | undefined | null): string[
 }
 
 /**
+ * Reads GEMINI_API_KEY (comma-separated) plus any named GEMINI_API_KEY_* env vars
+ * (e.g. GEMINI_API_KEY_TADD4212, GEMINI_API_KEY_1), preserving order and deduplicating.
+ */
+export function readEnvGeminiApiKeys(env: NodeJS.ProcessEnv = process.env): string[] {
+  const seen = new Set<string>();
+  const keys: string[] = [];
+  const push = (raw: string | undefined) => {
+    for (const k of parseGeminiApiKeys(raw)) {
+      if (seen.has(k)) continue;
+      seen.add(k);
+      keys.push(k);
+    }
+  };
+
+  push(env.GEMINI_API_KEY);
+  const extraNames = Object.keys(env)
+    .filter((name) => /^GEMINI_API_KEY_[A-Za-z0-9_]+$/.test(name))
+    .sort();
+  for (const name of extraNames) {
+    push(env[name]);
+  }
+  return keys;
+}
+
+/**
  * Upper bound for a single Gemini API operation (one generateContent call).
  * Override with GEMINI_OPERATION_TIMEOUT_MS (ms) for tests.
  */

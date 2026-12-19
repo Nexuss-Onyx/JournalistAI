@@ -46,8 +46,8 @@ const STAGE_MODEL_ENV: Record<ProviderStage, string> = {
   triage_batch: 'NVIDIA_MODEL_TRIAGE',
 };
 
-/** Reads NVIDIA_API_KEY (comma/space separated) plus NVIDIA_API_KEY_1..N. */
-export function readNvidiaKeys(): string[] {
+/** Reads NVIDIA_API_KEY (comma/space separated) plus any NVIDIA_API_KEY_* env vars. */
+export function readNvidiaKeys(env: NodeJS.ProcessEnv = process.env): string[] {
   const seen = new Set<string>();
   const keys: string[] = [];
   const push = (raw: string | undefined | null) => {
@@ -60,9 +60,12 @@ export function readNvidiaKeys(): string[] {
     }
   };
 
-  push(process.env.NVIDIA_API_KEY);
-  for (let i = 1; i <= 20; i += 1) {
-    push(process.env[`NVIDIA_API_KEY_${i}`]);
+  push(env.NVIDIA_API_KEY);
+  const extraNames = Object.keys(env)
+    .filter((name) => /^NVIDIA_API_KEY_[A-Za-z0-9_]+$/.test(name))
+    .sort();
+  for (const name of extraNames) {
+    push(env[name]);
   }
   return keys;
 }

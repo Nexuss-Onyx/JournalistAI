@@ -11,3 +11,4 @@ server.js
 .anybuild/
 .git/
 env.txt
+wasmer-env.txt
