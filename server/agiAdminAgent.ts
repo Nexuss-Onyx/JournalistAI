@@ -3,6 +3,8 @@ import type {
   AgiDaypart,
   AgiDecisionAction,
   AgiDecisionRecord,
+  AgiReflectionCategory,
+  AgiReflectionNote,
   AgiUrgency,
   DraftPost,
   NewsPost,
@@ -33,7 +35,10 @@ import {
   type GeminiKeyPool,
   type GeminiPoolStatus,
 } from './geminiKeyPool.js';
-import { buildAgiAdminSystemInstruction } from './prompts.js';
+import {
+  applyBottomWatermark,
+  buildAgiAdminSystemInstruction,
+} from './prompts.js';
 import { runStructuredStage } from './providerRouter.js';
 import {
   findFastDeterministicDuplicate,
@@ -118,6 +123,10 @@ export interface AgiPlannedDecision {
   preferredDaypart: AgiDaypart;
   scheduledForMs: number | null;
   queueOrder: number;
+  targetMemoryId?: string | null;
+  targetTelegramMessageId?: number | null;
+  replyToMessageId?: number | null;
+  editedPostText?: string | null;
   reasoning: string;
 }
 
@@ -129,6 +138,7 @@ export interface AgiDirectorResult {
   situationAnalysis: string;
   temporalAssessment: string;
   decisions: AgiPlannedDecision[];
+  newReflection?: AgiReflectionNote | null;
   usedFallback: boolean;
   aiWarning?: GeminiPoolStatus;
 }
@@ -1237,6 +1247,60 @@ export function planAgiDecisionsDeterministically(params: {
   };
 }
 
+const VALID_REFLECTION_CATEGORIES = new Set<AgiReflectionCategory>([
+  'thread_coherence',
+  'merge_edit',
+  'source_pattern',
+  'timing_cadence',
+  'voice_quality',
+  'dedup_memory',
+]);
+
+const MAX_AGI_REFLECTIONS = 40;
+
+export function sanitizeAgiReflectionNote(
+  raw: unknown,
+  nowMs = Date.now()
+): AgiReflectionNote | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const lesson = typeof obj.lesson === 'string' ? obj.lesson.replace(/\s+/g, ' ').trim() : '';
+  if (lesson.length < 16) return null;
+  const category =
+    typeof obj.category === 'string' &&
+    VALID_REFLECTION_CATEGORIES.has(obj.category as AgiReflectionCategory)
+      ? (obj.category as AgiReflectionCategory)
+      : 'thread_coherence';
+  const evidence =
+    typeof obj.evidence === 'string' ? obj.evidence.replace(/\s+/g, ' ').trim().slice(0, 180) : '';
+  const id =
+    typeof obj.id === 'string' && obj.id.trim()
+      ? obj.id.trim()
+      : `ref-${nowMs}-${Math.random().toString(36).slice(2, 7)}`;
+  return {
+    id,
+    category,
+    lesson: lesson.slice(0, 220),
+    evidence,
+    createdAt:
+      typeof obj.createdAt === 'number' && Number.isFinite(obj.createdAt)
+        ? obj.createdAt
+        : nowMs,
+  };
+}
+
+export function upsertAgiReflectionNotes(
+  existing: ReadonlyArray<AgiReflectionNote>,
+  incoming: AgiReflectionNote | null | undefined,
+  maxItems = MAX_AGI_REFLECTIONS
+): AgiReflectionNote[] {
+  if (!incoming) return [...existing].slice(0, maxItems);
+  const norm = (s: string) => s.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const incomingKey = norm(incoming.lesson);
+  const filtered = existing.filter((note) => norm(note.lesson) !== incomingKey);
+  return [incoming, ...filtered].slice(0, maxItems);
+}
+
 interface DirectorRawAiResult {
   situationAnalysis?: string;
   temporalAssessment?: string;
@@ -1247,29 +1311,44 @@ interface DirectorRawAiResult {
     preferredDaypart?: string;
     scheduledOffsetMinutes?: number;
     queueOrder?: number;
+    targetMemoryId?: string | null;
+    targetTelegramMessageId?: number | null;
+    replyToMessageId?: number | null;
+    editedPostText?: string | null;
     reasoning?: string;
   }>;
+  newReflection?: {
+    category?: string;
+    lesson?: string;
+    evidence?: string;
+  } | null;
 }
 
 interface DirectorMergedResult {
   situationAnalysis: string;
   temporalAssessment: string;
   decisions: AgiPlannedDecision[];
+  newReflection?: AgiReflectionNote | null;
 }
 
 /**
  * Shared validation/merge for AI director output — used by both the Gemini path
- * and the NVIDIA path so neither can inject invalid actions or burst scheduling.
+ * and the NVIDIA path so neither can inject invalid actions, hallucinated Telegram
+ * message IDs, or burst scheduling.
  */
-function mergeDirectorAiResult(params: {
+export function mergeDirectorAiResult(params: {
   raw: DirectorRawAiResult;
   deterministicPlan: DirectorMergedResult;
   temporal: AgiTemporalContext;
   nowMs: number;
+  weekMemories?: ReadonlyArray<StoryMemoryRecord>;
+  targetChannel?: string;
 }): DirectorMergedResult {
   const { raw: parsed, deterministicPlan, temporal, nowMs } = params;
   const validActions = new Set<AgiDecisionAction>([
     'post_now',
+    'reply_continue',
+    'edit_existing',
     'schedule_slot',
     'hold_for_window',
     'skip_reject',
@@ -1285,6 +1364,22 @@ function mergeDirectorAiResult(params: {
     'off_hours',
   ]);
 
+  // Grounded lookup of real published Telegram message IDs so the LLM can NEVER invent an ID.
+  const publishedMsgByMemoryId = new Map<string, number>();
+  const validPublishedMsgIds = new Set<number>();
+  for (const mem of params.weekMemories ?? []) {
+    const msgId = mem.originalPostRef?.publishedTelegramMessageId;
+    if (
+      mem.publishedToChannel !== false &&
+      typeof msgId === 'number' &&
+      Number.isInteger(msgId) &&
+      msgId > 0
+    ) {
+      publishedMsgByMemoryId.set(mem.id, msgId);
+      validPublishedMsgIds.add(msgId);
+    }
+  }
+
   const aiById = new Map<string, NonNullable<DirectorRawAiResult['decisions']>[number]>();
   for (const d of parsed.decisions ?? []) {
     if (d && typeof d.itemId === 'string' && d.itemId.trim()) {
@@ -1298,12 +1393,57 @@ function mergeDirectorAiResult(params: {
 
   const mergedDecisions: AgiPlannedDecision[] = [];
   for (const det of deterministicPlan.decisions) {
+    const aiPick = aiById.get(det.itemId);
     if (det.action === 'skip_reject') {
+      // Allow ONLY a grounded `edit_existing` upgrade if AI spotted richer verified info
+      // on a duplicate of an already-published message (never allow re-posting!).
+      if (
+        aiPick?.action === 'edit_existing' &&
+        !det.reasoning.toLowerCase().includes('stale') &&
+        !det.reasoning.toLowerCase().includes('already published id')
+      ) {
+        const requestedMemId =
+          typeof aiPick.targetMemoryId === 'string' ? aiPick.targetMemoryId.trim() : '';
+        const requestedMsgId =
+          typeof aiPick.targetTelegramMessageId === 'number' &&
+          Number.isInteger(aiPick.targetTelegramMessageId)
+            ? aiPick.targetTelegramMessageId
+            : null;
+        const resolvedMsgId =
+          (requestedMsgId && validPublishedMsgIds.has(requestedMsgId) ? requestedMsgId : null) ??
+          (requestedMemId ? publishedMsgByMemoryId.get(requestedMemId) ?? null : null);
+        const rawEditText =
+          typeof aiPick.editedPostText === 'string' ? aiPick.editedPostText.trim() : '';
+        if (resolvedMsgId && rawEditText.length >= 20) {
+          mergedDecisions.push({
+            itemId: det.itemId,
+            itemKind: det.itemKind,
+            action: 'edit_existing',
+            urgency:
+              typeof aiPick.urgency === 'string' && validUrgencies.has(aiPick.urgency as AgiUrgency)
+                ? (aiPick.urgency as AgiUrgency)
+                : 'high',
+            preferredDaypart: 'now',
+            scheduledForMs: null,
+            queueOrder: 0,
+            targetMemoryId: requestedMemId || null,
+            targetTelegramMessageId: resolvedMsgId,
+            editedPostText: applyBottomWatermark(
+              rawEditText,
+              params.targetChannel || '@united_editor'
+            ),
+            reasoning:
+              typeof aiPick.reasoning === 'string' && aiPick.reasoning.trim()
+                ? aiPick.reasoning.trim()
+                : 'Upgrading published post in place with richer verified details.',
+          });
+          continue;
+        }
+      }
       mergedDecisions.push(det);
       continue;
     }
 
-    const aiPick = aiById.get(det.itemId);
     if (!aiPick) {
       mergedDecisions.push(det);
       continue;
@@ -1324,6 +1464,59 @@ function mergeDirectorAiResult(params: {
       validDayparts.has(aiPick.preferredDaypart as AgiDaypart)
         ? (aiPick.preferredDaypart as AgiDaypart)
         : det.preferredDaypart;
+
+    let targetMemoryId: string | null = null;
+    let targetTelegramMessageId: number | null = null;
+    let replyToMessageId: number | null = null;
+    let editedPostText: string | null = null;
+
+    if (action === 'edit_existing') {
+      const reqMemId =
+        typeof aiPick.targetMemoryId === 'string' ? aiPick.targetMemoryId.trim() : '';
+      const reqMsgId =
+        typeof aiPick.targetTelegramMessageId === 'number' &&
+        Number.isInteger(aiPick.targetTelegramMessageId)
+          ? aiPick.targetTelegramMessageId
+          : null;
+      const groundedMsgId =
+        (reqMsgId && validPublishedMsgIds.has(reqMsgId) ? reqMsgId : null) ??
+        (reqMemId ? publishedMsgByMemoryId.get(reqMemId) ?? null : null);
+      const rawEditText =
+        typeof aiPick.editedPostText === 'string' ? aiPick.editedPostText.trim() : '';
+
+      if (groundedMsgId && rawEditText.length >= 20) {
+        targetMemoryId = reqMemId || null;
+        targetTelegramMessageId = groundedMsgId;
+        editedPostText = applyBottomWatermark(
+          rawEditText,
+          params.targetChannel || '@united_editor'
+        );
+      } else {
+        // Hallucinated/missing target ID or empty edit body -> fall back safely
+        action = 'skip_reject';
+      }
+    } else if (action === 'reply_continue') {
+      const reqMemId =
+        typeof aiPick.targetMemoryId === 'string' ? aiPick.targetMemoryId.trim() : '';
+      const reqReplyId =
+        typeof aiPick.replyToMessageId === 'number' && Number.isInteger(aiPick.replyToMessageId)
+          ? aiPick.replyToMessageId
+          : null;
+      const groundedReplyId =
+        (reqReplyId && validPublishedMsgIds.has(reqReplyId) ? reqReplyId : null) ??
+        (reqMemId ? publishedMsgByMemoryId.get(reqMemId) ?? null : null);
+
+      if (groundedReplyId) {
+        targetMemoryId = reqMemId || null;
+        replyToMessageId = groundedReplyId;
+        if (!temporal.isWithinWorkingHours) {
+          action = 'hold_for_window';
+        }
+      } else {
+        // Missing/hallucinated reply ID -> degrade cleanly to normal queued/post flow
+        action = temporal.isWithinWorkingHours ? 'schedule_slot' : 'hold_for_window';
+      }
+    }
 
     if (action === 'post_now') {
       if (!temporal.isWithinWorkingHours || postNowUsed) {
@@ -1358,14 +1551,23 @@ function mergeDirectorAiResult(params: {
       itemKind: det.itemKind,
       action,
       urgency,
-      preferredDaypart: action === 'post_now' ? 'now' : preferredDaypart,
+      preferredDaypart:
+        action === 'post_now' || action === 'edit_existing' ? 'now' : preferredDaypart,
       scheduledForMs,
       queueOrder:
         action === 'schedule_slot' || action === 'hold_for_window'
           ? typeof aiPick.queueOrder === 'number' && aiPick.queueOrder > 0
             ? Math.floor(aiPick.queueOrder)
             : det.queueOrder
-          : 0,
+          : action === 'reply_continue'
+            ? typeof aiPick.queueOrder === 'number' && aiPick.queueOrder > 0
+              ? Math.floor(aiPick.queueOrder)
+              : 1
+            : 0,
+      ...(targetMemoryId ? { targetMemoryId } : {}),
+      ...(targetTelegramMessageId ? { targetTelegramMessageId } : {}),
+      ...(replyToMessageId ? { replyToMessageId } : {}),
+      ...(editedPostText ? { editedPostText } : {}),
       reasoning:
         typeof aiPick.reasoning === 'string' && aiPick.reasoning.trim()
           ? aiPick.reasoning.trim()
@@ -1380,6 +1582,8 @@ function mergeDirectorAiResult(params: {
     d.queueOrder = idx + 1;
   });
 
+  const newReflection = sanitizeAgiReflectionNote(parsed.newReflection, nowMs);
+
   return {
     situationAnalysis:
       (typeof parsed.situationAnalysis === 'string' && parsed.situationAnalysis.trim()) ||
@@ -1388,6 +1592,7 @@ function mergeDirectorAiResult(params: {
       (typeof parsed.temporalAssessment === 'string' && parsed.temporalAssessment.trim()) ||
       deterministicPlan.temporalAssessment,
     decisions: mergedDecisions,
+    ...(newReflection ? { newReflection } : {}),
   };
 }
 
@@ -1410,6 +1615,7 @@ export async function runAgiAutonomousDirector(params: {
   preVerifiedCandidates?: AgiCandidateItem[];
   publishedIds?: Set<string>;
   publishedFingerprints?: Set<string>;
+  recentReflections?: ReadonlyArray<AgiReflectionNote>;
 }): Promise<AgiDirectorResult> {
   const nowMs = params.nowMs ?? Date.now();
   const temporal = getTemporalContext(nowMs, {
@@ -1508,8 +1714,17 @@ export async function runAgiAutonomousDirector(params: {
 
   const memoryDigest = weekMemories.slice(0, 60).map((m) => {
     const ageHours = Math.max(0, Math.round((nowMs - m.createdAt) / 3_600_000));
-    return `- [${m.id}] (${ageHours}h ago | ${formatDualEatTime(m.createdAt, temporal.timezone).dualLabel} | ${m.publishedToChannel !== false ? 'PUBLISHED' : 'IN_FEED'} | ${m.sourceKind} | thread:${m.storyThreadId}) ${m.summary}`;
+    const msgId = m.originalPostRef?.publishedTelegramMessageId;
+    const msgTag =
+      m.publishedToChannel !== false && typeof msgId === 'number' && msgId > 0
+        ? `msgId:${msgId}`
+        : 'msgId:none';
+    return `- [${m.id}] (${ageHours}h ago | ${formatDualEatTime(m.createdAt, temporal.timezone).dualLabel} | ${m.publishedToChannel !== false ? 'PUBLISHED' : 'IN_FEED'} | ${msgTag} | ${m.sourceKind} | thread:${m.storyThreadId}) ${m.summary}`;
   });
+
+  const reflectionDigest = (params.recentReflections ?? [])
+    .slice(0, 20)
+    .map((r) => `- [${r.category}] ${r.lesson}`);
 
   const candidateDigest = eligibleCandidates.slice(0, 20).map((c) => {
     const postedDual = formatDualEatTime(c.postedAtMs, temporal.timezone);
@@ -1562,13 +1777,18 @@ export async function runAgiAutonomousDirector(params: {
       : '- Nothing published today yet.',
     `- Minutes since last channel publish: ${minutesSinceLast !== null ? minutesSinceLast : 'N/A (no recent publish recorded)'}`,
     ``,
-    `4. ROLLING 7-DAY NEWS MEMORY (${weekMemories.length} entries — ZERO DUPLICATION MANDATE):`,
+    `4. ROLLING 7-DAY NEWS MEMORY (${weekMemories.length} entries — DEDUP, EDIT UPGRADES & THREAD REPLIES):`,
     memoryDigest.length > 0 ? memoryDigest.join('\n') : '- Empty weekly memory.',
+    ``,
+    `4B. SELF-IMPROVEMENT MEMORY (Reusable Lessons From Your Past Cycles):`,
+    reflectionDigest.length > 0
+      ? reflectionDigest.join('\n')
+      : '- No prior reflections yet — emit one reusable newReflection only if this cycle teaches a clear generalizable pattern.',
     ``,
     `5. CANDIDATE READY POLISHED POSTS (${eligibleCandidates.length}):`,
     JSON.stringify(candidateDigest, null, 2),
     ``,
-    `Make autonomous editorial decisions for EVERY candidate above. HARD SINGLE-POST-ID RULE: Each post has ONE immutable ID — NEVER select any already-published post ID or identical/duplicate story (see PUBLISHED TODAY and ROLLING 7-DAY NEWS MEMORY above) for \`post_now\`, \`schedule_slot\`, or \`hold_for_window\`. If it has already gone out to the channel (even minutes ago or under a new draft ID), ALWAYS emit \`skip_reject\`. Explicitly reason using BOTH standard EAT time AND Ethiopian local clock time (e.g., "${temporal.formatted12hTime} EAT / ${temporal.ethiopianTime}"). Set scheduledOffsetMinutes >= 0 relative to nowMs (${nowMs}) when using schedule_slot or hold_for_window (0 when post_now or skip_reject). Keep at most 1 post_now item for immediate dispatch so channel flow stays smooth and coherent.`,
+    `Make self-aware autonomous editorial decisions for EVERY candidate above. HARD SINGLE-POST-ID RULE: Never repost an already-published post ID or pure duplicate. BEFORE skipping an overlap, check if it carries strictly BETTER verified info (fee, contract length, full quote, attribution) than a PUBLISHED memory with a numeric \`msgId:*\` — if so, use \`edit_existing\` with that exact \`targetTelegramMessageId\`, \`targetMemoryId\`, and complete upgraded \`editedPostText\` (with exact bottom double watermark, zero [EDIT] tags). For multi-part speeches/interviews (e.g., Rooney, head coach, Bruno), leftover continuations, or follow-up media belonging to a PUBLISHED memory with a numeric \`msgId:*\`, cluster them consecutively and use \`reply_continue\` with that exact \`replyToMessageId\` and \`targetMemoryId\`. NEVER hallucinate any \`msgId\`. Explicitly reason using BOTH standard EAT time AND Ethiopian local clock time (e.g., "${temporal.formatted12hTime} EAT / ${temporal.ethiopianTime}"). Keep at most 1 \`post_now\` item. Optionally return ONE crisp reusable \`newReflection\` ({ category, lesson, evidence }) or \`null\`.`,
   ].join('\n');
 
   const responseSchema = {
@@ -1590,7 +1810,8 @@ export async function runAgiAutonomousDirector(params: {
             itemId: { type: Type.STRING },
             action: {
               type: Type.STRING,
-              description: 'One of: post_now, schedule_slot, hold_for_window, skip_reject',
+              description:
+                'One of: post_now, reply_continue, edit_existing, schedule_slot, hold_for_window, skip_reject',
             },
             urgency: {
               type: Type.STRING,
@@ -1602,15 +1823,35 @@ export async function runAgiAutonomousDirector(params: {
             },
             scheduledOffsetMinutes: {
               type: Type.NUMBER,
-              description: 'Minutes from nowMs to schedule the post (0 for post_now or skip_reject).',
+              description: 'Minutes from nowMs to schedule the post (0 for post_now, edit_existing, immediate reply_continue, or skip_reject).',
             },
             queueOrder: {
               type: Type.NUMBER,
-              description: 'Logical order rank starting at 1 for scheduled/held posts (0 otherwise).',
+              description: 'Logical order rank starting at 1 for scheduled/held/clustered posts (0 otherwise).',
+            },
+            targetMemoryId: {
+              type: Type.STRING,
+              nullable: true,
+              description: 'Exact memory ID from digest when action is edit_existing or reply_continue; null otherwise.',
+            },
+            targetTelegramMessageId: {
+              type: Type.NUMBER,
+              nullable: true,
+              description: 'Exact numeric msgId from a PUBLISHED memory when action is edit_existing; null otherwise.',
+            },
+            replyToMessageId: {
+              type: Type.NUMBER,
+              nullable: true,
+              description: 'Exact numeric msgId from a PUBLISHED memory when action is reply_continue; null otherwise.',
+            },
+            editedPostText: {
+              type: Type.STRING,
+              nullable: true,
+              description: 'Complete upgraded Amharic post text (with double bottom watermark, zero [EDIT] tags) when action is edit_existing; null otherwise.',
             },
             reasoning: {
               type: Type.STRING,
-              description: 'Concise 1-sentence justification citing post age, daypart fit, and 7-day memory check.',
+              description: 'Concise 1-sentence justification citing post age, daypart fit, thread/memory connection, and why this action beats duplicating.',
             },
           },
           required: [
@@ -1624,6 +1865,20 @@ export async function runAgiAutonomousDirector(params: {
           ],
         },
       },
+      newReflection: {
+        type: Type.OBJECT,
+        nullable: true,
+        description: 'At most 1 crisp, reusable, generalizable editorial lesson learned this cycle, or null if routine.',
+        properties: {
+          category: {
+            type: Type.STRING,
+            description: 'One of: thread_coherence, merge_edit, source_pattern, timing_cadence, voice_quality, dedup_memory',
+          },
+          lesson: { type: Type.STRING },
+          evidence: { type: Type.STRING },
+        },
+        required: ['category', 'lesson'],
+      },
     },
     required: ['situationAnalysis', 'temporalAssessment', 'decisions'],
   };
@@ -1635,7 +1890,14 @@ export async function runAgiAutonomousDirector(params: {
     contents: userPrompt,
     thinkingLevel: 'HIGH',
     normalize: (raw) =>
-      mergeDirectorAiResult({ raw, deterministicPlan, temporal, nowMs }),
+      mergeDirectorAiResult({
+        raw,
+        deterministicPlan,
+        temporal,
+        nowMs,
+        weekMemories,
+        targetChannel: params.targetChannel,
+      }),
     geminiOperation: async (apiKey, _idx, reportUsage) => {
       const ai = createAiClient(apiKey);
     let response;
@@ -1668,7 +1930,14 @@ export async function runAgiAutonomousDirector(params: {
     reportUsage({ tokens: response.usageMetadata?.totalTokenCount ?? 0 });
 
     const parsed = JSON.parse((response.text ?? '{}').trim()) as DirectorRawAiResult;
-    return mergeDirectorAiResult({ raw: parsed, deterministicPlan, temporal, nowMs });
+    return mergeDirectorAiResult({
+      raw: parsed,
+      deterministicPlan,
+      temporal,
+      nowMs,
+      weekMemories,
+      targetChannel: params.targetChannel,
+    });
     },
   });
 
@@ -1692,6 +1961,7 @@ export async function runAgiAutonomousDirector(params: {
     situationAnalysis: result.value.situationAnalysis,
     temporalAssessment: result.value.temporalAssessment,
     decisions: result.value.decisions,
+    ...(result.value.newReflection ? { newReflection: result.value.newReflection } : {}),
     usedFallback: false,
     aiWarning: result.status,
   };
@@ -1712,6 +1982,14 @@ export function toAgiDecisionRecord(params: {
     preferredDaypart: params.decision.preferredDaypart,
     scheduledForMs: params.decision.scheduledForMs,
     ...(params.decision.queueOrder > 0 ? { queueOrder: params.decision.queueOrder } : {}),
+    ...(params.decision.targetMemoryId ? { targetMemoryId: params.decision.targetMemoryId } : {}),
+    ...(params.decision.targetTelegramMessageId
+      ? { targetTelegramMessageId: params.decision.targetTelegramMessageId }
+      : {}),
+    ...(params.decision.replyToMessageId
+      ? { replyToMessageId: params.decision.replyToMessageId }
+      : {}),
+    ...(params.decision.editedPostText ? { editedPostText: params.decision.editedPostText } : {}),
     previewText: params.previewText.replace(/\s+/g, ' ').trim().slice(0, 140),
     reasoning: params.decision.reasoning,
     executed: params.executed,

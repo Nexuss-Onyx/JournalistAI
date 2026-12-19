@@ -226,9 +226,27 @@ export type AgiUrgency = 'breaking' | 'high' | 'normal' | 'low';
 
 export type AgiDecisionAction =
   | 'post_now'
+  | 'reply_continue'
+  | 'edit_existing'
   | 'schedule_slot'
   | 'hold_for_window'
   | 'skip_reject';
+
+export type AgiReflectionCategory =
+  | 'thread_coherence'
+  | 'merge_edit'
+  | 'source_pattern'
+  | 'timing_cadence'
+  | 'voice_quality'
+  | 'dedup_memory';
+
+export interface AgiReflectionNote {
+  id: string;
+  category: AgiReflectionCategory;
+  lesson: string;
+  evidence: string;
+  createdAt: number;
+}
 
 export interface AgiDecisionRecord {
   id: string;
@@ -239,6 +257,10 @@ export interface AgiDecisionRecord {
   preferredDaypart: AgiDaypart;
   scheduledForMs: number | null;
   queueOrder?: number;
+  targetMemoryId?: string | null;
+  targetTelegramMessageId?: number | null;
+  replyToMessageId?: number | null;
+  editedPostText?: string | null;
   previewText: string;
   reasoning: string;
   executed: boolean;
@@ -253,6 +275,7 @@ export interface AgiWorkspaceState {
   publishedTodayCount: number;
   nextScheduledAt: number | null;
   recentDecisions: AgiDecisionRecord[];
+  recentReflections?: AgiReflectionNote[];
   morningGreetingSentDateKey?: string | null;
   nightGreetingSentDateKey?: string | null;
   recentGreetings?: string[];

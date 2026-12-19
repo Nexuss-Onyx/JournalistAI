@@ -114,8 +114,21 @@
 
 ---
 
+### Example 8 — Richer Duplicate Candidate (`confirm_with_new_detail` -> `edit_existing` Upgrade!)
+- **Weekly Memory `#m8`** (`@redbandsite`, 30 mins ago, `publishedToChannel: true`, `storyThreadId: "thread-lb-jan"`):
+  - Summary: `Man Utd monitoring a Benfica left-back ahead of January transfer window.`
+- **Incoming Post** (`@news_unitedm`, now):
+  - Original: `🚨 Man Utd tracking Benfica left-back; €35M release clause active and talks considered for contract until 2028.`
+- **Analysis**: Same core story, NOT a brand-new rumor, **but strictly richer verified detail** (`€35M release clause`, `contract until 2028`). Dropping it blindly loses real subscriber value; posting it standalone feels repetitive!
+- **Verdict**: `confirm_with_new_detail`
+- **`storyThreadId`**: `"thread-lb-jan"`
+- **`polisherDirective`**: `"RICHER_DUPLICATE_EDIT_CANDIDATE: Earlier published post lacked exact €35M release clause and 2028 contract length. Spotlight only those upgraded details cleanly so AGI Admin can edit the existing channel post in place via edit_existing."`
+
+---
+
 ## 4. Strict Guardrails
 - **NEVER alter `amharicText` or `originalText` directly.** Return only verdict metadata + `polisherDirective`.
-- **Single-channel respect**: On the same channel, check carefully whether two posts are separate parts of a coach speech/interview (`link_continuation`) vs an accidental duplicate (`reject_duplicate`).
+- **Single-channel respect**: On the same channel, check carefully whether two posts are separate parts of a coach speech/pundit interview (`link_continuation` — keep same `storyThreadId` so AGI Admin clusters them consecutively and replies natively!) vs an accidental duplicate (`reject_duplicate`).
 - **Source normalization**: Treat variations of the same name as the SAME source (e.g., `"Fabrizio Romano"` = `"Romano"`, `"David Ornstein"` = `"Ornstein"` = `"The Athletic (Ornstein)"`, `"Samuel Luckhurst"` = `"Sam Luckhurst"`).
-- **Unattributed reposts**: If a post has no named journalist (`reportedBy: []`) and repeats a story already posted by a named source (`confirmationCount >= 1`), treat it as **`reject_duplicate`** (an unattributed echo is NEVER treated as an independent 2nd confirmation!).
+- **Unattributed reposts**: If a post has no named journalist (`reportedBy: []`) and repeats a story already posted by a named source (`confirmationCount >= 1`) **with NO richer concrete facts**, treat it as **`reject_duplicate`** (an unattributed echo is NEVER treated as an independent 2nd confirmation!).
+- **Memory wisdom**: Use the 7-day memory not merely as a dumb blocker, but as a living editorial map of what readers already saw today, which threads are still open, and which published posts deserve upgrading when stronger verified details arrive.

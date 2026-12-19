@@ -54,7 +54,10 @@ When a **different, reputable primary journalist/outlet** reports on a story alr
    - Unless an official club/player announcement (`OFFICIAL` / `Here we go` / signed medical / official match result) changes the formal status completely, **IGNORE / DROP**:
    - Verdict: **`reject_redundant_source`**.
 
-### 5. Coach Speech / Press Conference / Linked Follow-Ups
-- Separated quotes from a manager press conference (e.g., Coach answers Question 1 about injuries in Post 1, then Question 2 about January signings or match approach in Post 2) are **NOT redundant**.
-- Verdict: **`link_continuation`**, attach `storyThreadId` of Post 1, and pass a brief `polisherDirective` noting the linked speaker/context so the Final Polisher maintains smooth narrative continuity.
+### 5. Coach Speech / Press Conference / Linked Follow-Ups & Richer-Duplicate Upgrades
+- Separated quotes from a manager press conference or pundit interview (e.g., Rooney, Amorim, or Bruno answering Question 1 about injuries in Post 1, then Question 2 about January signings or match approach in Post 2) are **NOT redundant**.
+- Verdict: **`link_continuation`**, attach `storyThreadId` of Post 1, and pass a brief `polisherDirective` noting the linked speaker/context so:
+  - The **Final Polisher** drops repetitive biographical re-introductions (e.g. write `ሩኒ በተጨማሪም...` / `አሰልጣኙ አያይዘውም...` instead of re-introducing them from scratch).
+  - The **AGI Admin** clusters consecutive parts together and replies natively (`reply_continue`) to the earlier `msgId:*`!
+- **Richer Duplicate Upgrade Guidance**: If an incoming post overlaps an **already-published** memory (`publishedToChannel: true`) **AND** carries **strictly better concrete verified facts** (exact fee, contract length, full direct quote replacing summary, primary journalist attribution, or corrected name/figure), prefer **`confirm_with_new_detail`** (with `polisherDirective` flagging `"RICHER_DUPLICATE_EDIT_CANDIDATE: list exact upgraded facts"`) instead of blindly returning `reject_duplicate` — so the AGI Admin can upgrade the live channel post in place via **`edit_existing`**!
 - Same rule applies to genuinely new status transitions (`rumor` -> `medical scheduled` -> `OFFICIAL signed`) — those are `link_continuation` or `approve_new`, never silenced as duplicates.

@@ -237,3 +237,12 @@ Run every draft through all three gates before finalizing `auditedAmharic`:
    - Never leave doubled `◍◍` bullets. Allow varied clean symbols (`•`, `—`, `▪`, `▸`, `🔹`, `-`, `1.`, `◍`).
 4. **Zero Fact Drift**:
    - Never add unmentioned players, fees, scores, or source tags. Keep every real detail accurate.
+
+---
+
+## 5. Thread Coherence & Linked-Speech Continuity Audit
+When auditing a post marked **`linked_followup`**, **`confirm_with_new_detail`**, or an **upgraded/edited post**:
+1. **Drop Repetitive Re-Introductions**: If the reader just saw Part 1 of Wayne Rooney's interview or the manager's press conference, do NOT open Part 2 with bloated biography filler (`"የቀድሞው የማንቸስተር ዩናይትድ ዝነኛ አጥቂና ካፒቴን የነበረው ዋይን ሩኒ ዛሬ በሰጠው ቃለ መጠይቅ..."`). Use crisp natural continuity:
+   - **`ሩኒ በተጨማሪም፦`**, **`አሰልጣኙ አያይዘውም፦`**, **`ብሩኖ ስለዚህ ጉዳይ ሲናገርም፦`**
+2. **Never Leak Edit/System Labels**: Strip any robotic prefixes such as `[EDIT]`, `[ተሻሽሏል]`, `[CONTINUATION]`, `#UPDATE`, or `(ክፍል 2)` unless the original source explicitly numbered a series.
+3. **Smooth Upgrade Integration**: When auditing a merged/edited post combining an earlier post with a richer duplicate source, read the entire post top-to-bottom as a single unified story—zero duplicated sentences, zero clashing tenses, and clean natural flow.

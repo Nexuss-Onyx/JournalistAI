@@ -445,6 +445,7 @@ export async function publishToTelegramChannel(params: {
   targetChannel: string;
   text: string;
   mediaItems?: MediaItem[];
+  replyToMessageId?: number | null;
   downloadMtprotoMediaFn?: DownloadMtprotoMediaFn;
 }): Promise<PublishTelegramResult> {
   const normalized = normalizeTargetChannelInput(params.targetChannel);
@@ -490,6 +491,16 @@ export async function publishToTelegramChannel(params: {
     };
   }
 
+  const validReplyId =
+    typeof params.replyToMessageId === 'number' &&
+    Number.isInteger(params.replyToMessageId) &&
+    params.replyToMessageId > 0
+      ? params.replyToMessageId
+      : null;
+  const replyParamsObj = validReplyId
+    ? { message_id: validReplyId, allow_sending_without_reply: true }
+    : null;
+
   // Text-only message
   if (sendableMedia.length === 0) {
     const res = await callTelegramBotApi<{ message_id: number; chat: { id: number } }>(
@@ -498,6 +509,7 @@ export async function publishToTelegramChannel(params: {
       {
         chat_id: normalized.chatId,
         text: trimmedText.slice(0, 4096),
+        ...(replyParamsObj ? { reply_parameters: replyParamsObj } : {}),
       }
     );
     if (!res.ok || !res.result) {
@@ -525,6 +537,7 @@ export async function publishToTelegramChannel(params: {
       const form = new FormData();
       form.append('chat_id', normalized.chatId);
       if (caption) form.append('caption', caption);
+      if (replyParamsObj) form.append('reply_parameters', JSON.stringify(replyParamsObj));
       const blob = new Blob([new Uint8Array(single.resolved.binary.buffer)], {
         type: single.resolved.binary.contentType,
       });
@@ -535,6 +548,7 @@ export async function publishToTelegramChannel(params: {
         chat_id: normalized.chatId,
         [fieldName]: single.resolved.externalUrl,
         ...(caption ? { caption } : {}),
+        ...(replyParamsObj ? { reply_parameters: replyParamsObj } : {}),
       });
       if ((!res.ok || !res.result) && single.resolved.externalUrl) {
         const downloaded = await downloadExternalMediaAsBinary(
@@ -546,6 +560,7 @@ export async function publishToTelegramChannel(params: {
           const form = new FormData();
           form.append('chat_id', normalized.chatId);
           if (caption) form.append('caption', caption);
+          if (replyParamsObj) form.append('reply_parameters', JSON.stringify(replyParamsObj));
           const blob = new Blob([new Uint8Array(downloaded.buffer)], {
             type: downloaded.contentType,
           });
@@ -577,6 +592,9 @@ export async function publishToTelegramChannel(params: {
   ) => {
     const form = new FormData();
     form.append('chat_id', normalized.chatId);
+    if (includeCaption && replyParamsObj) {
+      form.append('reply_parameters', JSON.stringify(replyParamsObj));
+    }
     const mediaArray = items.map((entry, idx) => {
       const type = resolveTelegramInputMediaType(entry);
       let mediaRef = entry.resolved.externalUrl ?? '';
@@ -715,8 +733,34 @@ export async function editTelegramChannelMessage(params: {
   if (res.ok) {
     return { ok: true };
   }
-  if ((res.description ?? '').toLowerCase().includes('message is not modified')) {
+  const desc = (res.description ?? '').toLowerCase();
+  if (desc.includes('message is not modified')) {
     return { ok: true, unchanged: true };
+  }
+  if (
+    desc.includes('there is no text in the message to edit') ||
+    desc.includes('there is no caption in the message to edit')
+  ) {
+    const altMethod = params.hasMedia ? 'editMessageText' : 'editMessageCaption';
+    const altPayload = params.hasMedia
+      ? {
+          chat_id: params.chatId,
+          message_id: params.messageId,
+          text: cleanText.slice(0, 4096),
+        }
+      : {
+          chat_id: params.chatId,
+          message_id: params.messageId,
+          caption: cleanText.slice(0, 1024),
+        };
+    const altRes = await callTelegramBotApi(params.botToken, altMethod, altPayload);
+    if (altRes.ok) {
+      return { ok: true };
+    }
+    if ((altRes.description ?? '').toLowerCase().includes('message is not modified')) {
+      return { ok: true, unchanged: true };
+    }
+    return { ok: false, error: altRes.description || res.description || `Failed to edit message via ${altMethod}.` };
   }
   return { ok: false, error: res.description || `Failed to edit message via ${method}.` };
 }

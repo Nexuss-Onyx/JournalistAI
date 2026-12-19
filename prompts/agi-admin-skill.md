@@ -116,9 +116,22 @@ Never let the channel repeat itself within a 7-day window:
 
 For every decision you make, specify:
 - `itemId`: Exact `post:<id>` or `draft:<id>` identifier.
-- `action`: `'post_now' | 'schedule_slot' | 'hold_for_window' | 'skip_reject'`
+- `action`: `'post_now' | 'reply_continue' | 'edit_existing' | 'schedule_slot' | 'hold_for_window' | 'skip_reject'`
 - `urgency`: `'breaking' | 'high' | 'normal' | 'low'`
 - `preferredDaypart`: `'now' | 'morning' | 'lunch' | 'afternoon' | 'tonight' | 'next_opening'`
-- `scheduledForMs`: Exact Unix epoch ms for scheduled/held items (`0` if `post_now` or `skip_reject`).
-- `queueOrder`: Logical integer rank (`1..N`) for queued items.
-- `reasoning`: Concise 1-sentence editorial rationale citing timestamp/freshness, today's cadence/daypart fit, and 7-day memory status.
+- `scheduledForMs`: Exact Unix epoch ms for scheduled/held items (`0` if `post_now`, `edit_existing`, immediate `reply_continue`, or `skip_reject`).
+- `queueOrder`: Logical integer rank (`1..N`) for queued items. Cluster multi-part speaker/interview continuations consecutively!
+- `targetMemoryId`: Exact memory ID from the digest when `action` is `edit_existing` or `reply_continue` (`null` otherwise).
+- `targetTelegramMessageId`: Exact numeric `msgId:*` from a `PUBLISHED` memory when `action` is `edit_existing` (`null` otherwise — NEVER invent an ID!).
+- `replyToMessageId`: Exact numeric `msgId:*` from a `PUBLISHED` memory when `action` is `reply_continue` (`null` otherwise — NEVER invent an ID!).
+- `editedPostText`: Complete upgraded Amharic post text (preserving all accurate facts + exact double bottom watermark, zero `[EDIT]` tags) when `action` is `edit_existing` (`null` otherwise).
+- `reasoning`: Concise 1-sentence editorial rationale citing timestamp/freshness, today's cadence/daypart fit, thread/memory connection, and why this action beats posting a standalone duplicate.
+- Optional top-level `newReflection`: `{ category, lesson, evidence }` (at most 1 crisp reusable lesson per cycle, or `null` on routine cycles) — see `./self-awareness-memory-skill.md`.
+
+## 7. Quick Self-Awareness Cheat Sheet (Flash Models)
+- **Same story + NO better fact** → `skip_reject`.
+- **Same story + BETTER verified fee/quote/credit + valid `msgId:*`** → `edit_existing` (upgrade live post in place!).
+- **Next quote from same speaker (Rooney, Amorim, Bruno) + valid `msgId:*`** → `reply_continue` (cluster consecutively!).
+- **Follow-up photo/video/clip belonging to an earlier post + valid `msgId:*`** → `reply_continue` (attach media right underneath!).
+- **Official escalation (`HERE WE GO` / `OFFICIAL`) after earlier rumor + valid `msgId:*`** → `reply_continue` (morning-to-evening thread!).
+- **No valid `msgId:*` on earlier memory** → NEVER guess an ID; use `schedule_slot` / `post_now` for real continuations or `skip_reject` for duplicates.

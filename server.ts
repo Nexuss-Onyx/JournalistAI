@@ -21,6 +21,7 @@ import {
 } from './src/utils/profileLogic.js';
 import type {
   AgiDecisionRecord,
+  AgiReflectionNote,
   AgiWorkspaceState,
   DraftPost,
   MediaItem,
@@ -74,7 +75,9 @@ import {
   isFreshForTodayPublishing,
   MAX_CANDIDATE_POOL_SIZE,
   runAgiAutonomousDirector,
+  sanitizeAgiReflectionNote,
   toAgiDecisionRecord,
+  upsertAgiReflectionNotes,
 } from './server/agiAdminAgent.js';
 import {
   collectTodaysPublishedStories,
@@ -973,6 +976,18 @@ if (initializedReinforcement.needsSave) {
   persistReinforcementRules();
 }
 
+let agiReflections: AgiReflectionNote[] = wasmerStorage
+  .loadAgiReflections()
+  .map((raw) => sanitizeAgiReflectionNote(raw))
+  .filter((note): note is AgiReflectionNote => note !== null)
+  .slice(0, 40);
+
+function persistAgiReflections(): void {
+  void wasmerStorage.saveAgiReflections(agiReflections).catch((err) => {
+    console.warn('[AGI Reflections] Failed to persist reflections:', err);
+  });
+}
+
 // Register runtime provider so every AI stage obeys active `/reinforce` rules
 // without introducing circular imports between prompts.ts and reinforcement.ts.
 setReinforcementBlockProvider((stage) =>
@@ -1825,7 +1840,13 @@ async function runAutonomousAgiCycleOnServer(options?: {
       preVerifiedCandidates: preAgiLoop.approvedCandidates,
       publishedIds,
       publishedFingerprints,
+      recentReflections: agiReflections,
     });
+
+    if (director.newReflection) {
+      agiReflections = upsertAgiReflectionNotes(agiReflections, director.newReflection);
+      persistAgiReflections();
+    }
 
     if (director.aiWarning?.paused) {
       syncAiPauseToWorkspace(director.aiWarning);
@@ -1966,7 +1987,72 @@ async function runAutonomousAgiCycleOnServer(options?: {
         continue;
       }
 
-      // HARD CODE GUARD: Even if the model tries to post_now, schedule_slot, or hold_for_window
+      // Self-aware in-place upgrade: edit an already-published Telegram post when a duplicate
+      // carries strictly better verified details (runs BEFORE duplicate skip guard, never double-posts).
+      if (
+        decision.action === 'edit_existing' &&
+        decision.targetTelegramMessageId &&
+        decision.editedPostText
+      ) {
+        const canEditLive =
+          effectiveExecuteLive &&
+          Boolean(sharedWorkspaceState.publisherConfig.autonomousPostEnabled) &&
+          Boolean(botToken) &&
+          Boolean(targetChannel) &&
+          sleepState.allowChannelPost;
+
+        let editExecuted = false;
+        let editNote = decision.reasoning;
+        if (canEditLive) {
+          const editTargetText = decision.editedPostText.includes(expectedWatermark)
+            ? decision.editedPostText
+            : applyBottomWatermark(decision.editedPostText, watermarkTarget);
+          const publishedDraftMatch = sharedWorkspaceState.drafts.find(
+            (d) => d.telegramMessageId === decision.targetTelegramMessageId
+          );
+          const editRes = await editTelegramChannelMessage({
+            botToken,
+            chatId: targetChannel,
+            messageId: decision.targetTelegramMessageId,
+            text: editTargetText,
+            hasMedia: Boolean(publishedDraftMatch?.mediaItems?.length),
+          });
+          if (editRes.ok) {
+            editExecuted = true;
+            if (decision.targetMemoryId) {
+              await withMemoryVerdictLock(async () => {
+                storyMemories = storyMemories.map((m) =>
+                  m.id === decision.targetMemoryId
+                    ? { ...m, amharicText: editTargetText }
+                    : m
+                );
+                persistStoryMemories();
+              });
+            }
+            if (sourcePost) removedPostIds.push(sourcePost.id);
+            if (existingDraft) {
+              removedDraftIds.push(existingDraft.id);
+              if (existingDraft.sourcePostId) removedPostIds.push(existingDraft.sourcePostId);
+            }
+          } else {
+            editNote = `[Edit skipped: ${editRes.error || 'Telegram edit failed'}] ${decision.reasoning}`;
+          }
+        } else if (!sleepState.allowChannelPost) {
+          editNote = `[Edit deferred for waking hours] ${decision.reasoning}`;
+        }
+
+        decisionRecords.push(
+          toAgiDecisionRecord({
+            decision: { ...decision, reasoning: editNote },
+            previewText: decision.editedPostText,
+            executed: editExecuted,
+            decidedAt: nowMs,
+          })
+        );
+        continue;
+      }
+
+      // HARD CODE GUARD: Even if the model tries to post_now, reply_continue, schedule_slot, or hold_for_window
       // an already-published post ID or duplicate fingerprint, reject it permanently.
       const guardCheck = publishGuard.isAlreadyPublished(
         {
@@ -2003,7 +2089,10 @@ async function runAutonomousAgiCycleOnServer(options?: {
         continue;
       }
 
-      if (decision.action === 'post_now' && sleepState.allowChannelPost) {
+      if (
+        (decision.action === 'post_now' || decision.action === 'reply_continue') &&
+        sleepState.allowChannelPost
+      ) {
         const canSendLive =
           effectiveExecuteLive &&
           Boolean(sharedWorkspaceState.publisherConfig.autonomousPostEnabled) &&
@@ -2052,6 +2141,8 @@ async function runAutonomousAgiCycleOnServer(options?: {
               targetChannel,
               text: finalText,
               mediaItems,
+              replyToMessageId:
+                decision.action === 'reply_continue' ? decision.replyToMessageId ?? null : null,
               downloadMtprotoMediaFn: downloadMtprotoMessageMedia,
             });
           } catch (err) {
@@ -2283,6 +2374,7 @@ async function runAutonomousAgiCycleOnServer(options?: {
         ...decisionRecords,
         ...(sharedWorkspaceState.agiState?.recentDecisions ?? []),
       ].slice(0, 20),
+      recentReflections: agiReflections.slice(0, 20),
       morningGreetingSentDateKey,
       nightGreetingSentDateKey,
       recentGreetings,

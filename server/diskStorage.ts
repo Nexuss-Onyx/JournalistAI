@@ -691,6 +691,50 @@ class DiskStorageBackend {
     }
   }
 
+  private getAgiReflectionsFilePath(): string {
+    return path.join(path.dirname(this.filePath), 'agi-reflections.json');
+  }
+
+  loadAgiReflections(): unknown[] {
+    try {
+      const target = this.getAgiReflectionsFilePath();
+      if (!fs.existsSync(target)) return [];
+      const raw = fs.readFileSync(target, 'utf-8');
+      if (!raw.trim()) return [];
+      const parsed = JSON.parse(raw) as unknown;
+      if (Array.isArray(parsed)) return parsed;
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        Array.isArray((parsed as { reflections?: unknown[] }).reflections)
+      ) {
+        return (parsed as { reflections: unknown[] }).reflections;
+      }
+      return [];
+    } catch (err) {
+      this.lastDiskError = err instanceof Error ? err.message : String(err);
+      return [];
+    }
+  }
+
+  async saveAgiReflections(reflections: unknown[]): Promise<void> {
+    const target = this.getAgiReflectionsFilePath();
+    const dir = path.dirname(target);
+    const snapshot = JSON.stringify(
+      { version: 1, updatedAt: Date.now(), reflections },
+      null,
+      2
+    );
+    try {
+      await fs.promises.mkdir(dir, { recursive: true });
+      const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+      await fs.promises.writeFile(tmp, snapshot, { encoding: 'utf-8', mode: 0o600 });
+      await fs.promises.rename(tmp, target);
+    } catch (err) {
+      this.lastDiskError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   close(): void {
     // No native handle to close.
   }

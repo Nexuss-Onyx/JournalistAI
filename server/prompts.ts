@@ -34,6 +34,7 @@ export interface LoadedTriagePrompts {
 export interface LoadedAgiAdminPrompts {
   systemPrompt: string;
   skillGuide: string;
+  selfAwarenessSkill?: string;
 }
 
 export interface LoadedPreAgiVerdictPrompts {
@@ -285,18 +286,22 @@ export function loadAgiAdminPrompts(forceReload = false): LoadedAgiAdminPrompts 
     resolvePromptFile('agi-admin-system-prompt.md') || FALLBACK_AGI_ADMIN_SYSTEM;
   const skillGuide =
     resolvePromptFile('agi-admin-skill.md') || FALLBACK_AGI_ADMIN_SKILL;
+  const selfAwarenessSkill =
+    resolvePromptFile('self-awareness-memory-skill.md') || '';
 
-  cachedAgiAdminPrompts = { systemPrompt, skillGuide };
+  cachedAgiAdminPrompts = { systemPrompt, skillGuide, selfAwarenessSkill };
   return cachedAgiAdminPrompts;
 }
 
 export function buildAgiAdminSystemInstruction(targetChannel = '@united_editor'): string {
-  const { systemPrompt, skillGuide } = loadAgiAdminPrompts();
+  const { systemPrompt, skillGuide, selfAwarenessSkill } = loadAgiAdminPrompts();
   const handle = normalizeWatermarkHandle(targetChannel);
-  return appendRuntimeReinforcement(
-    `${systemPrompt}\n\n---\n\n${skillGuide}\n\n---\n\nActive Destination Channel: \`${handle}\``,
-    'agi_admin'
-  );
+  const parts = [systemPrompt, skillGuide];
+  if (selfAwarenessSkill && selfAwarenessSkill.trim()) {
+    parts.push(selfAwarenessSkill);
+  }
+  parts.push(`Active Destination Channel: \`${handle}\``);
+  return appendRuntimeReinforcement(parts.join('\n\n---\n\n'), 'agi_admin');
 }
 
 export function loadPreAgiVerdictPrompts(
