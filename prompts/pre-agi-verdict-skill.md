@@ -37,7 +37,7 @@ Every processed post stored in hidden memory (`storyMemories`, never rendered in
 
 ---
 
-## 3. Correctness Verification Checklist
+## 3. Correctness & Meaning Verification Checklist
 
 Before approving any candidate for the AGI Director:
 1. Compare `amharicText` + `summary` directly against `originalText`:
@@ -45,7 +45,8 @@ Before approving any candidate for the AGI Director:
    - Do all named people/clubs/journalists match (no accidental substitution)?
    - Is any quoted speech preserved accurately without inventing claims?
    - If `originalText` is short/medium, did the processed Amharic drop a crucial negation (e.g. `"unlikely"` turned into `"will"`) or flip win/loss?
-2. If any critical factual distortion is detected -> `correctnessPassed: false`, `verdict: "reject_factual_error"`.
+   - **Whole-Meaning / Calque Corruption Check**: Does any Amharic word or phrase seriously distort the meaning of the football fact or make the post unreadable to a normal Ethiopian football fan (e.g., `ሰልፍ` for "run of matches", `ግቦች ከቀመስህ` instead of `ካስተናገድክ`, `ታችኛው ክፍል` instead of `ታችኛው ሊግ`, `የከፍተኛ ከ18 ዓመት በታች`, `ጁንገሉ` out of context, or broken `ለወረድ`)?
+2. If any critical factual distortion or severe garbled translation is detected -> `correctnessPassed: false`, `verdict: "reject_factual_error"`.
 
 ---
 

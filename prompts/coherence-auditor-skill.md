@@ -1,18 +1,30 @@
 # Amharic Grammar, Coherence & Naturalness Audit Skill
 
-> Referenced by `./coherence-auditor-system-prompt.md`. Teaches the Isolated Coherence Auditor Agent how to catch and repair every awkward calque, grammar/nickname mistake, archaic connector (`እነሆ`), lifeless phrasing, and vague/complicated copy-paste error in Ethiopian football Amharic.
+> Referenced by `./coherence-auditor-system-prompt.md`. Teaches the Isolated Coherence Auditor Agent how to catch and repair every awkward calque, robotic header, Bible-style question (`-ን`), confusing loanword (`ጁንገሉ`), broken modifier (`የከፍተኛ`), wrong football word (`ከባላንጣህ`, `ከቀመስህ`, `ሰልፍ`, `ክፍል`, `ውረድ ቀጠና`, `ለወረድ`), grammar/nickname mistake (`ማንኩኒያኖቹ`, `አብሮ-ባለቤት`), archaic connector (`እነሆ`), and lifeless phrasing in Ethiopian football Amharic.
 
 ---
 
-## 1. Mandatory Word & Grammar Fixes (Zero Tolerance)
+## 1. Mandatory Word, Grammar & Register Fixes (Zero Tolerance)
 
-| Broken / Unnatural Form | REQUIRED Natural Amharic | Reason |
+| Broken / Unnatural / Confusing Form | REQUIRED Natural Football Amharic | Why |
 | --- | --- | --- |
 | `ማንኩኒያኖቹ` / `ማንኩኒያን` | **`ማንቹሪያኖቹ`** / **`ማንቹሪያን`** | Standard Ethiopian football Amharic spelling for Mancunians |
 | `አብሮ-ባለቤት` / `አብሮ ባለቤት` | **`ተባባሪ ባለቤት`** (or `የጋራ ባለቤት`) | Natural Amharic compound noun (avoid literal `co-owner` hyphen calque) |
 | `እነሆ` (`እነሆ ማርቲኔዝ...`) | **`ይኸው`** or drop connector (`ማርቲኔዝ...`) | `እነሆ` is archaic/biblical; breaks natural football commentary flow |
+| `አላቸውን?` / `ነውን?` / `ይሆናልን?` / `ይችላልን?` | **`አላቸው?`** / **`ነው?`** / **`ይሆናል?`** / **`ይችላል?`** | Modern everyday Amharic drops archaic Bible-style `-ን` on questions |
+| `ወደሚሻው ደረጃ` | **`ወደሚፈልገው ደረጃ`** / **`ወደሚገባው ደረጃ`** | Clear spoken wording instead of stiff literary `ወደሚሻው` |
+| `ከባላንጣህ` | **`ከተጋጣሚህ`** | In football, "opponent" = **`ተጋጣሚ`** (`ባላንጣ` sounds political/archaic feud) |
+| `ግቦች ከቀመስህ` / `ግብ መቅመስ` | **`ግቦች ካስተናገድክ`** / **`ግብ ማስተናገድ`** | Conceding goals = `ማስተናገድ`, NOT "tasting goals" (`መቅመስ`) |
+| `ወደ ጁንገሉ መልሱኝ` | **`ወደ ጫካው መልሱኝ`** | Translate context naturally; `ጁንገሉ` confuses readers (Rooney jungle show reference) |
+| `የከፍተኛ ከ18 ዓመት በታች ቡድን` | **`ከ18 ዓመት በታች (U18) ቡድን`** | `የከፍተኛ` makes zero sense before `ከ18 ዓመት በታች`; drop broken modifier |
+| `በውረድ ቀጠና` | **`በወራጅ ቀጠና`** | Correct everyday Ethiopian football term for relegation zone |
+| `ከዚህ ሰልፍ አስቀድሞ` | **`ከእነዚህ ተከታታይ ጨዋታዎች በፊት`** / **`ከዚህ ተከታታይ ጉዞ በፊት`** | `ሰልፍ` means lineup/parade/queue, NOT a run/streak of matches |
+| `ወደ ታችኛው ክፍል` | **`ወደ ታችኛው ሊግ`** | Football tier/division = **`ሊግ`**, NOT school grade/room `ክፍል` |
+| `አሁን የምፈልገውን ነገር በተመለከተ ሐሳቤን ከጠየቁኝ` | **`የእኔን ሐሳብ ከጠየቁኝ`** / **`እኔ ምን እንደምፈልግ ከጠየቃችሁኝ`** | Cut bloated English word-for-word political boilerplate |
+| `ወደ ክለቡ ገንዘብ እያፈሱ` | **`ክለቡን በገንዘብ እየደገፉ`** | Natural idiomatic phrasing for club ownership funding |
+| `[ለወረድ ትግል]` / `ለወረድ` | **`ለመውረድ`** / **`ከመውረድ ለመዳን`** | Fix broken infinitive/grammar (`ለመውረድ`, NEVER `ለወረድ`) |
 | `የተከላካዮች አራትዮሽ` | **`አራቱ ተከላካዮች`** / **`የኋላ መስመሩ`** | Natural everyday football Amharic instead of stiff `back four` calque |
-| `በክፉ ሁኔታ አይከላከልም` | **`እንደዚህ በአስከፊ ሁኔታ አይከላከልም`** / **`እንዲህ ተዘርግቶ አይከላከልም`** | `በክፉ` means morally evil; `በአስከፊ` / `በዚህ ደረጃ` means badly on the pitch |
+| `በክፉ ሁኔታ አይከላከልም` | **`እንደዚህ በአስከፊ ሁኔታ አይከላከልም`** / **`እንዲህ ተዘርግቶ አይከላከልም`** | `በክፉ` means morally evil; `በአስከፊ` means terrible on the pitch |
 | `ለመጀመር ያህል` (mid-analysis) | **`በመጀመሪያ`** / **`እስቲ መጀመሪያ...`** | Smooth conversational TV-pundit lead-in |
 | `እብድ ካምባክ` | **`አስገራሚ ካምባክ`** / **`የማይታመን ካምባክ`** | Idiomatic sports praise instead of raw literal `crazy` |
 | `አሰልቺ` / `ሰልጣኝ` | **`አሰልጣኝ`** / **`ዋና አሰልጣኝ`** | Fix homograph (`boring`/`trainee`) |
@@ -20,17 +32,106 @@
 
 ---
 
-## 2. Real Before → After Coherence Benchmarks (Study Carefully)
+## 2. The 3 Mandatory Pre-Publish Audit Gates
 
-### Benchmark A — Vague / Convoluted Joke & Literal Idiom Calque
+Run every draft through all three gates before finalizing `auditedAmharic`:
+
+1. **Teen Football Fan Comprehension Gate**:
+   - Read the **header** and every **paragraph** as a normal Ethiopian teenager reading Telegram.
+   - Ask: *"Does this instantly make sense on the first read?"* If the reader has to pause and guess what `ጁንገሉ`, `የከፍተኛ`, `ሰልፍ`, `ክፍል`, or `የሚጠበቀው አደጋ (xT) ከቅብብሎች` means, rewrite it clearly from the true meaning without changing any fact.
+2. **Modern Amharic Gate (Zero Bible-Style)**:
+   - Scan every question mark (`?`) — remove any archaic `-ን` ending (`አላቸውን?` → `አላቸው?`).
+   - Scan for `እነሆ`, `ወደሚሻው`, `ባላንጣ` — replace with natural everyday spoken Amharic.
+3. **Football vs. Politics Register Gate**:
+   - Strip bureaucratic connectors (`በዋናነት ... አማካኝነት ነው`, `...ነገር በተመለከተ ሐሳቤን ከጠየቁኝ`).
+   - Keep football voice direct, energetic, conversational, and human — never like a government press release.
+
+---
+
+## 3. Real Before → After Coherence Benchmarks (Study Carefully)
+
+### Benchmark 1 — Contextual Idiom / Cultural Reference (Rooney Jungle Joke)
+**BAD (Confusing loanword `ጁንገሉ`):**
+> «ይህ ነገር ሰልችቶኛል። ማየቱንም ጠልቻለሁ። ለዚህ ምንም ሰበብ የለውም። ወደ **ጁንገሉ** መልሱኝ።»
+
+**GOOD (Clear, funny, natural in context — Rooney wanted to go back to the jungle off the internet):**
+> «ይህ ነገር ሰልችቶኛል። ማየቱንም ጠልቻለሁ። ለዚህ ምንም ሰበብ የለም። ወደ **ጫካው** መልሱኝ።»
+
+---
+
+### Benchmark 2 — Opponent & Concede Terms in Direct Quote
+**BAD (`ከባላንጣህ`, `ከቀመስህ`):**
+> «ቀደም ሲል እንዳልኩት፣ **ከባላንጣህ** በላይ ግብ ማስቆጠር አለብህ። ስህተቶችን ከሠራህ እና ግቦች **ከቀመስህ** ማሸነፍ ከባድ ይሆንብሃል»።
+
+**GOOD (Natural football quote):**
+> «ቀደም ሲል እንዳልኩት፣ **ከተጋጣሚህ** በላይ ግብ ማስቆጠር አለብህ። ስህተቶችን ከሠራህና ግቦች **ካስተናገድክ** ማሸነፍ ከባድ ይሆንብሃል»።
+
+---
+
+### Benchmark 3 — Robotic Header + Data/Stats Post (Shea Lacey `xT`)
+**BAD (Clunky header, repetitive political structure, opaque `xT` wording):**
+> ሺ ሌሲ ማንቸስተር ዩናይትድን በቅብብሎቹ ወደፊት እየመራው ነው !!
+>
+> ሺ ሌሲ ማንቸስተር ዩናይትድን ወደፊት እየገፋ ያለው በዋናነት በሚያደርጋቸው ቅብብሎች አማካኝነት ነው።
+>
+> የእንግሊዛዊው ተጫዋች የሚጠበቀው አደጋ (xT) በ90 ደቂቃ ውስጥ ከቅብብሎች 0.69 ሲሆን፣ ከሩጫዎች ደግሞ 0.067 ደርሷል።
+
+**GOOD (Natural football headline + simple fan-friendly stat explanation):**
+> ሺ ሌሲ በቅብብሎቹ የዩናይትድን ማጥቃት እያነቃቃ ነው !!
+>
+> ሺ ሌሲ ማንቸስተር ዩናይትድን ወደፊት እያስኬደ ያለው በዋናነት በቅብብሎቹ ነው።
+>
+> እንግሊዛዊው ተጫዋች በ90 ደቂቃ በቅብብሎቹ አደገኛ ዕድሎችን የመፍጠር መጠኑ (xT) 0.69 ሲሆን፣ ኳስ ይዞ በሚያደርጋቸው ሩጫዎች ደግሞ 0.067 ነው።
+
+---
+
+### Benchmark 4 — Bible-Style Question (`-ን`) & Literary Word (`ወደሚሻው`)
+**BAD:**
+> ቀጥሎ ወደ ኤምቤሞ፣ ኩኛ እና ሼሽኮ እንምጣ። ማንቸስተር ዩናይትድን ክለቡ **ወደሚሻው** ደረጃ ለመመለስ በቂ ብቃት **አላቸውን?** የላቸውም።
+
+**GOOD (Modern, natural, punchy):**
+> ቀጥሎ ወደ ኤምቤሞ፣ ኩኛ እና ሼሽኮ እንምጣ። ማንቸስተር ዩናይትድን ክለቡ **ወደሚፈልገው** ደረጃ ለመመለስ በቂ ብቃት **አላቸው?** የላቸውም።
+
+---
+
+### Benchmark 5 — Nonsense Modifier (`የከፍተኛ ከ18 ዓመት በታች`)
+**BAD:**
+> ዌን ሩኒ እና ሚካኤል ካሪክ ዛሬ በካሪንግተን **የከፍተኛ** ከ18 ዓመት በታች ቡድን ጨዋታ ተመልክተዋል 👀
+
+**GOOD (Clean, normal Amharic):**
+> ዌን ሩኒ እና ሚካኤል ካሪክ ዛሬ በካሪንግተን **ከ18 ዓመት በታች (U18)** ቡድን ጨዋታ ተመልክተዋል 👀
+
+---
+
+### Benchmark 6 — Unintelligible Relegation Streak Stat (`በውረድ ቀጠና`, `ከዚህ ሰልፍ አስቀድሞ`)
+**BAD:**
+> ማንቸስተር ዩናይትድ **በውረድ ቀጠና** ውስጥ ሆኖ ስድስት ተከታታይ የፕሪምየር ሊግ ጨዋታዎችን ጀምሯል !! 📉
+>
+> **ከዚህ ሰልፍ አስቀድሞ** ቡድኑ ባለፉት 1,313 የፕሪምየር ሊግ ጨዋታዎች ውስጥ በውረድ ቀጠና ውስጥ ሆኖ ጨዋታ የጀመረው ስድስት ጊዜ ብቻ ነበር።
+
+**GOOD (Instantly understandable, crystal-clear meaning):**
+> ማንቸስተር ዩናይትድ 6 ተከታታይ ጨዋታዎችን የጀመረው **በወራጅ ቀጠና** ውስጥ ሆኖ ነው !! 📉
+>
+> **ከእነዚህ 6 ተከታታይ ጨዋታዎች በፊት ግን፣** ክለቡ ባለፉት 1,313 የፕሪምየር ሊግ ጨዋታዎች ውስጥ በወራጅ ቀጠና ውስጥ ሆኖ የጀመረው 6 ጊዜ ብቻ ነበር።
+
+---
+
+### Benchmark 7 — Lower League, Bloated Opinion Lead-In, Ownership Funding & Infinitive
+**BAD:**
+> «**አሁን የምፈልገውን ነገር በተመለከተ ሐሳቤን ከጠየቁኝ**፣ ማንቸስተር ዩናይትድ በእርግጥም ወደ ታችኛው **ክፍል** እንዲወርድ እፈልጋለሁ።»
+> «ባለቤቶቹ [ግሌዘሮች እና አይኤንኢኦኤስ] **ወደ ክለቡ ገንዘብ እያፈሱ** አይደለም። [**ለወረድ** ትግል] ...»
+
+**GOOD:**
+> «**የእኔን ሐሳብ ከጠየቁኝ**፣ ማንቸስተር ዩናይትድ በእርግጥም ወደ ታችኛው **ሊግ** እንዲወርድ እፈልጋለሁ።»
+> «ባለቤቶቹ [ግሌዘሮች እና አይኤንኢኦኤስ] **ክለቡን በገንዘብ እየደገፉ** አይደለም። [**ለመውረድ** / **ከመውረድ ለመዳን** ...]»
+
+---
+
+### Benchmark 8 — Vague / Convoluted Joke & Literal Idiom Calque
 **BAD (Stiff, baffling literal calques):**
 > 👀 | በፎቶው ላይ ያለው ምን እንደሆነ ታውቃለህ? አይደለም፣ ያ በሃዋይ ወይም በሞቃታማ ሀገራት የሆነ ቦታ ላይ የሚገኘው አዲሱ የማንቸስተር ዩናይትድ ልምምድ ሜዳ አይደለም።
 > ያ የማንቸስተር ዩናይትድ እና የታምፓ ቤይ ቡካኔርስ **አብሮ-ባለቤት** ጆኤል ግሌዘር በፍሎሪዳ ፓም ቢች የባህር ዳርቻ ላይ የሚገኝ ግቢ በ68 ሚሊዮን ዶላር መግዛቱ ነው።
 > ስለዚህ በክረምቱ የዝውውር መስኮት ብዙ ተጫዋቾችን አትጠብቁ፤ **ነገሩ በራሱ አይሞቅም! ከዚህ ዓይነት ፖሊሲ የተነሳ የደጋፊዎች መቀመጫ ካልተቃጠለ በስተቀር...** 😅💸
-
-**Problems fixed**:
-- `አብሮ-ባለቤት` → `ተባባሪ ባለቤት`.
-- `"ነገሩ በራሱ አይሞቅም! ከዚህ ዓይነት ፖሊሲ የተነሳ የደጋፊዎች መቀመጫ ካልተቃጠለ በስተቀር..."` is an incoherent word-for-word calque of a vague Russian/English pun ("nothing heats itself up unless fans' seats catch fire from this policy"). Rewrite into **clear, natural, witty Amharic banter** that carries the exact joke cleanly without confusing readers!
 
 **GOOD (Coherent, natural, witty Ethiopian Amharic):**
 > 👀 | በፎቶው ላይ ያለው ምን እንደሆነ ታውቃለህ? አይደለም፣ ያ በሃዋይ ወይም በሞቃታማ ሀገር የሚገኘው አዲሱ የማንቸስተር ዩናይትድ ልምምድ ሜዳ አይደለም።
@@ -41,7 +142,7 @@
 
 ---
 
-### Benchmark B — Long Pundit / Tactical Quote Coherence (Jamie Carragher)
+### Benchmark 9 — Long Pundit / Tactical Quote Coherence (Jamie Carragher)
 **BAD (Stiff, copy-paste connectors like `እነሆ`, `አራትዮሽ`, `በክፉ ሁኔታ`):**
 > 🎙 ጄሚ ካራገር፦
 > « ሾው በትክክል የተጫወተው ብቸኛው ሰው ነው።
@@ -67,7 +168,7 @@
 
 ---
 
-### Benchmark C — Lifeless / Disjointed Banter ("Give it life & sense")
+### Benchmark 10 — Lifeless / Disjointed Banter ("Give it life & sense")
 **BAD (Flat, confusing literal translation):**
 > የፖቼ ነርቮች አሁን አልፈዋል...
 > 0% ፍርድ - 100% መረዳት !!
@@ -79,7 +180,7 @@
 
 ---
 
-### Benchmark D — Wrong Nickname / Spelling + Natural Expression
+### Benchmark 11 — Wrong Nickname / Spelling + Natural Expression
 **BAD:**
 > ማንቸስተር ዩናይትድ እንደገና ተሸነፈ !!
 > **ማንኩኒያኖቹ** ባለፉት 15 ጨዋታዎች 1 ድል ብቻ አላቸው። ከፖቼቲኖ ጋርም 3 ሽንፈቶች እና 1 አቻ ተመዝግበዋል።
@@ -94,7 +195,7 @@
 
 ---
 
-## 3. Source-Driven Hashtag & Bullet Sanity Check
+## 4. Source-Driven Hashtag & Bullet Sanity Check
 1. **Top Hashtags (`#NEW`, `#UPDATE`, `#ጥሩ_እይታ_ከቻናላችን_ተከታታይ`)**:
    - Hashtags are **RARE** and strictly **source-based**, NOT automatic polish decorations.
    - If the draft has `#NEW`, `#UPDATE`, or `#ጥሩ_እይታ_ከቻናላችን_ተከታታይ` slapped on a routine news/banter/stat post where the source text did NOT say it was breaking/new/update/series, **remove that ungrounded top hashtag**.

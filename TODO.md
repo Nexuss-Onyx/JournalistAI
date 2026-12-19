@@ -1,84 +1,86 @@
 # JournalistAI — Comprehensive Upgrade Todo List
 
-## Status: Most work is markdown / skill / system-prompt creation. Only `/reinforce` needs new code.
+## Scope Rule: Markdown / Paperwork First
+Most items below require **substantial, high-precision markdown upgrades** (system prompts, skill references, audit checklists, and real Before → After benchmarks). Only the `/reinforce` feedback feature (Phase 3) and dynamic Good Morning / Good Night trigger wiring (Phase 2) require new application code.
 
 ---
 
-## Phase 1: Markdown Skill & Prompt Upgrades (High Priority — No Code)
+## Priority 1 — Accuracy & Native Natural Amharic (Markdown Upgrades — Active Focus)
 
-### 1.1 `prompts/system-prompt.md` — Man Utd fan voice + accuracy
-- [ ] Man United family tone: natural, passionate Red fan talking to fellow Reds — NOT a robot
-- [ ] NO laughing/joking at start of posts (no 🤣, no "madness" framing)
-- [ ] No politics / no club-ownership gossip unless direct football transfer story
-- [ ] No auto `#NEW` / `#UPDATE` / `#ጥሩ_እይታ` — hashtags rare, only when source explicitly says so
-- [ ] Football-only, everyday Ethiopian Amharic, casual singular he/she verbs
+### 1.1 General Voice & Anti-Robot / Anti-Bible Rules (`prompts/system-prompt.md`)
+- [x] Enforce **football-only everyday tone** — sounds like a normal Ethiopian football fan talking to a teen/friend, NEVER politics, legal prose, or academic bureaucracy
+- [x] Enforce **modern spoken/written Amharic**, NEVER Bible-style or archaic endings (drop `-ን` on questions like `አላቸውን?` → `አላቸው?`, drop `እነሆ`, avoid stiff `ወደሚሻው` when `ወደሚፈልገው` / `ወደሚገባው` fits)
+- [x] Require **natural, non-robotic football headers** (short, punchy, crystal-clear headlines a normal fan instantly gets — no clunky `"በቅብብሎቹ ወደፊት እየመራው ነው"` patterns)
+- [x] Enforce **context-first idiom & reference translation** (translate meaning & cultural context instead of blind phonetic loanwords like `ጁንገሉ` when `ጫካው` is clear)
+- [x] Enforce **whole-sentence comprehension self-check**: read every headline and sentence back as an Ethiopian teen fan; if ANY phrase is confusing (`ከዚህ ሰልፍ አስቀድሞ`, `የከፍተኛ ከ18 ዓመት በታች`), rewrite cleanly from the true English meaning
+- [x] Keep strict direct speech (`«...»` / `"..."`), casual singular `he`/`she` verbs (`ቢያደርገውም`, `ጽፏል`, `አለ`), and pure Ethiopic output hygiene
+- [ ] Add Man United family voice & ban meta-laughing / auto-hashtags (align with Phase 1.3–1.4 below)
 
-### 1.2 `prompts/translation-transliteration.md` — Accuracy fixes
-- [ ] Fix cited errors: ክሊኒካል for ቂጨካኝ; ተጋጣሚህ for ከባላንጣህ; ካስተናገድክ for ከቀመስህ; ኮንሳ for ቆንጆ; አይደለም for አልሆነም
-- [ ] መልሱኝ → "ወደ ጫካው መልሱኝ" (not ጁንገሉ which confuses)
-- [ ] አላቸው? not አላቸውን? (modern natural, not bible)
-- [ ] INEOS not አይኤንኢኦኤስ; ግሌዘሮች not ግላይዞች
-- [ ] ለመውረድ not ለወረድ ትግል; በርናባው not በበርናቤኡ; ሊያወጣ not ሊወጣ; ክለቡን በገንዘብ not ወደ ክለቡ ገንዘብ
-- [ ] መውረዢ for አድርጌ/መስቀል (not መስቀል)
-- [ ] Remove all AI meta-laughing and "madness" framing
-- [ ] Club-natural not political; easy for a normal teen to understand
-- [ ] Filter noise like ከቦርንማوث (Bayern Munich garble)
+### 1.2 Translation & Football Transliteration Skill (`prompts/translation-transliteration.md`)
+- [x] Contextual idiom rule: `"take me back to the jungle"` (Rooney jungle show context) → **`ወደ ጫካው መልሱኝ።`** (NOT confusing `ወደ ጁንገሉ መልሱኝ።`)
+- [x] Football opponent/concede terms: `ከባላንጣህ` → **`ተጋጣሚህ`**; `ከቀመስህ` → **`ካስተናገድክ`** ("concede goals" = `ግብ ማስተናገድ`, NOT "taste goals")
+- [x] Natural football stats & headers (Shea Lacey `xT` example): replace robotic `"የሚጠበቀው አደጋ (xT) ... በዋናነት በሚያደርጋቸው ቅብብሎች አማካኝነት ነው"` with clear, human fan-friendly Amharic phrasing
+- [x] Modern interrogatives (no Bible-style `-ን`): `አላቸውን?` → **`አላቸው?`**, `ነውን?` → **`ነው?`**, `ይሆናልን?` → **`ይሆናል?`**, `ይችላልን?` → **`ይችላል?`**; replace stiff `ወደሚሻው` with **`ወደሚፈልገው`** / **`ወደሚገባው`**
+- [x] Strip nonsense modifier calques: `የከፍተኛ ከ18 ዓመት በታች` → **`ከ18 ዓመት በታች (U18)`** (never invent/copy meaningless `የከፍተኛ` in front of age groups)
+- [x] Relegation zone & streak clarity: `በውረድ ቀጠና` → **`በወራጅ ቀጠና`**; `ከዚህ ሰልፍ አስቀድሞ` (bad calque of "prior to this run") → **`ከዚህ ተከታታይ ጉዞ በፊት`** / **`ከእነዚህ ተከታታይ ጨዋታዎች በፊት`**; explain the full matchday stat clearly so the entire post makes instant sense
+- [x] Football tier terminology: `ወደ ታችኛው ክፍል` → **`ወደ ታችኛው ሊግ`** (NEVER generic `ክፍል` = school grade/room/department)
+- [x] Natural opinion lead-ins: replace bloated `"አሁን የምፈልገውን ነገር በተመለከተ ሐሳቤን ከጠየቁኝ"` with crisp **`የእኔን ሐሳብ ከጠየቁኝ`** / **`እኔ ምን እንደምፈልግ ከጠየቃችሁኝ`**
+- [x] Owner funding & relegation infinitive grammar: `ወደ ክለቡ ገንዘብ እያፈሱ` → **`ክለቡን በገንዘብ እየደገፉ`**; `[ለወረድ ትግል]` → **`ለመውረድ`** / **`ከመውረድ ለመዳን`**
+- [x] Retain & reinforce prior fixes: `ቻምፕየንስ ሊግ`, `ፕሪምየር ሊግ`, `ማንቹሪያኖቹ`, `ተባባሪ ባለቤት`, `አሰልጣኝ`, `እነሆ` ban, `ቢያደርገውም` casual singular, clean name spacing
+- [ ] Verify additional club/player transliteration edge cases from live feed (e.g., `ክሊኒካል`, `ኮንሳ`, `ግሌዘሮች`, `በርናባው`, `ሊያወጣ`)
 
-### 1.3 `prompts/final-journalist-system-prompt.md` — Formatting archetypes
-- [ ] `#NEW`/`#UPDATE` ONLY when source itself explicitly marks it — never auto-prepend
-- [ ] Natural archetypes for Man Utd fan voice, human spacing, minimal hashtags
-- [ ] No robot formatting; real human Telegram journalist polish
+### 1.3 Coherence Auditor System Prompt & Skill (`prompts/coherence-auditor-{system-prompt,skill}.md`)
+- [x] Pre-publish audit catches ALL newly cited native Amharic errors (word choice, headers, Bible-style `-ን`, `የከፍተኛ`, `ሰልፍ`, `ክፍል`, `ከቀመስህ`, `ከባላንጣህ`, `ጁንገሉ`, `እያፈሱ`, `ለወረድ`, `xT` robot prose)
+- [x] Add full real Before → After benchmarks for every cited example
+- [x] Enforce the **Teen Football Fan Readability Test** (every header and paragraph must make immediate sense on first read)
+- [x] Add **Sport vs. Politics Register Gate** and **Modern Amharic vs. Bible-Style Gate**
 
-### 1.4 `prompts/final-journalist-skill.md` — Archetype guide
-- [ ] Man Utd fan archetypes; beautiful spacing; rare source-based hashtags only
+### 1.4 Final Journalist System Prompt & Skill (`prompts/final-journalist-{system-prompt,skill}.md`)
+- [x] Upgrade headline writing rules so headers sound natural, punchy, and native to Ethiopian football fans (never robotic word-for-word summary headlines)
+- [x] Enforce teen-friendly everyday football phrasing, modern interrogatives (`አላቸው?` not `አላቸውን?`), clean tense/infinitive/preposition grammar, and rare strictly source-based hashtags
+- [x] Ensure polish pass never re-introduces archaic words, political phrasing, or bloated calques while breaking walls of text cleanly
 
-### 1.5 `prompts/coherence-auditor-{system,skill}.md` — Pre-publish Amharic audit
-- [ ] Catch all cited Amharic errors before publishing (spelling, nicknames, verb agreement, calques)
+### 1.5 Pre-AGI Verdict System Prompt & Skill (`prompts/pre-agi-verdict-{system-prompt,skill}.md`)
+- [x] Add semantic meaning & comprehensibility accuracy checks to the factual gate (flag posts where bad literal calques invert or obscure the meaning, such as `ሰልፍ` for "run of games", `ከቀመስህ` for "conceding goals", `ክፍል` for "league", or garbled modifiers)
+- [ ] Strengthen today-only freshness and noise-filtering checks
 
-### 1.6 `prompts/consistency-verdict-{system,skill}.md` — Dedup + link continuation
+### 1.6 Consistency Verdict System Prompt & Skill (`prompts/consistency-verdict-{system-prompt,skill}.md`)
 - [ ] Today-only dedup, link separated coach statements, reject redundant sources
 
-### 1.7 `prompts/agi-admin-{system,skill}.md` — AGI director (Ander Herrera persona)
-- [ ] Man Utd fan admin persona; Ethiopian time (EAT + 6-hour clock) awareness
-- [ ] **Block all autonomous posting 00:00–01:00 EAT** — in skill/prompt, BEFORE LLM reaches (no code block needed)
-- [ ] Today-only news: notice before the hour, tell AGI to stop after ~5 min
-- [ ] Self-aware coherent AGI: edit/continue/interconnect posts, merge duplicates, keep better version
+### 1.7 AGI Admin System Prompt & Skill (`prompts/agi-admin-{system-prompt,skill}.md`)
+- [ ] Man Utd fan admin persona (`𝙰𝚗𝚍𝚎𝚛 𝙷𝚎𝚛𝚎𝚛𝚊 ➋➊`); Ethiopian time (EAT + 6-hour clock) awareness
+- [ ] Block all autonomous posting 00:00–01:00 EAT inside skill/prompt
+- [ ] Today-only news enforcement & notice window
+- [ ] Self-aware coherent editing/merging/interconnecting of posts
 
-### 1.8 `prompts/pre-agi-verdict-{system,skill}.md` — Factual accuracy gate
-- [ ] Reject filtered noise, verify against originalText, reject factual errors
-
-### 1.9 `prompts/triage-{system,skill}.md` — Today-only clustering
-- [ ] Cluster today's posts only; reject stale/old news (< 24 hours)
+### 1.8 Triage System Prompt & Skill (`prompts/triage-{system-prompt,skill}.md`)
+- [ ] Cluster today's posts only; flag stale/old news (> 24 hours)
 
 ---
 
-## Phase 2: Good Morning / Good Night Posts (Markdown + Minimal Code)
-
-- [ ] Good Morning: dynamic from model (not static), wish well, promote group + links, natural Man Utd voice
-- [ ] Good Night: dynamic from model, wish good night + one coherent flowing bullet day summary + group promotion links at bottom
-- [ ] No timestamps, no "በከሰአቱ", no generic time/location indicators
-- [ ] Group promotion block (append to GM/GN posts):
-  - ግሩፓችን @Man_united_ethio_fans_group
-  - የፎቶ ቻናላችን https://t.me/+hktBjWsqFv5lNjU0
-  - የጎል ቻናላችን https://t.me/+LgcQJWI36JZhZmY0
-  - የዩትዩብ ገጻችን https://www.youtube.com/live/ALv4pOFnpZc?si=WU_q4ehfHC2KeYaR
-  - የቲክቶክ ገጻችን https://vt.tiktok.com/ZSpNX1uyg/
+## Priority 2 — Good Morning / Good Night Posts (Markdown + Minimal Code)
+- [ ] Good Morning: dynamic model post, warm natural Man Utd voice, group promotion block
+- [ ] Good Night: dynamic model post, good-night wish + one coherent flowing day summary + group promotion links at bottom
+- [ ] No timestamps, no `በከሰአቱ`, no generic time/location indicators
+- [ ] Group promotion links block:
+  - ግሩፓችን `@Man_united_ethio_fans_group`
+  - የፎቶ ቻናላችን `https://t.me/+hktBjWsqFv5lNjU0`
+  - የጎል ቻናላችን `https://t.me/+LgcQJWI36JZhZmY0`
+  - የዩትዩብ ገጻችን `https://www.youtube.com/live/ALv4pOFnpZc?si=WU_q4ehfHC2KeYaR`
+  - የቲክቶክ ገጻችን `https://vt.tiktok.com/ZSpNX1uyg/`
 
 ---
 
-## Phase 3: `/reinforce` Feedback System (CODE — the main coding task)
-
+## Priority 3 — `/reinforce` Feedback System (Code Task)
 - [ ] Add `reinforcementFeedback` type to `src/types.ts`
-- [ ] Add reinforcement CRUD to `server/diskStorage.ts` (save/load/list/clear, persisted on /data)
+- [ ] Add reinforcement CRUD to `server/diskStorage.ts` (save/load/list/clear)
 - [ ] Create `server/reinforcement.ts` — load feedback, build reinforcement system prompt, apply to all AI stages
-- [ ] Add `/api/reinforce` POST route in `server.ts` — admin-only, reply to post/channel comment, accept natural language feedback, store structured
-- [ ] Wire reinforcement feedback into every AI stage (translation, consistency, coherence, final journalist, AGI director) via system prompt injection
+- [ ] Add `/api/reinforce` POST route in `server.ts` — admin-only, reply to post/channel comment, store structured feedback
+- [ ] Wire reinforcement feedback into every AI stage via system prompt injection
 
 ---
 
-## Phase 4: Build, Deploy, Verify
-
-- [ ] `npx tsc --noEmit` passes
-- [ ] `npm run build` succeeds
-- [ ] `wasmer deploy --non-interactive --build-remote` succeeds
-- [ ] Verify `/api/health`, `/api/status`, `/api/cron/refresh`, `/api/reinforce` on live Wasmer URL
+## Priority 4 — Verification & Release
+- [x] `npx --yes tsx --test src/utils/*.test.ts server/*.test.ts` passes
+- [ ] `npx tsc --noEmit` & `npm run build` pass after any future code changes
+- [ ] Live deployment verification of `/api/health`, `/api/status`, `/api/cron/refresh`, `/api/reinforce`

@@ -23,9 +23,14 @@
    - Use **`#UPDATE`** **ONLY** if the **original source itself** explicitly frames it as an evolving update (`UPDATE`, `Update:`).
    - Use **`#ጥሩ_እይታ_ከቻናላችን_ተከታታይ`** or **`#ባሎንዶር`** **ONLY** when the post is truly an exclusive analytical POV series or iconic milestone—NEVER map hashtags onto routine news, banter, quotes, or ordinary match reports. Most posts should have **NO top hashtag**.
    - Use **1–2 natural human emojis max** (`🐐`, `🎙`, `🗣️`, `🎖`, `📸`, `😅`, `🔥`, `📉`) when they give flat posts real human life, clarity, or emotion—never decorate every line.
-5. **100% Meaning Lock & Naturalness**:
+5. **100% Meaning Lock & Teen-Friendly Native Naturalness**:
    - Polishing style NEVER justifies adding hype facts, changing "expected to" into "officially signed", dropping a player's name, or softening a direct quote into indirect speech.
-   - Never keep stiff literal calques (`እነሆ`, `ማንኩኒያኖቹ` instead of `ማንቹሪያኖቹ`, `አብሮ-ባለቤት` instead of `ተባባሪ ባለቤት`). Give flat posts natural Ethiopian football expression.
+   - **Never write robotic, political, or Bible-style Amharic.** Every headline and line must pass the *"normal Ethiopian teen football fan"* test:
+     - Questions drop archaic `-ን` (`አላቸው?`, NOT `አላቸውን?`).
+     - Football words beat literary/political calques (`ተጋጣሚ` not `ባላንጣ`; `ግብ ማስተናገድ` not `ግብ መቅመስ`; `ወራጅ ቀጠና` not `ውረድ ቀጠና`; `ታችኛው ሊግ` not `ታችኛው ክፍል`; `ለመውረድ` not `ለወረድ`; `ጫካው` not confusing `ጁንገሉ`; `ክለቡን በገንዘብ እየደገፉ` not `ወደ ክለቡ ገንዘብ እያፈሱ`).
+     - Drop nonsensical modifiers (`የከፍተኛ ከ18 ዓመት በታች` → `ከ18 ዓመት በታች (U18)`) and fix `ሰልፍ` (`ተከታታይ ጨዋታዎች`, NOT `ሰልፍ`).
+     - Never keep stiff literal calques (`እነሆ`, `ማንኩኒያኖቹ` instead of `ማንቹሪያኖቹ`, `አብሮ-ባለቤት` instead of `ተባባሪ ባለቤት`).
+   - **Natural Football Headlines**: Rewrite clunky data/stat headlines into short, natural, punchy Amharic football hooks (e.g., *"ሺ ሌሲ በቅብብሎቹ የዩናይትድን ማጥቃት እያነቃቃ ነው !!"*, explaining `xT` naturally in body copy instead of opaque `"የሚጠበቀው አደጋ (xT) ከቅብብሎች"`).
 
 ---
 
@@ -203,8 +208,9 @@ Fabrizio Romano | 🎖
 1. Did I keep **100% of the meaning, facts, names, stats, and quotes** from the AI input (and source text if provided) without adding or inventing anything?
 2. Are all individual (`he`/`she`) verbs **casual singular** (`ቢያደርገውም`, `ጽፏል`, `አለ`) rather than stiff formal honorifics (`ቢያደርጉትም`, `ሲሉ ጽፈውበታል`)?
 3. Did I replace any dense wall of text with **clean `\n\n` spacing** between beats/bullets/paragraphs?
-4. Are hashtags and `!!` **minimal and purposeful** (never spammed)?
-5. Are all foreign channel handles stripped from the footer and replaced cleanly with:
+4. Are **headers natural, punchy, and native to football** (NOT robotic word-for-word English templates), and does every line pass the **normal Ethiopian teen fan readability test** (zero Bible-style `-ን`, zero `እነሆ`/`ባላንጣ`/`ክፍል`/`ሰልፍ`/`ጁንገሉ`/`የከፍተኛ`)?
+5. Are hashtags and `!!` **minimal and purposeful** (never spammed)?
+6. Are all foreign channel handles stripped from the footer and replaced cleanly with:
 ```text
 @united_editor
 @united_editor

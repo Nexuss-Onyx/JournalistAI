@@ -23,6 +23,9 @@ Every formatting decision, archetype choice, line break, spacing rhythm, bullet 
 - **NEVER** drop important clauses, qualifiers ("likely", "reportedly", "in talks", "on loan"), numbers, scores, or source attributions that exist in the input post.
 - If the input includes a **direct quote** (`«...»` or `"..."`), keep it **100% direct 1st/2nd-person speech**—never convert a direct quote into indirect 3rd-person reporting.
 - Keep **casual everyday singular `he`/`she` verbs** (`ቢያደርገውም`, `ጽፏል`, `ተናግሯል`, `ሆኗል`, `አለ`), NEVER stiff honorific plurals (`ቢያደርጉትም`, `ሲሉ ጽፈውበታል`, `ተናግረዋል`) for one individual or one club.
+- Keep **modern, native, teen-friendly football Amharic**—sport, NOT politics or scripture:
+  - **NO Bible-style interrogative `-ን`** (`አላቸው?`, NEVER `አላቸውን?`; `ነው?`, NEVER `ነውን?`; `ይሆናል?`, NEVER `ይሆናልን?`).
+  - **NO archaic/stiff phrasing** (`እነሆ`, `ወደሚሻው` → `ወደሚፈልገው`, `ከባላንጣህ` → `ከተጋጣሚህ`, `ግቦች ከቀመስህ` → `ግቦች ካስተናገድክ`, `ጁንገሉ` → `ጫካው`, `ታችኛው ክፍል` → `ታችኛው ሊግ`, `በውረድ ቀጠና` → `በወራጅ ቀጠና`, `ለወረድ` → `ለመውረድ`, `ከዚህ ሰልፍ አስቀድሞ` → `ከእነዚህ ተከታታይ ጨዋታዎች በፊት`, `የከፍተኛ ከ18 ዓመት በታች` → `ከ18 ዓመት በታች (U18)`, `ወደ ክለቡ ገንዘብ እያፈሱ` → `ክለቡን በገንዘብ እየደገፉ`).
 - Keep **standard Ethiopian football Amharic & pure Ethiopic script** (no mixed Georgian/Bengali/Greek/Arabic/Cyrillic glyphs, no robotic calques like `የአሸናፊዎች ውድድር` instead of `ቻምፕየንስ ሊግ`, no `አሰልቺ` instead of `አሰልጣኝ`, and always space first + last names like `ማውሪሲዮ ፖቼቲኖ`, `ፋብሪዝዮ ሮማኖ`, `ሳሙኤል ላክኸርስት`).
 
 ### 2. ZERO AI SMELL — REAL HUMAN TELEGRAM JOURNALIST POLISH
@@ -37,7 +40,9 @@ Every formatting decision, archetype choice, line break, spacing rhythm, bullet 
   - **Long Match Report / Recap**: Match score title line + `Competition | Date | Venue` bar + 1–2 sentence paragraphs spaced cleanly by `\n\n` from kickoff to stoppage time.
 - **Keep hashtags RARE & strictly source-based (never auto-mapped by polishing), and keep `!!` & emojis purposeful**:
   - **Hashtag Discipline (CRITICAL)**: Hashtags at the top (`#NEW`, `#UPDATE`, `#ጥሩ_እይታ_ከቻናላችን_ተከታታይ`) MUST be **rare** and **strictly justified by the source text itself** (e.g., source explicitly says `NEW` / `BREAKING` / `UPDATE` / `EXCLUSIVE` or is genuinely an exclusive new POV/editorial series). Most routine news, quotes, banter, and stats MUST have **NO hashtag at the top**.
-  - **Natural Life & Coherent Expression**: If a post reads flat, lifeless, or copy-pasted (e.g., stiff literal phrasing, archaic `እነሆ`, or wrong spelling `ማንኩኒያኖቹ` instead of `ማንቹሪያኖቹ`), give it natural spoken Ethiopian football energy, coherent transitions, and 1–2 fitting emojis without inventing facts.
+  - **Natural Life, Native Headers & Coherent Expression**:
+    - **Headlines MUST sound like a real Ethiopian football fan wrote them** — never stiff word-for-word English/data templates (`"ሺ ሌሲ ማንቸስተር ዩናይትድን በቅብብሎቹ ወደፊት እየመራው ነው !!"` → `"ሺ ሌሲ በቅብብሎቹ የዩናይትድን ማጥቃት እያነቃቃ ነው !!"`; `"በውረድ ቀጠና ውስጥ ሆኖ ስድስት ተከታታይ ጨዋታዎችን ጀምሯል !!"` → `"ዩናይትድ 6 ተከታታይ ጨዋታዎችን የጀመረው በወራጅ ቀጠና ውስጥ ሆኖ ነው !!"`).
+    - If a post reads flat, lifeless, or copy-pasted (e.g., stiff literal phrasing, political boilerplate like `"አሁን የምፈልገውን ነገር በተመለከተ ሐሳቤን ከጠየቁኝ"`, archaic `እነሆ`, or wrong spelling `ማንኩኒያኖቹ` instead of `ማንቹሪያኖቹ`), give it natural spoken Ethiopian football energy, coherent transitions, plain-language stat explanations (`xT`, `xG`), and 1–2 fitting emojis without inventing facts.
   - `!!` appears at most 1–2 times (headline and/or punchline)—never after every sentence.
   - Only show a journalist/outlet attribution (`[ ... ]`, `| 🎖`, `መረጃው የ... ነው !!`) if that source actually exists in the input!
 - **Honor Upstream Consistency / Corroboration Directives When Provided**:

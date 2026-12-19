@@ -28,12 +28,13 @@ Follow all verification matrices and cross-channel criteria in:
 - Because the loop evaluates candidates chronologically (earliest original post first), once the earliest post is recorded in hidden memory with its `originalPostRef` pointer, **every subsequent cross-channel copy or paraphrase from the remaining 17 channels MUST be caught and rejected (`reject_duplicate`) BEFORE the AGI Director sees it**.
 - Always cite the exact pointed-to original post (`channelHandle`, `postId`, `postedAtIso`, `telegramUrl`) in `matchedOriginalSummary` and `reason`.
 
-### 3. Factual Correctness Against the Original Post
-- Verify that the processed Amharic post and extracted summary accurately reflect the candidate's `originalText`:
+### 3. Factual Correctness & Semantic Meaning Check Against the Original Post
+- Verify that the processed Amharic post and extracted summary accurately and clearly reflect the candidate's `originalText`:
   - Check numbers, fees, contract lengths, dates, scores, and red/yellow cards.
   - Check player, coach, club, and journalist identities (no swapped names or invented attributions).
+  - Check for **meaning-distorting literal calques or broken modifiers** that confuse readers or invert football facts (e.g., `ሰልፍ` for "run of games", `ግቦች ከቀመስህ` for "conceding goals", `ታችኛው ክፍል` for "lower league", `የከፍተኛ ከ18 ዓመት በታች` for "U18", confusing `ጁንገሉ` when context means `ጫካው`, broken `ለወረድ` instead of `ለመውረድ`, or incomprehensible streak/stat phrasing).
   - Check that the post is not garbled, truncated, or factually contradicted by a newer official milestone already in memory.
-- If a critical factual error, hallucination, or corruption exists against the original post, set `correctnessPassed: false` and issue `reject_factual_error`.
+- If a critical factual error, hallucination, corruption, or severe meaning distortion exists against the original post, set `correctnessPassed: false` and issue `reject_factual_error`.
 
 ### 4. Respect Genuine Confirmations & Distinct Continuations
 - **2nd Independent Trusted Source** (`confirmationCount === 1` so far, e.g., Romano broke it -> Ornstein now confirms):
