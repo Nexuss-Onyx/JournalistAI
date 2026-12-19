@@ -38,4 +38,18 @@ test('runFinalJournalistAgent rejects empty posts and safely formats with double
   assert.match(validRes.polishedText, /አንድሬ ኦናና/);
   assert.equal(validRes.polishedText.includes('@redbandsite'), false);
   assert.match(validRes.polishedText, /\n\n@united_editor\n@united_editor$/);
+  assert.equal(validRes.scriptWarning, undefined);
+});
+
+test('runFinalJournalistAgent attaches non-blocking scriptWarning when unexpected non-EN/AM letters remain', async () => {
+  const pool = new GeminiKeyPool([]);
+  const warnedRes = await runFinalJournalistAgent({
+    pool,
+    amharicText: 'ማንቸስተር ዩናይትድ INEOS שלום ዜና።',
+    sourceText: 'Manchester United INEOS news.',
+    watermarkHandle: '@united_editor',
+  });
+  assert.equal(warnedRes.ok, true);
+  assert.equal(warnedRes.scriptWarning?.hasWarning, true);
+  assert.ok(warnedRes.scriptWarning?.scripts.includes('Hebrew'));
 });

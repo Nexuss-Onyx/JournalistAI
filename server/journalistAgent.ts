@@ -7,8 +7,10 @@ import {
 import {
   applyBottomWatermark,
   buildFinalJournalistSystemInstruction,
+  detectUnexpectedScriptChars,
   normalizeWatermarkHandle,
   sanitizeProcessedAmharic,
+  type UnexpectedScriptWarning,
 } from './prompts.js';
 import type { PolisherMode } from './consistencyAgent.js';
 import {
@@ -32,6 +34,7 @@ export interface FinalJournalistResult {
   archetype: JournalistArchetype;
   editSummary: string;
   usedFallback?: boolean;
+  scriptWarning?: UnexpectedScriptWarning;
   aiWarning?: GeminiPoolStatus;
   error?: string;
 }
@@ -139,14 +142,17 @@ export async function runFinalJournalistAgent(params: {
   const fallbackText = inputAmharic || sourceText;
 
   if (!params.pool.hasKeys() || params.pool.isPaused()) {
+    const fallbackPolished = formatDeterministicHumanPost(fallbackText, handle);
+    const scriptCheck = detectUnexpectedScriptChars(fallbackPolished);
     return {
       ok: true,
-      polishedText: formatDeterministicHumanPost(fallbackText, handle),
+      polishedText: fallbackPolished,
       archetype: 'summary_headline',
       editSummary: params.pool.isPaused()
         ? `Formatted with clean paragraph pacing and ${handle} watermark while AI operations are paused.`
         : `Formatted with clean paragraph pacing and ${handle} watermark.`,
       usedFallback: true,
+      ...(scriptCheck.hasWarning ? { scriptWarning: scriptCheck } : {}),
       aiWarning: params.pool.getStatus(),
     };
   }
@@ -158,7 +164,7 @@ export async function runFinalJournalistAgent(params: {
     '1. Preserve 100% of facts, numbers, player/coach/club/journalist names, direct quotes, and exact meaning—ZERO invented facts and ZERO omitted clauses.',
     '2. Choose the best Telegram archetype for this story (breaking_short, summary_headline, update_transfer, bullet_list, tactical_analysis, milestone_emoji, match_report, or quote_spotlight).',
     '3. Apply clean Enter / blank-line (\\n\\n) spacing between distinct beats or bullet points so it reads effortlessly on Telegram mobile.',
-    '4. Use double exclamation (!!) minimally (max 1-2 places on headline or closer). Top hashtags (#NEW, #UPDATE, #ጥሩ_እይታ_ከቻናላችን_ተከታታይ) are RARE and allowed ONLY when the source text itself explicitly signals breaking/new/update/exclusive POV—NEVER slap them routinely. Vary clean list bullets (•, —, ▪, ▸, 🔹, -, 1., or single ◍ — NEVER ◍◍). Give flat short posts natural life & 1-2 restrained emojis without inventing facts, and NEVER use እነሆ, ማንኩኒያኖቹ (always ማንቹሪያኖቹ), or አብሮ-ባለቤት (always ተባባሪ ባለቤት).',
+    '4. Use double exclamation (!!) minimally (max 1-2 places on headline or closer). NEVER add `#NEW`, `#UPDATE`, or `#ጥሩ_እይታ_ከቻናላችን_ተከታታይ` as polish templates or archetype patterns — only preserve a rare tag if the original source text itself explicitly contains it. Vary clean list bullets (•, —, ▪, ▸, 🔹, -, 1., or single ◍ — NEVER ◍◍). Give flat short posts natural life & 1-2 restrained emojis without inventing facts, never laugh at Manchester United, and NEVER use እነሆ, ማንኩኒያኖቹ (always ማንቹሪያኖቹ), or አብሮ-ባለቤት (always ተባባሪ ባለቤት).',
     '5. Strip any old foreign channel handles at the bottom and finish cleanly with a blank line + double watermark.',
     params.polisherMode && params.polisherMode !== 'standard' && params.polisherMode !== 'none'
       ? `UPSTREAM CONSISTENCY AGENT DIRECTIVE (Mode: ${params.polisherMode}):\n${
@@ -260,27 +266,33 @@ export async function runFinalJournalistAgent(params: {
   });
 
   if (!result.ok || !result.value) {
+    const fallbackPolished = formatDeterministicHumanPost(fallbackText, handle);
+    const scriptCheck = detectUnexpectedScriptChars(fallbackPolished);
     return {
       ok: true,
-      polishedText: formatDeterministicHumanPost(fallbackText, handle),
+      polishedText: fallbackPolished,
       archetype: 'summary_headline',
       editSummary: `Applied clean Telegram spacing & ${handle} watermark (AI unavailable).`,
       usedFallback: true,
+      ...(scriptCheck.hasWarning ? { scriptWarning: scriptCheck } : {}),
       aiWarning: result.status,
     };
   }
 
   if (params.skipCoherenceAudit) {
-    const safePolished = applyDeterministicCoherenceFixes(result.value.polishedText, {
-      preserveFormatting: true,
-      watermarkHandle: handle,
-    });
+    const safePolished =
+      applyDeterministicCoherenceFixes(result.value.polishedText, {
+        preserveFormatting: true,
+        watermarkHandle: handle,
+      }) || result.value.polishedText;
+    const scriptCheck = detectUnexpectedScriptChars(safePolished);
     return {
       ok: true,
-      polishedText: safePolished || result.value.polishedText,
+      polishedText: safePolished,
       archetype: result.value.archetype,
       editSummary: result.value.editSummary,
       usedFallback: false,
+      ...(scriptCheck.hasWarning ? { scriptWarning: scriptCheck } : {}),
       aiWarning: result.status,
     };
   }
@@ -293,18 +305,72 @@ export async function runFinalJournalistAgent(params: {
     watermarkHandle: handle,
   });
 
-  const finalPolishedText =
+  let finalPolishedText =
     audited.ok && audited.auditedAmharic ? audited.auditedAmharic : result.value.polishedText;
+  let editSummary =
+    audited.issuesFixed.length > 0
+      ? `${result.value.editSummary} (Coherence audit: ${audited.auditSummary})`
+      : result.value.editSummary;
+
+  // Non-blocking warning check for letters outside English (ASCII Latin) and Amharic (Ethiopic).
+  // If unexpected script letters remain, perform ONE warning resend to clean them up without blocking.
+  let scriptCheck = detectUnexpectedScriptChars(finalPolishedText);
+  if (scriptCheck.hasWarning && params.pool.hasKeys() && !params.pool.isPaused()) {
+    const resendPrompt = [
+      `WARNING — NON-ENGLISH / NON-AMHARIC SCRIPT DETECTED: ${scriptCheck.message}`,
+      'Rewrite the post below so every word uses ONLY natural Amharic (Ethiopic) or standard English ASCII letters (acronyms like INEOS, VAR, U18, xT are allowed).',
+      'Preserve 100% of facts, spacing, quotes, and stacked bottom watermark. Do NOT add auto-hashtags.',
+      `Current post:\n${finalPolishedText}`,
+      sourceText ? `Original source reference:\n${sourceText}` : null,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const resendResult = await params.pool.executeWithFallback(
+      async (apiKey, _keyIndex, reportUsage) => {
+        const ai = createAiClient(apiKey);
+        const resendResponse = await ai.models.generateContent({
+          model: params.pool.getModel(),
+          contents: resendPrompt,
+          config: {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema,
+          },
+        });
+        reportUsage({ tokens: resendResponse.usageMetadata?.totalTokenCount ?? 0 });
+        const parsed = JSON.parse((resendResponse.text ?? '{}').trim()) as {
+          polishedText?: string;
+        };
+        const rawResent =
+          typeof parsed.polishedText === 'string' ? parsed.polishedText.trim() : '';
+        if (!rawResent) {
+          throw new Error('Warning resend returned empty text.');
+        }
+        return applyDeterministicCoherenceFixes(rawResent, {
+          preserveFormatting: true,
+          watermarkHandle: handle,
+        });
+      }
+    );
+
+    if (resendResult.ok && resendResult.value) {
+      finalPolishedText = resendResult.value;
+      const recheck = detectUnexpectedScriptChars(finalPolishedText);
+      editSummary = recheck.hasWarning
+        ? `${editSummary} (Script warning resend ran; ${recheck.unexpectedCount} non-EN/AM letter(s) remain)`
+        : `${editSummary} (Script warning resend cleaned non-EN/AM letters)`;
+      scriptCheck = recheck;
+    }
+  }
 
   return {
     ok: true,
     polishedText: finalPolishedText,
     archetype: result.value.archetype,
-    editSummary:
-      audited.issuesFixed.length > 0
-        ? `${result.value.editSummary} (Coherence audit: ${audited.auditSummary})`
-        : result.value.editSummary,
+    editSummary,
     usedFallback: false,
+    ...(scriptCheck.hasWarning ? { scriptWarning: scriptCheck } : {}),
     aiWarning: audited.aiWarning ?? result.status,
   };
 }

@@ -15,7 +15,7 @@ Most items below require **substantial, high-precision markdown upgrades** (syst
 - [x] Enforce **whole-sentence comprehension self-check**: read every headline and sentence back as an Ethiopian teen fan; if ANY phrase is confusing (`ከዚህ ሰልፍ አስቀድሞ`, `የከፍተኛ ከ18 ዓመት በታች`), rewrite cleanly from the true English meaning
 - [x] Keep strict direct speech (`«...»` / `"..."`), casual singular `he`/`she` verbs (`ቢያደርገውም`, `ጽፏል`, `አለ`), and pure Ethiopic output hygiene
 - [x] **Item 3 — Man United Family Voice & Zero Self-Mocking**: act as a true, loyal Red fan posting for the Man United family — NEVER put `🤣`/`😂`/`😅`/`🤡`/`💀` at the start of statements or laugh/joke at Manchester United's pain, bad runs, or rival criticism (`ማት ሎው`, `"መጥፎ ሩጫ መስበር / ያ ሰባሪ ሆኖ የተገኘው"`)
-- [ ] Ban auto-hashtags everywhere outside explicit source markers (align with Phase 1.3–1.4 below)
+- [x] **Item 4 — Ban auto-hashtags (`#NEW`, `#UPDATE`, `#ጥሩ_እይታ_ከቻናላችን_ተከታታይ`)** from code patterns, default templates, and `BREAKING_PATTERNS`
 
 ### 1.2 Translation & Football Transliteration Skill (`prompts/translation-transliteration.md`)
 - [x] Contextual idiom rule: `"take me back to the jungle"` (Rooney jungle show context) → **`ወደ ጫካው መልሱኝ።`** (NOT confusing `ወደ ጁንገሉ መልሱኝ።`)
@@ -53,6 +53,8 @@ Most items below require **substantial, high-precision markdown upgrades** (syst
 
 ### 1.5 Pre-AGI Verdict System Prompt & Skill (`prompts/pre-agi-verdict-{system-prompt,skill}.md`)
 - [x] Add semantic meaning & comprehensibility accuracy checks to the factual gate (flag posts where bad literal calques invert or obscure the meaning, such as `ሰልፍ` for "run of games", `ከቀመስህ` for "conceding goals", `ክፍል` for "league", or garbled modifiers)
+- [x] **Item 4 — Editorial Eligibility ("What NOT to Post")**: reject off-topic politics (`ኔታንያሁ`), sourceless blogger POV (`አሊቤክ ሳብዴኖቭ`), stale live-match fragments (`27ኛው ደቂቃ... 0:0`), and senseless holiday/engagement fluff (`«የገና ዛፍን እወዳለሁ?...»`)
+- [x] **Item 4 — Non-blocking foreign-script warning & resend**: detect letters outside English (ASCII Latin) and Amharic (Ethiopic) at final polish without blocking, trigger one warning resend, and attach `scriptWarning` if any remain
 - [ ] Strengthen today-only freshness and noise-filtering checks
 
 ### 1.6 Consistency Verdict System Prompt & Skill (`prompts/consistency-verdict-{system-prompt,skill}.md`)

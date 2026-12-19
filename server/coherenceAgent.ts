@@ -123,7 +123,7 @@ export async function runCoherenceAuditAgent(params: {
     '1. Word & Nickname Accuracy: fix broken spellings/nicknames (`ማንኩኒያኖቹ` -> `ማንቹሪያኖቹ`, `አብሮ-ባለቤት` -> `ተባባሪ ባለቤት`, `አሰልቺ`/`ሰልጣኝ` -> `አሰልጣኝ`, `የአሸናፊዎች ውድድር` -> `ቻምፕየንስ ሊግ`), bad verb agreements, and stiff honorific plurals (`ቢያደርጉትም`, `ተናግረዋል`) on singular subjects -> casual singular (`ቢያደርገውም`, `ተናግሯል`).',
     '2. Zero Archaic / Stiff Copy-Paste Calques: remove `እነሆ` completely; rewrite awkward/vague calques (`ለመጀመር ያህል`, `የተከላካዮች አራትዮሽ`, `በክፉ ሁኔታ`, `እብድ ካምባክ`, confusing literal jokes/metaphors like `ነገሩ በራሱ አይሞቅም... መቀመጫ ካልተቃጠለ`) into natural, crystal-clear everyday Ethiopian Amharic. Keep direct 1st/2nd-person voice inside «...» quotes.',
     '3. Give Lifeless Short Posts Natural Expression: if the post reads dry or dead, sharpen it with lively everyday Ethiopian football phrasing and 1-2 fitting emojis—strictly WITHOUT inventing facts, players, or numbers.',
-    '4. Source-Based Hashtags & Clean Bullets: `#NEW`, `#UPDATE`, and `#ጥሩ_እይታ_ከቻናላችን_ተከታታይ` are RARE and allowed ONLY if the original source itself indicates breaking/new/update/exclusive POV series—remove ungrounded top hashtags! Replace any `◍◍` with clean varied bullets (`•`, `—`, `▪`, `▸`, `-`, or single `◍`).',
+    '4. Strip Auto-Hashtags, Clean Bullets & Flag Nonsense: `#NEW`, `#UPDATE`, and `#ጥሩ_እይታ_ከቻናላችን_ተከታታይ` are NOT normal patterns — strip them unless the source explicitly demands them. Replace any `◍◍` with clean varied bullets (`•`, `—`, `▪`, `▸`, `-`, or single `◍`). If the draft is off-topic politics, sourceless blogger opinion, a stale live-match fragment, or incoherent holiday/engagement fluff (e.g. nonsensical poll questions), explicitly flag it in `auditSummary`.',
     preserveFormatting
       ? `5. Formatting Preservation: Keep clean \\n\\n paragraph breaks, bracketed source credit, and stacked ${watermarkHandle || '@united_editor'} bottom watermark intact.`
       : '5. Line Fidelity: Preserve paragraph/line flow cleanly without adding unnecessary padding or foreign filler.',
@@ -132,7 +132,7 @@ export async function runCoherenceAuditAgent(params: {
       ? `Verified English reference (to clarify vague idioms or double-check true intended meaning):\n${cleanEnglish}`
       : null,
     cleanSource && cleanSource !== deterministicBaseline && cleanSource !== cleanEnglish
-      ? `Original source post (verify true intent and whether #NEW/#UPDATE/#ጥሩ_እይታ hashtags are genuinely warranted):\n${cleanSource}`
+      ? `Original source post (verify true intent and strip any ungrounded top hashtags not directly from the source):\n${cleanSource}`
       : null,
   ]
     .filter(Boolean)

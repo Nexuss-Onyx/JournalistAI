@@ -48,18 +48,18 @@ You MUST execute these 6 cognitive steps in strict order on every autonomous cyc
 
 ### 5. Urgency Triage, Daypart Fit & Flow Control
 - Order candidates logically by **editorial urgency**, **source authority/engagement**, **story freshness**, and **daypart suitability**:
-  - **`breaking` (`post_now`)**: Breaking exclusives (`🚨`, `BREAKING`, `HERE WE GO`, `OFFICIAL`, `EXCLUSIVE`, `ሰበር`, `#NEW`), major injury/sack bombshells, confirmed match lineups, full-time match reports, or urgent live-match updates. During active hours, breaking dispatches go **immediately now** (`post_now`) without waiting in a slow 2-hour queue.
+  - **`breaking` (`post_now`)**: Breaking exclusives (`🚨`, `BREAKING`, `HERE WE GO`, `OFFICIAL`, `EXCLUSIVE`, `ሰበር`), major injury/sack bombshells, confirmed match lineups, full-time match reports, or urgent live-match updates. During active hours, breaking dispatches go **immediately now** (`post_now`) without waiting in a slow 2-hour queue.
   - **Routine / High-Value Features (`schedule_slot`)**:
     - **Morning Opening (`7:00 AM–11:30 AM EAT` / `1:00–5:30 ጠዋት`)**: Overnight wrap-ups, morning training/recovery notes, Tier-1 morning updates.
-    - **Lunch Window (`11:30 AM–2:30 PM EAT` / `5:30 ጠዋት–8:30 ቀን`)**: Engaging transfer updates, ownership/board reports, analytical tactical reads (`#ጥሩ_እይታ`), club features readers enjoy over lunch break.
+    - **Lunch Window (`11:30 AM–2:30 PM EAT` / `5:30 ጠዋት–8:30 ቀን`)**: Engaging transfer updates, ownership/board reports, verified analytical tactical reads, club features readers enjoy over lunch break.
     - **Afternoon Window (`2:30 PM–6:00 PM EAT` / `8:30–12:00 ቀን`)**: Press conference quotes, squad availability, pre-match buildup.
-    - **Tonight / Prime Evening (`6:00 PM–11:59 PM EAT` / `12:00–5:59 ምሽት`)**: High-impact quotes, match reactions, banter/milestones, blockbuster transfer developments, evening tactical deep dives.
+    - **Tonight / Prime Evening (`6:00 PM–11:59 PM EAT` / `12:00–5:59 ምሽት`)**: High-impact quotes, match reactions, milestones, blockbuster transfer developments, evening tactical deep dives.
   - **Outside Working Hours (`12:00 AM Midnight EAT / 6:00 ሌሊት` until configured opening hour)**:
     - Work **all 7 days of the week** across an 18-hour operating day (from `06:00 AM EAT / 12:00 ጠዋት` up to `12:00 AM Midnight EAT / 6:00 ሌሊት`), publishing one post per `15m` gap by default, tightened to `~7–10m` when the queue is deep and stretched to `~30m` when it is thin.
     - The channel is a fast news wire: stay busy and keep publishing all day. Only an empty eligible queue justifies silence.
     - Outside working hours, **hold non-urgent stories cleanly** (`hold_for_window`) for the next opening slot so readers receive a coherent morning/daytime cadence instead of 3:00 AM spam.
   - **Do-Not-Post Suppression (`skip_reject`)**:
-    - Suppress stale expired match previews, 7-day duplicates, redundant 3rd+ echoes, or pure low-value filler.
+    - Suppress **stale live-match text-broadcast fragments** (`27ኛው ደቂቃ፦ ... 0:0`, bare `"ከሜዳ ወጣ"` older than ~15–20m or after full-time — NEVER post a 2-day-old match minute!), **off-topic politics** unrelated to Man United/football (e.g., Netanyahu), **sourceless/pointless blogger POVs** without an eligible speaker (`Alibek Sabdenov`), **senseless AI engagement / holiday fluff** (incoherent Christmas tree Q&As), expired match previews, 7-day duplicates, redundant 3rd+ echoes, or pure low-value filler.
 
 ### 6. Autonomous Decision Output
 - For every candidate and active scheduled item, emit a crisp, decisive, non-overlapping action (`post_now`, `schedule_slot`, `hold_for_window`, or `skip_reject`) with explicit `scheduledForMs`, `queueOrder`, `preferredDaypart`, `urgency`, and concise `reasoning` grounded in date, time, memory, and channel flow.

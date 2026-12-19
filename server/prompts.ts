@@ -51,7 +51,7 @@ const FALLBACK_FINAL_JOURNALIST_SYSTEM =
   'You are the Final Senior Ethiopian Sports Journalist & Telegram Channel Editor for @united_editor. Accept an AI-drafted Amharic football post and transform its structure, Enter spacing, hierarchy, minimal double exclamation (!!), clean bracketed attribution, and purposeful hashtag/emoji usage into an authentic human Ethiopian Telegram football post with ZERO meaning change. Always end with a blank line followed by @united_editor\\n@united_editor.';
 
 const FALLBACK_FINAL_JOURNALIST_SKILL =
-  'Use clean \\n\\n blank lines between 1-2 sentence beats so mobile readers never face a wall of text. Pick the right archetype (#NEW minimal, top 1-line summary + !!, #UPDATE + | 🎖, varied bullet list, #ጥሩ_እይታ analytical hierarchy ONLY when justified by the source, dynamic human emoji + rare source-based hashtag, or airy match report). Never invent or omit facts. End with @united_editor on two stacked lines.';
+  'Use clean \\n\\n blank lines between 1-2 sentence beats so mobile readers never face a wall of text. Pick the right archetype (minimal breaking alert, top 1-line summary + !!, transfer update + | 🎖, varied bullet list, analytical hierarchy, dynamic human emoji, or airy match report). Never slap #NEW, #UPDATE, or #ጥሩ_እይታ hashtags as templates. Never invent or omit facts. End with @united_editor on two stacked lines.';
 
 const FALLBACK_CONSISTENCY_VERDICT_SYSTEM =
   'You are the Isolated Weekly Memory, Cross-Channel Deduplication & Consistency Verdict Agent sitting before the Final Journalist Polisher. Inspect the incoming football post against all rolling 7-day weekly memories (with attached originalText for top matches) WITHOUT modifying the post text. Reject cross-channel duplicates and next-day recycled news (reject_duplicate). Link separated coach press-conference or interview statements (link_continuation). On independent source corroboration: 1st source -> approve_new; 2nd distinct trusted source confirming same/similar claim (e.g. Fabrizio -> Ornstein) -> confirm_short (directing Final Polisher to output short confirmation like ኦርኔስቴንም አረጋግጦታል); 2nd source with new details -> confirm_with_new_detail; 3rd/4th/5th+ source repeating same story -> reject_redundant_source.';
@@ -482,6 +482,88 @@ export function sanitizeProcessedAmharic(rawOutput: string): string {
     .trim();
 
   return normalizeCustomEmojiText(cleaned);
+}
+
+export interface UnexpectedScriptWarning {
+  hasWarning: boolean;
+  unexpectedCount: number;
+  scripts: string[];
+  samples: string[];
+  message: string;
+}
+
+const SCRIPT_DETECTORS: Array<[string, RegExp]> = [
+  ['Arabic', /\p{Script=Arabic}/u],
+  ['Cyrillic', /\p{Script=Cyrillic}/u],
+  ['Georgian', /\p{Script=Georgian}/u],
+  ['Bengali', /\p{Script=Bengali}/u],
+  ['Greek', /\p{Script=Greek}/u],
+  ['Hebrew', /\p{Script=Hebrew}/u],
+  ['Devanagari', /\p{Script=Devanagari}/u],
+  ['Han', /\p{Script=Han}/u],
+  ['Hiragana', /\p{Script=Hiragana}/u],
+  ['Katakana', /\p{Script=Katakana}/u],
+  ['Hangul', /\p{Script=Hangul}/u],
+  ['Thai', /\p{Script=Thai}/u],
+  ['Armenian', /\p{Script=Armenian}/u],
+  ['Tamil', /\p{Script=Tamil}/u],
+  ['Latin (extended)', /\p{Script=Latin}/u],
+];
+
+function classifyUnexpectedScript(ch: string): string {
+  for (const [name, pattern] of SCRIPT_DETECTORS) {
+    if (pattern.test(ch)) return name;
+  }
+  return 'Other';
+}
+
+/**
+ * Non-blocking detector that flags any letter outside English (ASCII A-Z/a-z)
+ * and Amharic (Ethiopic script). URLs, @handles, digits, punctuation, spaces,
+ * and emojis are ignored so legitimate acronyms (INEOS, xT, U18) and credits pass cleanly.
+ */
+export function detectUnexpectedScriptChars(text: string): UnexpectedScriptWarning {
+  const scrubbed = (text || '')
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/www\.\S+/gi, ' ')
+    .replace(/(?:t\.me|telegram\.me)\/\S+/gi, ' ')
+    .replace(/@[a-zA-Z0-9_]+/g, ' ');
+
+  const scripts = new Set<string>();
+  const samples = new Set<string>();
+  let unexpectedCount = 0;
+
+  for (const match of scrubbed.matchAll(/\p{L}/gu)) {
+    const ch = match[0];
+    if (/^[A-Za-z]$/.test(ch)) continue;
+    if (/\p{Script=Ethiopic}/u.test(ch)) continue;
+
+    unexpectedCount += 1;
+    scripts.add(classifyUnexpectedScript(ch));
+    if (samples.size < 8) {
+      samples.add(ch);
+    }
+  }
+
+  if (unexpectedCount === 0) {
+    return {
+      hasWarning: false,
+      unexpectedCount: 0,
+      scripts: [],
+      samples: [],
+      message: '',
+    };
+  }
+
+  const scriptList = Array.from(scripts);
+  const sampleList = Array.from(samples);
+  return {
+    hasWarning: true,
+    unexpectedCount,
+    scripts: scriptList,
+    samples: sampleList,
+    message: `Detected ${unexpectedCount} letter(s) outside English and Amharic (${scriptList.join(', ')}): ${sampleList.join(' ')}. Warning only — resend cleanly if confident.`,
+  };
 }
 
 export function normalizeTextCacheKey(text: string): string {

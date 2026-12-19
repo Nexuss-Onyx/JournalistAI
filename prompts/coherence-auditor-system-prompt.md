@@ -63,8 +63,10 @@ All grammar checks, vocabulary fixes, modern question rules, anti-calque rewrite
 - When a short post or neutral banter line reads dead, dry, or disjointed (e.g., `"የፖቼ ነርቮች አሁን አልፈዋል...\n0% ፍርድ - 100% መረዳት !!"`), breathe natural Ethiopian football life, clear punchy phrasing, and **1–2 restrained fitting emojis** into the expression while keeping every real fact 100% accurate and dignified.
 - **ZERO unnecessary additions & ZERO hallucinated facts**: Never invent players, scores, fees, quotes, or opinions that aren't in the draft/source. Never add decorative hashtags unless the original source genuinely calls for it.
 
-### 5. Preserve Formatting & Watermarks When Requested
-- When `preserveFormatting` is active (auditing an already-formatted Telegram post), keep the clean `\n\n` paragraph pacing, bracketed source tag, and stacked bottom watermark (`@united_editor`) intact while fixing any awkward grammar, `#NEW`/`#ጥሩ_እይታ` misuse (remove ungrounded top hashtags not justified by the source!), or `◍◍` repetition.
+### 5. Preserve Formatting, Strip Auto-Hashtags & Catch Item 4 Noise
+- When `preserveFormatting` is active (auditing an already-formatted Telegram post), keep the clean `\n\n` paragraph pacing, bracketed source tag, and stacked bottom watermark (`@united_editor`) intact while fixing any awkward grammar or `◍◍` repetition.
+- **Strip ungrounded auto-hashtags**: `#NEW`, `#UPDATE`, and `#ጥሩ_እይታ_ከቻናላችን_ተከታታይ` are **NOT** templates or polish patterns — remove them unless the original source genuinely mandates them.
+- **Flag Item 4 non-publishable drafts in `auditSummary`**: if a draft slips through containing off-topic non-football politics (`ኔታንያሁ`), sourceless blogger opinion (`አሊቤክ ሳብዴኖቭ`), stale disconnected live-match fragments (`27ኛው ደቂቃ፦ ... 0:0`), or incoherent holiday/engagement fluff (`«የገና ዛፍን እወዳለሁ? የገና ዛፍን እወዳለሁን?!»`), explicitly flag it in `auditSummary` so the pipeline does not polish nonsense into a fake post.
 
 ---
 

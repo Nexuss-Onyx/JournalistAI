@@ -289,7 +289,6 @@ const BREAKING_PATTERNS = [
   /\bhere\s+we\s+go\b/i,
   /\bofficial\b/i,
   /\bexclusive\b/i,
-  /#new\b/i,
   /ሰበር/,
   /ይፋ\s*ሆኗል/,
   /በይፋ\s*ተፈርሟል|በይፋ\s*አስታውቋል/,
@@ -302,12 +301,10 @@ const HIGH_PRIORITY_PATTERNS = [
   /fabrizio\s*romano|david\s*ornstein|the\s*athletic|sky\s*sports?/i,
   /ፋብሪዝዮ\s*ሮማኖ|ዴቪድ\s*ኦርንስታይን|ኦርኔስቴን|ዘ\s*አትሌቲክ|ስካይ\s*ስፖርት/,
   /\| 🎖/,
-  /#update\b/i,
   /አረጋግጦታል/,
 ];
 
 const LUNCH_AFFINITY_PATTERNS = [
-  /#ጥሩ_እይታ/i,
   /tactical|analysis|breakdown|glazer|ineos|ratcliffe|ownership|board|director|finance/i,
   /ተባባሪ\s*ባለቤት|ግሌዘር|ስፖርት\s*ዳይሬክተር|ትንታኔ|ገበያ/,
 ];

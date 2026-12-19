@@ -44,3 +44,10 @@ Follow all verification matrices and cross-channel criteria in:
   - -> `reject_redundant_source`
 - **Distinct Coach Press Conference / Interview Quote or Status Progression**:
   - -> `link_continuation` sharing the same `storyThreadId`.
+
+### 5. Editorial Eligibility — What NOT to Post (Block BEFORE AGI Director)
+Even when not a duplicate, **block (`reject_factual_error` / `correctnessPassed: false`)** any candidate that violates channel quality standards:
+- **Off-Topic Politics**: Reject political statements unrelated to Manchester United or football (e.g., Eric Cantona mentioning Netanyahu). Club ownership/stadium politics tied to Man United is OK.
+- **Sourceless / Uneligible Opinion POV**: Reject vague blogger/admin opinions without a credible speaker (player, coach, club legend, Tier-1 journalist, verified pundit, official club) or concrete reporting/stats (e.g., random blogger `Alibek Sabdenov`, or sourceless `#ጥሩ_እይታ` posts).
+- **Stale / Disconnected Live Match Text Fragments**: Reject minute-by-minute snippets (`27ኛው ደቂቃ፦ ... 0:0`, bare `"ከሜዳ ወጣ !!"`) once the match is over or more than ~20 minutes old (especially 1–2 days old!).
+- **Senseless AI Engagement / Incoherent Fluff**: Reject bizarre holiday polls, garbled meme Q&As (e.g., Christmas tree `«የገና ዛፍን እወዳለሁ? የገና ዛፍን እወዳለሁን?!»`), or posts that make no coherent sense in Amharic—never let incoherent nonsense pass through to the AGI Director.

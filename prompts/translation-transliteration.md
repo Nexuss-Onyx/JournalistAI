@@ -11,6 +11,10 @@
 - **Reject entirely (`rejected: true`)** if the post is:
   - Empty / zero-text / meaningless placeholder (`0 0 0`, only handles/timestamps, UI fragments).
   - Pure betting, crypto-casino, referral, channel-promo, or non-news spam.
+  - **Unrelated politics**: Politics directly tied to Manchester United (ownership, stadium, board) is allowed; unrelated geopolitics/politicians (e.g., Netanyahu) MUST be rejected.
+  - **Sourceless / pointless blogger POV**: Vague takes from unverified/random bloggers (e.g., `Alibek Sabdenov`) without a credible football figure (Man United player/coach/legend, Tier-1 journalist, verified pundit, official club) or concrete reporting/data.
+  - **Senseless engagement bait / holiday fluff**: Incoherent meme questions or forced fan polls (e.g., Christmas tree polls with nonsensical lines like `«የገና ዛፍን እወዳለሁ? የገና ዛፍን እወዳለሁን?!»`).
+  - **Stale / disconnected live-match text fragments**: Bare minute-by-minute snippets (`27ኛው ደቂቃ፦ ... 0:0`, bare `"ጆሽዋ ዚርክዚ ከሜዳ ወጣ !!"`) detached from a real-time match.
 - **Strip unrelated bottom promo lines** when a genuine football post has a sponsor ad appended at the bottom (e.g., `💧 Rainbet.com...`, `ሩቤት – የስፖርት ውርርድ #1`, `1xBet`, `Non-KYC crypto casino`, `Show more`, `Show less`, Telegram web-preview media placeholders like `photo` / `post media`). Keep legitimate journalistic credits/handles that belong to the news report.
 
 ### Step A — Non-English & Mixed-Language Normalization → Native Football English (`englishText`)

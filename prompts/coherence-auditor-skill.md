@@ -223,11 +223,17 @@ Run every draft through all three gates before finalizing `auditedAmharic`:
 
 ---
 
-## 4. Source-Driven Hashtag & Bullet Sanity Check
-1. **Top Hashtags (`#NEW`, `#UPDATE`, `#ጥሩ_እይታ_ከቻናላችን_ተከታታይ`)**:
-   - Hashtags are **RARE** and strictly **source-based**, NOT automatic polish decorations.
-   - If the draft has `#NEW`, `#UPDATE`, or `#ጥሩ_እይታ_ከቻናላችን_ተከታታይ` slapped on a routine news/banter/stat post where the source text did NOT say it was breaking/new/update/series, **remove that ungrounded top hashtag**.
-2. **Bullet Characters**:
+## 4. Source-Driven Hashtag, Bullet & Item 4 Noise Sanity Check
+1. **Top Hashtags (`#NEW`, `#UPDATE`, `#ጥሩ_እይታ_ከቻናላችን_ተከታታይ`) — NEVER Templates**:
+   - Do **NOT** treat `#NEW`, `#UPDATE`, or `#ጥሩ_እይታ_ከቻናላችን_ተከታታይ` as normal polish patterns.
+   - Unless the original source text itself genuinely signals it, **strip/remove** those top hashtags immediately.
+2. **Item 4 Non-Publishable Noise Flag**:
+   - Explicitly flag (never dress up or invent fake humor for) drafts that are:
+     - **Off-topic politics** unrelated to Manchester United or football (e.g., Cantona referencing `ኔታንያሁ`).
+     - **Sourceless blogger POV** with no eligible speaker/reporting (e.g., `አሊቤክ ሳብዴኖቭ`, `"ዘመናዊ እግር ኳስ ወደሚያመጣው ዋናው አደጋ..."`).
+     - **Stale/isolated live-match fragments** from an ended match (e.g., `27ኛው ደቂቃ፦ ላመንስ... 0:0` or bare `"ጆሽዋ ዚርክዚ ከሜዳ ወጣ !!"`).
+     - **Senseless/incoherent holiday or engagement fluff** (e.g., Christmas tree poll `«የገና ዛፍን እወዳለሁ? የገና ዛፍን እወዳለሁን?!»` with Bible-style `-ን`).
+3. **Bullet Characters**:
    - Never leave doubled `◍◍` bullets. Allow varied clean symbols (`•`, `—`, `▪`, `▸`, `🔹`, `-`, `1.`, `◍`).
-3. **Zero Fact Drift**:
+4. **Zero Fact Drift**:
    - Never add unmentioned players, fees, scores, or source tags. Keep every real detail accurate.

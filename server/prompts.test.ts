@@ -11,6 +11,7 @@ import {
   buildTranslationSystemInstruction,
   computeLengthGuidance,
   createBoundedTranslationCache,
+  detectUnexpectedScriptChars,
   isPureAdOrEmptyPost,
   loadAgiAdminPrompts,
   loadCoherenceAuditorPrompts,
@@ -49,9 +50,10 @@ test('loadFinalJournalistPrompts reads final-journalist-system-prompt.md and fin
   const prompts = loadFinalJournalistPrompts(true);
   assert.match(prompts.systemPrompt, /@united_editor/);
   assert.match(prompts.systemPrompt, /ZERO MEANING DRIFT/);
-  assert.match(prompts.skillGuide, /#ጥሩ_እይታ_ከቻናላችን_ተከታታይ/);
-  assert.match(prompts.skillGuide, /#NEW/);
-  assert.match(prompts.skillGuide, /#UPDATE/);
+  assert.doesNotMatch(prompts.skillGuide, /^#NEW$/m);
+  assert.doesNotMatch(prompts.skillGuide, /^#UPDATE$/m);
+  assert.doesNotMatch(prompts.skillGuide, /^#ጥሩ_እይታ_ከቻናላችን_ተከታታይ$/m);
+  assert.match(prompts.skillGuide, /No Auto-Hashtags/i);
   assert.match(prompts.skillGuide, /Sky sport/);
   assert.match(prompts.skillGuide, /Fabrizio Romano/);
   assert.match(prompts.skillGuide, /ኦርንስታይንም/);
@@ -223,4 +225,26 @@ test('createBoundedTranslationCache evicts oldest entry when capacity is reached
   assert.equal(cache.get('Second post'), undefined);
   assert.equal(cache.get('First post'), 'የመጀመሪያ ፖስት');
   assert.equal(cache.get('Third post'), 'ሶስተኛ ፖስት');
+});
+
+test('detectUnexpectedScriptChars allows Amharic, English acronyms, handles, URLs, and emojis while warning on foreign scripts', () => {
+  const clean = detectUnexpectedScriptChars(
+    'ማንቸስተር ዩናይትድ INEOS እና xT 0.69 ⚽🔥 https://example.com/news @united_editor [ Sky sport ]'
+  );
+  assert.equal(clean.hasWarning, false);
+  assert.equal(clean.unexpectedCount, 0);
+  assert.deepEqual(clean.scripts, []);
+
+  const arabicLeak = detectUnexpectedScriptChars('ከቦርንማوث ጋር ጨዋታ');
+  assert.equal(arabicLeak.hasWarning, true);
+  assert.equal(arabicLeak.unexpectedCount, 2);
+  assert.ok(arabicLeak.scripts.includes('Arabic'));
+  assert.ok(arabicLeak.samples.includes('و'));
+  assert.ok(arabicLeak.samples.includes('ث'));
+
+  const mixedLeak = detectUnexpectedScriptChars('ዩናይትድ Привет שלום');
+  assert.equal(mixedLeak.hasWarning, true);
+  assert.ok(mixedLeak.scripts.includes('Cyrillic'));
+  assert.ok(mixedLeak.scripts.includes('Hebrew'));
+  assert.match(mixedLeak.message, /Warning only/);
 });
