@@ -163,6 +163,15 @@ test('sanitizeProcessedAmharic eliminates forbidden calques, stray fences, mixed
 
   const nicknameFixed = sanitizeProcessedAmharic('◍◍ ማንኩኒያኖቹ እና አብሮ-ባለቤት');
   assert.equal(nicknameFixed, '◍ ማንቹሪያኖቹ እና ተባባሪ ባለቤት');
+
+  const item2Fixed = sanitizeProcessedAmharic(
+    'ከቦርንማوث ጋር ሪሻርሊሶን፣ በኳንሳህ እና ማቴኡስ፤ የግላይዘሮች እና አይኤንኢኦኤስ በበርናቤኡ። • በመስቀል ኳሶች (4)። በውረድ ቀጠና የከፍተኛ ከ18 ዓመት በታች አላቸውን?'
+  );
+  assert.equal(
+    item2Fixed,
+    'ከቦርንማውዝ ጋር ሪቻርልሰን፣ በኮንሳ እና ማትያስ፤ የግሌዘሮች እና INEOS በበርናባው። • በክሮስ ኳሶች (4)። በወራጅ ቀጠና ከ18 ዓመት በታች አላቸው?'
+  );
+  assert.equal(/[\u0600-\u06FF]/.test(item2Fixed), false);
 });
 
 test('stripUnrelatedBottomAds removes betting/casino sponsor lines and keeps real news', () => {

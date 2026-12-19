@@ -129,6 +129,16 @@ Every translator & auditor MUST enforce these exact corrections and their underl
 | *"If you ask me what I want now..."* | ~~አሁን የምፈልገውን ነገር በተመለከተ ሐሳቤን ከጠየቁኝ~~ | **`የእኔን ሐሳብ ከጠየቁኝ`** / **`እኔ ምን እንደምፈልግ ከጠየቃችሁኝ`** | Cut bloated word-for-word English boilerplate; say it directly. |
 | *"not putting money into the club"* | ~~ወደ ክለቡ ገንዘብ እያፈሱ አይደለም~~ | **`ክለቡን በገንዘብ እየደገፉ አይደለም`** | Natural, idiomatic football club ownership phrasing. |
 | *"relegation (battle/struggle)"* | ~~[ለወረድ ትግል]~~ / ~~መحረድ~~ | **`ለመውረድ`** / **`ከመውረድ ለመዳን`** | Fix broken infinitive/grammar (`ለመውረድ`, NEVER `ለወረድ`). |
+| *"not clinical enough in front of goal"* | ~~በቂ ጨካኝ አልነበርንም~~ | **`ክሊኒካል አልነበርንም`** | Natural football transliteration: **`ክሊኒካል`**, NOT literal "cruel/ruthless" (`ጨካኝ`). |
+| *"Leverkusen are not willing to sell him"* | ~~ፈቃደኛ አልሆነም~~ | **`ፈቃደኛ አይደለም`** | Present tense accuracy: "is not willing" = `አይደለም`, NOT past `አልሆነም`. |
+| *"ranked 2nd in crosses (4)"* | ~~በመስቀል ኳሶች ብዛት (4)~~ | **`በክሮስ ኳሶች ብዛት (4)`** / **`ክሮሶች (4)`** | **NEVER** use religious `መስቀል` ("crucifix") for football crosses! |
+| *"deal could cost around £10m"* | ~~10 ሚሊዮን ፓውንድ ሊወጣ ይችላል~~ | **`10 ሚሊዮን ፓውንድ ሊያወጣ ይችላል`** | Causative verb: **"cost money"** = **`ሊያወጣ`**, NOT intransitive `ሊወጣ` ("go out/exit"). |
+| *"last goal came against Bournemouth"* | ~~ከቦርንማوث ጋር~~ | **`ከቦርንማውዝ ጋር`** | Zero Arabic/mixed-script corruption (`وث` inside Ethiopic word!). |
+| *"Quansah"* | ~~በኳንሳህ~~ / ~~ኳንሳህ~~ | **`ኮንሳ`** | Call players naturally as Ethiopian football fans/experts pronounce them. |
+| *"Richarlison"* | ~~ሪሻርሊሶን~~ | **`ሪቻርልሰን`** | Standard Ethiopian football spelling for popular player Richarlison. |
+| *"Matheus / Matthijs"* | ~~ማቴኡስ~~ | **`ማትያስ`** | Preferred natural Ethiopian football transliteration. |
+| *"at the Bernabéu"* | ~~በበርናቤኡ~~ | **`በበርናባው`** (`በርናባው`) | Standard natural stadium spelling. |
+| *"Glazers and INEOS"* | ~~ግላይዘሮች~~ / ~~አይኤንኢኦኤስ~~ | **`ግሌዘሮች`** / **`INEOS`** | Clean exact owner spelling & universal short acronym **`INEOS`**. |
 | *"driving Utd forward via passes"* + xT stat | ~~በቅብብሎቹ ወደፊት እየመራው ነው / የሚጠበቀው አደጋ (xT) በ90 ደቂቃ ውስጥ ከቅብብሎች~~ | **Punchy header + plain-English explanation of `xT`** (see Benchmark in Section 3) | Sport, not politics/textbook; a normal teen must immediately understand it. |
 | `co-owner` | ~~አብሮ-ባለቤት~~ | **`ተባባሪ ባለቤት`** / **`የጋራ ባለቤት`** | Avoid literal hyphenated calque. |
 | `back four` | ~~የተከላካዮች አራትዮሽ~~ | **`አራቱ ተከላካዮች`** / **`የኋላ መስመሩ`** | Natural everyday football Amharic. |
@@ -190,6 +200,9 @@ Every translator & auditor MUST enforce these exact corrections and their underl
 | Sporting Director / Director of Football | **`የስፖርት ዳይሬክተር`** / **`የእግር ኳስ ዳይሬክተር`** | — |
 | Opponent | **`ተጋጣሚ`** | ~~ባላንጣ~~ |
 | Concede goals | **`ግብ ማስተናገድ`** | ~~ግብ መቅመስ~~ |
+| Clinical (finishing) | **`ክሊኒካል`** | ~~በቂ ጨካኝ~~ / ~~ጨካኝ~~ |
+| Crosses (deliveries into box) | **`ክሮስ`** / **`የክሮስ ኳሶች`** / **`ክሮሶች`** | ~~መስቀል~~ / ~~መስቀል ኳሶች~~ |
+| Cost (transfer fee) | **`ሊያወጣ`** / **`ያወጣል`** | ~~ሊወጣ~~ / ~~ይወጣል~~ |
 | Relegation zone | **`ወራጅ ቀጠና`** | ~~ውረድ ቀጠና~~ |
 | Lower division / tier | **`ታችኛው ሊግ`** | ~~ታችኛው ክፍል~~ |
 | Run / streak of matches | **`ተከታታይ ጨዋታዎች`** / **`ተከታታይ ጉዞ`** | ~~ሰልፍ~~ |
@@ -212,13 +225,17 @@ Every translator & auditor MUST enforce these exact corrections and their underl
    - Wayne Rooney → **`ዌን ሩኒ`**, Michael Carrick → **`ሚካኤል ካሪክ`**, Shea Lacey → **`ሺ ሌሲ`**
    - Ruben Amorim → **`ሩበን አሞሪም`**, Erik ten Hag → **`ኤሪክ ቴን ሃግ`**
    - Bruno Fernandes → **`ብሩኖ ፈርናንዴዝ`**, Marcus Rashford → **`ማርከስ ራሽፎርድ`**, Kobbie Mainoo → **`ኮቢ ማይኑ`**
-   - Bryan Mbeumo → **`ብርያን ኤምቤሞ`**, Matheus Cunha → **`ኩኛ`**, Benjamin Sesko → **`ሼሽኮ`**
+   - Bryan Mbeumo → **`ብርያን ኤምቤሞ`**, Matheus Cunha → **`ማትያስ ኩኛ`** (use **`ማትያስ`**, NEVER `ማቴኡስ`), Benjamin Sesko → **`ሼሽኮ`**
+   - Jarell Quansah → **`ኮንሳ`** (NEVER `ኳንሳህ`)
+   - Richarlison → **`ሪቻርልሰን`** (NEVER `ሪሻርሊሶን`)
 2. **NEVER double or stutter syllables** and **NEVER infer/insert unmentioned people**.
-3. **Standard clubs & owners**:
-   - Arsenal → `አርሰናል`, Chelsea → `ቼልሲ`, Liverpool → `ሊቨርፑል`, Manchester City → `ማንቸስተር ሲቲ`, Manchester United → `ማንቸስተር ዩናይትድ`, Newcastle → `ኒውካስል`, Tottenham → `ቶተንሃም`
+3. **Standard clubs, stadiums & owners**:
+   - Arsenal → `አርሰናል`, Chelsea → `ቼልሲ`, Liverpool → `ሊቨርፑል`, Manchester City → `ማንቸስተር ሲቲ`, Manchester United → `ማንቸስተር ዩናይትድ`, Newcastle → `ኒውካስል`, Tottenham → `ቶተንሃም`, Bournemouth → **`ቦርንማውዝ`** (NEVER mixed-script `ቦርንማوث`), Bayer Leverkusen → **`ሌቨርኩሰን`**
    - Real Madrid → `ሪያል ማድሪድ`, Barcelona → `ባርሴሎና`, Bayern Munich → `ባየር ሙኒክ`, PSG → `ፒኤስጂ`
+   - Santiago Bernabéu → **`በርናባው`** (`በበርናባው`, NEVER `በበርናቤኡ`)
    - **Mancunians** (`Манкунианцы`) → **`ማንቹሪያኖቹ`** (NEVER corrupted `ማንኩኒያኖቹ`)
-   - **Glazers** → **`ግሌዘሮች`** (NEVER `ግላይዞች`)
+   - **Glazers** → **`ግሌዘሮች`** (NEVER `ግላይዘሮች` or `ግላይዞች`)
+   - **INEOS** → **`INEOS`** (keep crisp acronym; do NOT spell out clumsily as `አይኤንኢኦኤስ`)
    - **NEVER** translate club or person name words literally.
 
 ---
@@ -231,7 +248,7 @@ NEVER output:
 3. **Bible-style / archaic interrogatives or literary prose** (`አላቸውን?`, `ነውን?`, `ይሆናልን?`, `እነሆ`, `ወደሚሻው`, `ከባላንጣህ`).
 4. **Confusing literal calques or loanwords** (`ጁንገሉ` instead of `ጫካው`; `ግቦች ከቀመስህ` instead of `ካስተናገድክ`; `የከፍተኛ ከ18 ዓመት በታች`; `ከዚህ ሰልፍ አስቀድሞ`; `ወደ ታችኛው ክፍል` instead of `ወደ ታችኛው ሊግ`; `በውረድ ቀጠና` instead of `በወራጅ ቀጠና`; `ለወረድ` instead of `ለመውረድ`; `ወደ ክለቡ ገንዘብ እያፈሱ` instead of `ክለቡን በገንዘብ እየደገፉ`).
 5. **Robotic political/textbook headers or stat phrasing** (`"...በዋናነት በሚያደርጋቸው ቅብብሎች አማካኝነት ነው"`, `"የሚጠበቀው አደጋ (xT) በ90 ደቂቃ ውስጥ ከቅብብሎች..."`, `"አሁን የምፈልገውን ነገር በተመለከተ ሐሳቤን ከጠየቁኝ"`).
-6. Mixed-script characters (`ჯ`, `ে`, `γ`, `ح`, Cyrillic) or chopped/incomplete words (`እንደሚላ` instead of `እንደሚላጭ`/`መቆረጥ`, `ደርሷልአ`), or wrong club nickname spelling (`ማንኩኒያኖቹ` instead of `ማንቹሪያኖቹ`).
-7. Wrong Amharic words (`አሰልቺ` = boring or `ሰልጣኝ` = trainee for manager/coach; `እየቀለጥን` = melting for `mowing the lawn`; literal `አብሮ-ባለቤት` instead of `ተባባሪ ባለቤት`).
+6. Mixed-script characters (`ჯ`, `ে`, `γ`, `ح`, **`وث`** inside `ቦርንማوث`, Cyrillic) or chopped/incomplete words (`እንደሚላ` instead of `እንደሚላጭ`/`መቆረጥ`, `ደርሷልአ`), or wrong club nickname spelling (`ማንኩኒያኖቹ` instead of `ማንቹሪያኖቹ`).
+7. Wrong football words, names, venues, or tense (`መስቀል` for crosses instead of `ክሮስ`; `በቂ ጨካኝ` instead of `ክሊኒካል`; `ፈቃደኛ አልሆነም` instead of present `ፈቃደኛ አይደለም`; `ሊወጣ` instead of causative `ሊያወጣ`; `ኳንሳህ` instead of `ኮንሳ`; `ሪሻርሊሶን` instead of `ሪቻርልሰን`; `ማቴኡስ` instead of `ማትያስ`; `ግላይዘሮች` instead of `ግሌዘሮች`; `አይኤንኢኦኤስ` instead of `INEOS`; `በርናቤኡ` instead of `በርናባው`; `አሰልቺ` = boring or `ሰልጣኝ` = trainee for manager/coach; `እየቀለጥን` = melting for `mowing the lawn`; literal `አብሮ-ባለቤት` instead of `ተባባሪ ባለቤት`).
 8. Parenthetical AI notes (`(በክረምት ምትክ...)`) or unrelated bottom betting/casino ads (`Rainbet`, `ሩቤት`).
 9. Robotic calques (`የአሸናፊዎች ውድድር`, `መተየብ ትግበራ ራስገዝ`, `እዚህ እንሄዳለን`, `ቀዳሚ ሊግ`, `ንጹህ ወረቀት`, `የተከላካዮች አራትዮሽ`, `በክፉ ሁኔታ`).

@@ -448,6 +448,19 @@ export function sanitizeProcessedAmharic(rawOutput: string): string {
     .replace(/[\u10A0-\u10FF]ේሰን\s+ዊልኮክስ/g, 'ጄሰን ዊልኮክስ')
     .replace(/[\u10A0-\u10FF][\u0980-\u09FF]+ን\s+ዊልኮክስ/g, 'ጄሰን ዊልኮክስ')
     .replace(/[\u10A0-\u10FF]ን\s+ቻፕማን/g, 'ጆን ቻፕማን')
+    // Fix mixed-script club/name corruption BEFORE stripping foreign script glyphs
+    .replace(/ቦርንማ(?:وث|ውث|وዝ)/g, 'ቦርንማውዝ')
+    .replace(/ሪሻርሊሶን/g, 'ሪቻርልሰን')
+    .replace(/ኳንሳህ/g, 'ኮንሳ')
+    .replace(/ማቴኡስ/g, 'ማትያስ')
+    .replace(/ግላይዘሮች|ግላይዞች/g, 'ግሌዘሮች')
+    .replace(/አይኤንኢኦኤስ/g, 'INEOS')
+    .replace(/በርናቤኡ/g, 'በርናባው')
+    // Fix football terminology & literal calque errors
+    .replace(/መስቀል\s+ኳሶች/g, 'ክሮስ ኳሶች')
+    .replace(/በውረድ\s+ቀጠና/g, 'በወራጅ ቀጠና')
+    .replace(/የከፍተኛ\s+(ከ18\s+ዓመት\s+በታች)/g, '$1')
+    .replace(/አላቸውን\?/g, 'አላቸው?')
     // Fix corrupted nicknames & literal co-owner calques
     .replace(/ማንኩኒያኖቹ/g, 'ማንቹሪያኖቹ')
     .replace(/ማንኩኒያን/g, 'ማንቹሪያን')

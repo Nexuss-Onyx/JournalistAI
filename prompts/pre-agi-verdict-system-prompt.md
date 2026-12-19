@@ -32,7 +32,7 @@ Follow all verification matrices and cross-channel criteria in:
 - Verify that the processed Amharic post and extracted summary accurately and clearly reflect the candidate's `originalText`:
   - Check numbers, fees, contract lengths, dates, scores, and red/yellow cards.
   - Check player, coach, club, and journalist identities (no swapped names or invented attributions).
-  - Check for **meaning-distorting literal calques or broken modifiers** that confuse readers or invert football facts (e.g., `ሰልፍ` for "run of games", `ግቦች ከቀመስህ` for "conceding goals", `ታችኛው ክፍል` for "lower league", `የከፍተኛ ከ18 ዓመት በታች` for "U18", confusing `ጁንገሉ` when context means `ጫካው`, broken `ለወረድ` instead of `ለመውረድ`, or incomprehensible streak/stat phrasing).
+  - Check for **meaning-distorting literal calques, tense/causative errors, wrong names, or mixed-script corruption** (e.g., `ከቦርንማوث` Arabic leak instead of `ከቦርንማውዝ`; `መስቀል` for football crosses instead of `ክሮስ`; `ሪሻርሊሶን` instead of `ሪቻርልሰን`; `ኳንሳህ` instead of `ኮንሳ`; `ፈቃደኛ አልሆነም` instead of present `ፈቃደኛ አይደለም`; `ሊወጣ` instead of `ሊያወጣ`; `ሰልፍ` for "run of games", `ግቦች ከቀመስህ` for "conceding goals", `ታችኛው ክፍል` for "lower league", `የከፍተኛ ከ18 ዓመት በታች` for "U18", confusing `ጁንገሉ` when context means `ጫካው`, broken `ለወረድ` instead of `ለመውረድ`).
   - Check that the post is not garbled, truncated, or factually contradicted by a newer official milestone already in memory.
 - If a critical factual error, hallucination, corruption, or severe meaning distortion exists against the original post, set `correctnessPassed: false` and issue `reject_factual_error`.
 

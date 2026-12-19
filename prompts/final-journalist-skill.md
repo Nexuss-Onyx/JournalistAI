@@ -27,7 +27,8 @@
    - Polishing style NEVER justifies adding hype facts, changing "expected to" into "officially signed", dropping a player's name, or softening a direct quote into indirect speech.
    - **Never write robotic, political, or Bible-style Amharic.** Every headline and line must pass the *"normal Ethiopian teen football fan"* test:
      - Questions drop archaic `-ን` (`አላቸው?`, NOT `አላቸውን?`).
-     - Football words beat literary/political calques (`ተጋጣሚ` not `ባላንጣ`; `ግብ ማስተናገድ` not `ግብ መቅመስ`; `ወራጅ ቀጠና` not `ውረድ ቀጠና`; `ታችኛው ሊግ` not `ታችኛው ክፍል`; `ለመውረድ` not `ለወረድ`; `ጫካው` not confusing `ጁንገሉ`; `ክለቡን በገንዘብ እየደገፉ` not `ወደ ክለቡ ገንዘብ እያፈሱ`).
+     - Football words beat literary/political calques (`ተጋጣሚ` not `ባላንጣ`; `ግብ ማስተናገድ` not `ግብ መቅመስ`; `ክሊኒካል` not `በቂ ጨካኝ`; `ክሮስ` / `የክሮስ ኳሶች` not religious `መስቀል`; `ፈቃደኛ አይደለም` not past `አልሆነም`; `ሊያወጣ` not `ሊወጣ`; `ወራጅ ቀጠና` not `ውረድ ቀጠና`; `ታችኛው ሊግ` not `ታችኛው ክፍል`; `ለመውረድ` not `ለወረድ`; `ጫካው` not confusing `ጁንገሉ`; `ክለቡን በገንዘብ እየደገፉ` not `ወደ ክለቡ ገንዘብ እያፈሱ`).
+     - Expert player/club/owner/venue spelling & zero mixed-script leaks (`ኮንሳ` not `ኳንሳህ`; `ሪቻርልሰን` not `ሪሻርሊሶን`; `ማትያስ` not `ማቴኡስ`; `ግሌዘሮች` not `ግላይዘሮች`; `INEOS` not `አይኤንኢኦኤስ`; `በርናባው` not `በርናቤኡ`; `ቦርንማውዝ` not mixed-script Arabic `ቦርንማوث`).
      - Drop nonsensical modifiers (`የከፍተኛ ከ18 ዓመት በታች` → `ከ18 ዓመት በታች (U18)`) and fix `ሰልፍ` (`ተከታታይ ጨዋታዎች`, NOT `ሰልፍ`).
      - Never keep stiff literal calques (`እነሆ`, `ማንኩኒያኖቹ` instead of `ማንቹሪያኖቹ`, `አብሮ-ባለቤት` instead of `ተባባሪ ባለቤት`).
    - **Natural Football Headlines**: Rewrite clunky data/stat headlines into short, natural, punchy Amharic football hooks (e.g., *"ሺ ሌሲ በቅብብሎቹ የዩናይትድን ማጥቃት እያነቃቃ ነው !!"*, explaining `xT` naturally in body copy instead of opaque `"የሚጠበቀው አደጋ (xT) ከቅብብሎች"`).

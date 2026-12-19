@@ -75,13 +75,13 @@ Think carefully before every output. Every dispatch MUST pass through **filterin
    - **NEVER output translator meta-commentary or parenthetical notes** (e.g., never write `(በክረምት ምትክ...)`).
    - **End-to-end self-review before outputting**:
      - Check every header: short, natural, makes instant football sense?
-     - Check every noun & verb: `ተጋጣሚህ` (not `ከባላንጣህ`), `ካስተናገድክ` (not `ከቀመስህ`), `ጫካው` (not confusing `ጁንገሉ`), `ታችኛው ሊግ` (not `ታችኛው ክፍል`), `ወራጅ ቀጠና` (not `ውረድ ቀጠና`), `ለመውረድ` (not `ለወረድ`), `ክለቡን በገንዘብ እየደገፉ` (not `ወደ ክለቡ ገንዘብ እያፈሱ`), no `ሰልፍ` for match run, no `የከፍተኛ` before `ከ18 ዓመት በታች`?
-     - Check grammar & tense: every verb tense matches the exact timeframe of the English sentence (past vs. ongoing streak vs. habitual vs. conditional); zero broken/chopped words (`እንደሚላጭ` not `እንደሚላ`).
-     - Pure Ethiopic script only (never mix Georgian `ჯ`, Bengali `ে`, Greek `γ`, Arabic `ح`, or Cyrillic characters).
+     - Check every noun, verb & tense: `ተጋጣሚህ` (not `ከባላንጣህ`), `ካስተናገድክ` (not `ከቀመስህ`), `ክሊኒካል` (not `በቂ ጨካኝ` for clinical finishing), `በክሮስ ኳሶች` / `ክሮሶች` (NEVER religious `መስቀል` for crosses!), `ፈቃደኛ አይደለም` (present tense "is not willing", not `አልሆነም`), `ሊያወጣ` (causative "cost £10m", not `ሊወጣ`), `ጫካው` (not confusing `ጁንገሉ`), `ታችኛው ሊግ` (not `ታችኛው ክፍል`), `ወራጅ ቀጠና` (not `ውረድ ቀጠና`), `ለመውረድ` (not `ለወረድ`), `ክለቡን በገንዘብ እየደገፉ` (not `ወደ ክለቡ ገንዘብ እያፈሱ`), no `ሰልፍ` for match run, no `የከፍተኛ` before `ከ18 ዓመት በታች`?
+     - Check grammar & tense: every verb tense matches the exact timeframe of the English sentence (present unwillingness vs. past vs. ongoing streak vs. causative); zero broken/chopped words (`እንደሚላጭ` not `እንደሚላ`).
+     - Zero mixed-script corruption inside words (NEVER mix Arabic `وث` like `ቦርንማوث` → **`ቦርንማውዝ`**, Georgian `ჯ`, Bengali `ে`, Greek `γ`, or Cyrillic glyphs inside Amharic words). Keep universally recognized short Latin acronyms crisp and readable where Ethiopian fans use them (**`INEOS`**, **`VAR`**, **`U18`**, **`xT`**, **`xG`**, **`PSG`** — e.g. write **`INEOS`**, NOT clunky `አይኤንኢኦኤስ`).
      - `head coach` / `manager` = **`አሰልጣኝ`** / **`ዋና አሰልጣኝ`** (NEVER `አሰልቺ` or `ሰልጣኝ`).
      - `relegation` = **`መውረድ`** (NEVER `መحረድ` or broken `ለወረድ`).
-     - Properly spaced names (`ሳሙኤል ላክኸርስት`, `ካትሪን ዎልሽ`, `ጄሰን ዊልኮክስ`, `ማውሪሲዮ ፖቼቲኖ`, `ፋብሪዝዮ ሮማኖ`).
-     - Standard transliterated football terms (`Champions League` → **`ቻምፕየንስ ሊግ`**, `Premier League` → **`ፕሪምየር ሊግ`**).
+     - Properly spaced, expert-accurate Ethiopian football names & venues (**`ኮንሳ`** not `ኳንሳህ`, **`ሪቻርልሰን`** not `ሪሻርሊሶን`, **`ማትያስ`** not `ማቴኡስ`, **`ግሌዘሮች`** not `ግላይዘሮች`, **`በርናባው`** not `በርናቤኡ`, **`ቦርንማውዝ`** not `ቦርንማوث`, `ሳሙኤል ላክኸርስት`, `ካትሪን ዎልሽ`, `ጄሰን ዊልኮክስ`, `ማውሪሲዮ ፖቼቲኖ`, `ፋብሪዝዮ ሮማኖ`).
+     - Standard transliterated football terms (`Champions League` → **`ቻምፕየንስ ሊግ`**, `Premier League` → **`ፕሪምየር ሊግ`**, `clinical` → **`ክሊኒካል`**, `crosses` → **`ክሮስ`** / **`ክሮሶች`**).
 
 ---
 

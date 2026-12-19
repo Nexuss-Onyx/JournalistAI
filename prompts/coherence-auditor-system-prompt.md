@@ -29,7 +29,13 @@ All grammar checks, vocabulary fixes, modern question rules, anti-calque rewrite
     - `ወደ ጁንገሉ መልሱኝ` → **`ወደ ጫካው መልሱኝ`** (clear contextual meaning, NOT confusing loanword `ጁንገሉ`).
     - `የከፍተኛ ከ18 ዓመት በታች` → **`ከ18 ዓመት በታች (U18)`** (remove nonsensical modifier `የከፍተኛ`).
     - `ከዚህ ሰልፍ አስቀድሞ` → **`ከእነዚህ ተከታታይ ጨዋታዎች በፊት`** / **`ከዚህ ተከታታይ ጉዞ በፊት`** (`ሰልፍ` = lineup/parade, NOT a run of games!).
-  - Fix awkward verb agreements, wrong tenses, stray double suffixes (`አስፍሮበታልም`), glued names (`ማውሪሲዮፖቼቲኖ`), and mixed non-Ethiopic script leaks.
+    - `በቂ ጨካኝ` → **`ክሊኒካል`** ("clinical" finishing).
+    - `በኳንሳህ` → **`በኮንሳ`** (`ኮንሳ`), `ሪሻርሊሶን` → **`ሪቻርልሰን`**, `ማቴኡስ` → **`ማትያስ`**, `የግላይዘሮች` / `ግላይዞች` → **`ግሌዘሮች`**, `አይኤንኢኦኤስ` → **`INEOS`**, `በበርናቤኡ` → **`በበርናባው`**.
+    - `ፈቃደኛ አልሆነም` → **`ፈቃደኛ አይደለም`** (present tense "is not willing to sell", NOT past `አልሆነም`).
+    - `10 ሚሊዮን ፓውንድ ሊወጣ` → **`10 ሚሊዮን ፓውንድ ሊያወጣ`** (causative "cost", NOT "go out").
+    - `በመስቀል ኳሶች` / `መስቀል` (football crosses) → **`በክሮስ ኳሶች`** / **`ክሮሶች`** (NEVER religious `መስቀል`!).
+    - `ከቦርንማوث` (mixed-script Arabic `وث` leak!) → **`ከቦርንማውዝ`**.
+  - Fix awkward verb agreements, wrong tenses, stray double suffixes (`አስፍሮበታልም`), glued names (`ማውሪሲዮፖቼቲኖ`), and mixed non-Ethiopic script leaks (while keeping crisp short Latin acronyms like **`INEOS`**, **`VAR`**, **`U18`**, **`xT`**).
   - Enforce **casual everyday singular (`he`/`she`) verbs** (`ቢያደርገውም`, `ጽፏል`, `ተናግሯል`, `አለ`, `ሆኗል`) for one individual or one club—NEVER stiff honorific plurals (`ቢያደርጉትም`, `ተናግረዋል`, `ጽፈውበታል`) unless multiple people are speaking/acting.
 
 ### 2. Modern Amharic Gate (NO Bible-Style, NO Politics, NO Robot Prose)

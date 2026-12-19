@@ -23,6 +23,17 @@
 | `አሁን የምፈልገውን ነገር በተመለከተ ሐሳቤን ከጠየቁኝ` | **`የእኔን ሐሳብ ከጠየቁኝ`** / **`እኔ ምን እንደምፈልግ ከጠየቃችሁኝ`** | Cut bloated English word-for-word political boilerplate |
 | `ወደ ክለቡ ገንዘብ እያፈሱ` | **`ክለቡን በገንዘብ እየደገፉ`** | Natural idiomatic phrasing for club ownership funding |
 | `[ለወረድ ትግል]` / `ለወረድ` | **`ለመውረድ`** / **`ከመውረድ ለመዳን`** | Fix broken infinitive/grammar (`ለመውረድ`, NEVER `ለወረድ`) |
+| `በቂ ጨካኝ` (finishing chances) | **`ክሊኒካል`** | Standard football transliteration instead of literal "cruel" |
+| `በኳንሳህ` / `ኳንሳህ` | **`ኮንሳ`** | Natural Ethiopian football pronunciation/spelling |
+| `ፈቃደኛ አልሆነም` ("is not willing") | **`ፈቃደኛ አይደለም`** | Correct present tense instead of past tense |
+| `ሪሻርሊሶን` | **`ሪቻርልሰን`** | Standard Ethiopian football spelling for Richarlison |
+| `ከቦርንማوث` (Arabic `وث` inside word) | **`ከቦርንማውዝ`** | Mixed-script corruption MUST be fixed to **`ቦርንማውዝ`** |
+| `በመስቀል ኳሶች` / `መስቀል` (crosses) | **`በክሮስ ኳሶች`** / **`ክሮሶች`** | **NEVER** translate football crosses as religious `መስቀል`! |
+| `ግላይዘሮች` / `ግላይዞች` | **`ግሌዘሮች`** | Exact natural owner name spelling |
+| `አይኤንኢኦኤስ` | **`INEOS`** | Crisp standard acronym beats clumsy spelled-out Ethiopic |
+| `ማቴኡስ` | **`ማትያስ`** | Preferred natural Ethiopian football spelling |
+| `በበርናቤኡ` | **`በበርናባው`** (`በርናባው`) | Standard natural stadium spelling |
+| `10 ሚሊዮን ፓውንድ ሊወጣ` | **`10 ሚሊዮን ፓውንድ ሊያወጣ`** | Causative verb ("cost money"), NOT intransitive `ሊወጣ` |
 | `የተከላካዮች አራትዮሽ` | **`አራቱ ተከላካዮች`** / **`የኋላ መስመሩ`** | Natural everyday football Amharic instead of stiff `back four` calque |
 | `በክፉ ሁኔታ አይከላከልም` | **`እንደዚህ በአስከፊ ሁኔታ አይከላከልም`** / **`እንዲህ ተዘርግቶ አይከላከልም`** | `በክፉ` means morally evil; `በአስከፊ` means terrible on the pitch |
 | `ለመጀመር ያህል` (mid-analysis) | **`በመጀመሪያ`** / **`እስቲ መጀመሪያ...`** | Smooth conversational TV-pundit lead-in |
@@ -116,14 +127,14 @@ Run every draft through all three gates before finalizing `auditedAmharic`:
 
 ---
 
-### Benchmark 7 — Lower League, Bloated Opinion Lead-In, Ownership Funding & Infinitive
+### Benchmark 7 — Lower League, Bloated Opinion Lead-In, Ownership Funding, INEOS & Infinitive
 **BAD:**
 > «**አሁን የምፈልገውን ነገር በተመለከተ ሐሳቤን ከጠየቁኝ**፣ ማንቸስተር ዩናይትድ በእርግጥም ወደ ታችኛው **ክፍል** እንዲወርድ እፈልጋለሁ።»
-> «ባለቤቶቹ [ግሌዘሮች እና አይኤንኢኦኤስ] **ወደ ክለቡ ገንዘብ እያፈሱ** አይደለም። [**ለወረድ** ትግል] ...»
+> «ባለቤቶቹ [**ግላይዘሮች** እና **አይኤንኢኦኤስ**] **ወደ ክለቡ ገንዘብ እያፈሱ** አይደለም። [**ለወረድ** ትግል] ...»
 
 **GOOD:**
 > «**የእኔን ሐሳብ ከጠየቁኝ**፣ ማንቸስተር ዩናይትድ በእርግጥም ወደ ታችኛው **ሊግ** እንዲወርድ እፈልጋለሁ።»
-> «ባለቤቶቹ [ግሌዘሮች እና አይኤንኢኦኤስ] **ክለቡን በገንዘብ እየደገፉ** አይደለም። [**ለመውረድ** / **ከመውረድ ለመዳን** ...]»
+> «ባለቤቶቹ [**ግሌዘሮች** እና **INEOS**] **ክለቡን በገንዘብ እየደገፉ** አይደለም። [**ለመውረድ** / **ከመውረድ ለመዳን** ...]»
 
 ---
 

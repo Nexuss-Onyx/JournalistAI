@@ -26,8 +26,18 @@ Most items below require **substantial, high-precision markdown upgrades** (syst
 - [x] Football tier terminology: `ወደ ታችኛው ክፍል` → **`ወደ ታችኛው ሊግ`** (NEVER generic `ክፍል` = school grade/room/department)
 - [x] Natural opinion lead-ins: replace bloated `"አሁን የምፈልገውን ነገር በተመለከተ ሐሳቤን ከጠየቁኝ"` with crisp **`የእኔን ሐሳብ ከጠየቁኝ`** / **`እኔ ምን እንደምፈልግ ከጠየቃችሁኝ`**
 - [x] Owner funding & relegation infinitive grammar: `ወደ ክለቡ ገንዘብ እያፈሱ` → **`ክለቡን በገንዘብ እየደገፉ`**; `[ለወረድ ትግል]` → **`ለመውረድ`** / **`ከመውረድ ለመዳን`**
-- [x] Retain & reinforce prior fixes: `ቻምፕየንስ ሊግ`, `ፕሪምየር ሊግ`, `ማንቹሪያኖቹ`, `ተባባሪ ባለቤት`, `አሰልጣኝ`, `እነሆ` ban, `ቢያደርገውም` casual singular, clean name spacing
-- [ ] Verify additional club/player transliteration edge cases from live feed (e.g., `ክሊኒካል`, `ኮንሳ`, `ግሌዘሮች`, `በርናባው`, `ሊያወጣ`)
+- [x] Fix all Item 2 football terms, names, transliteration & tense errors:
+  - `በቂ ጨካኝ` → **`ክሊኒካል`** ("clinical" finishing)
+  - `በኳንሳህ` → **`ኮንሳ`** (player pronunciation/spelling as Ethiopian football experts say it)
+  - `ፈቃደኛ አልሆነም` → **`ፈቃደኛ አይደለም`** (present tense accuracy: "is not willing to sell")
+  - `ሪሻርሊሶን` → **`ሪቻርልሰን`** (popular player Richarlison)
+  - Mixed-script Arabic corruption `ከቦርንማوث` → **`ከቦርንማውዝ`** (plus deterministic pre-strip filter in `server/prompts.ts` so `وث` never gets silently chopped into `ቦርንማ`!)
+  - `በመስቀል ኳሶች` → **`በክሮስ ኳሶች`** / **`ክሮሶች`** (football crosses — NEVER religious `መስቀል`!)
+  - `የግላይዘሮች` / `ግላይዞች` → **`ግሌዘሮች`**
+  - `አይኤንኢኦኤስ` → **`INEOS`** (clean universal acronym beats awkward spelled-out Ethiopic)
+  - `ማቴኡስ` → **`ማትያስ`**
+  - `በበርናቤኡ` → **`በርናባው`** (`በበርናባው`)
+  - `ሊወጣ` → **`ሊያወጣ`** (causative: transfer could **cost** ~£10m, NOT "go out")
 
 ### 1.3 Coherence Auditor System Prompt & Skill (`prompts/coherence-auditor-{system-prompt,skill}.md`)
 - [x] Pre-publish audit catches ALL newly cited native Amharic errors (word choice, headers, Bible-style `-ን`, `የከፍተኛ`, `ሰልፍ`, `ክፍል`, `ከቀመስህ`, `ከባላንጣህ`, `ጁንገሉ`, `እያፈሱ`, `ለወረድ`, `xT` robot prose)
