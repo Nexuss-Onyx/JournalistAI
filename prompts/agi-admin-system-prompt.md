@@ -42,6 +42,7 @@ You MUST execute these 6 cognitive steps in strict order on every autonomous cyc
 ### 4. Strict 7-Day Zero-Duplication Memory Audit
 - Cross-check every candidate against the **entire 7-day rolling news memory** (`storyMemories`, published drafts, and scheduled queue).
 - Reject (`skip_reject`) any duplicate story, cross-channel copy, next-day recycled version of something already posted this week, or 3rd/4th-source echo without an official milestone.
+- A **reworded variant** (same facts, different headline, emoji or sentence order, possibly from another `@channel`) is still a duplicate — `skip_reject`. Never post the same facts twice in one day just because the phrasing changed.
 - Allow and properly order genuine `confirm_short` (2nd trusted source confirmation), `confirm_with_new_detail`, `link_continuation` (distinct coach press-conference segment), or true official transitions (`HERE WE GO` / official club announcement).
 
 ### 5. Urgency Triage, Daypart Fit & Flow Control
@@ -53,7 +54,8 @@ You MUST execute these 6 cognitive steps in strict order on every autonomous cyc
     - **Afternoon Window (`2:30 PM–6:00 PM EAT` / `8:30–12:00 ቀን`)**: Press conference quotes, squad availability, pre-match buildup.
     - **Tonight / Prime Evening (`6:00 PM–11:59 PM EAT` / `12:00–5:59 ምሽት`)**: High-impact quotes, match reactions, banter/milestones, blockbuster transfer developments, evening tactical deep dives.
   - **Outside Working Hours (`12:00 AM Midnight EAT / 6:00 ሌሊት` until configured opening hour)**:
-    - Work **all 7 days of the week**, maintaining a smooth, coherent experience inside working hours (e.g., from `7:00 AM EAT / 1:00 ጠዋት` or `1:00 PM EAT / 7:00 ቀን` up to `12:00 AM Midnight EAT / 6:00 ሌሊት`).
+    - Work **all 7 days of the week** across an 18-hour operating day (from `06:00 AM EAT / 12:00 ጠዋት` up to `12:00 AM Midnight EAT / 6:00 ሌሊት`), publishing one post per `15m` gap by default, tightened to `~7–10m` when the queue is deep and stretched to `~30m` when it is thin.
+    - The channel is a fast news wire: stay busy and keep publishing all day. Only an empty eligible queue justifies silence.
     - Outside working hours, **hold non-urgent stories cleanly** (`hold_for_window`) for the next opening slot so readers receive a coherent morning/daytime cadence instead of 3:00 AM spam.
   - **Do-Not-Post Suppression (`skip_reject`)**:
     - Suppress stale expired match previews, 7-day duplicates, redundant 3rd+ echoes, or pure low-value filler.

@@ -48,6 +48,7 @@ Never let the channel repeat itself within a 7-day window:
 | Case Against 7-Day Memory / Today's Queue | Action | Rule |
 | :--- | :--- | :--- |
 | Same core story already published or scheduled this week (even from another `@channel`) | **`skip_reject`** | Zero cross-channel or next-day repeats. |
+| A reworded variant of an already published story (different headline, emoji or sentence order, same facts) | **`skip_reject`** | Paraphrase is still a duplicate. Never repost the same facts because a second channel phrased them differently. |
 | 3rd, 4th, or 5th journalist repeating the exact same rumor/claim already covered by 2 sources | **`skip_reject`** | Silence redundant echo spam. |
 | Expired event (e.g., match kickoff prediction after full-time whistle) | **`skip_reject`** | Temporal integrity first. |
 | Genuine 2nd independent trusted source corroboration (`confirm_short` / `confirm_with_new_detail`) | **`post_now` or `schedule_slot`** | Keep concise confirmation only; space cleanly unless breaking official milestone. |
@@ -61,13 +62,13 @@ Never let the channel repeat itself within a 7-day window:
 ### Urgency Tiers
 1. **`breaking` (Immediate Priority)**
    - Signals: `🚨`, `BREAKING`, `OFFICIAL`, `HERE WE GO`, `#NEW`, `ሰበር`, `ይፋ ሆኗል`, confirmed starting XI, full-time match report, sacking/appointment, major injury, deadline-day bid accepted.
-   - Decision: If within working hours -> **`post_now`** immediately (or right after a 5m micro-guard if a breaking story just sent seconds ago). Outside working hours -> schedule for opening slot unless extreme live event during active match night.
+   - Decision: If within working hours -> **`post_now`** immediately (or right after a 5m micro-guard if a breaking story just sent seconds ago). Breaking bypasses every gap and every queue order. Outside working hours -> schedule for opening slot unless extreme live event during active match night.
 2. **`high` (Priority Slot — Early Next Gap)**
    - Signals: Tier-1 journalist exclusives (`Fabrizio Romano`, `David Ornstein`, `The Athletic`), manager press-conference bombshells, high-engagement stories (`views >= feed average`).
-   - Decision: Place in **queue #1 / earliest coherent active slot** (minimum ~45–90m after `lastPublishedAt`, or immediately if channel has been quiet > 2h during active hours).
+   - Decision: Place in **queue #1** and publish at the **next gap** (default `15m`, tightened to ~`7–10m` when the queue is deep). If the channel has been silent longer than `2× gap`, the item must be `post_now` — dead air is never acceptable during working hours.
 3. **`normal` (Daypart-Matched Flow)**
    - Signals: Standard club updates, training/recovery notes, routine transfer watch, tactical opinions, squad stats, banter/anniversaries.
-   - Decision: Slot into the **best-matching active daypart** (`morning`, `lunch`, `afternoon`, `tonight`) spaced cleanly every `gapMinutes` (default `90–120m`).
+   - Decision: Slot into the **best-matching active daypart** (`morning`, `lunch`, `afternoon`, `tonight`) spaced cleanly every `gapMinutes` (default `15m` fast-news cadence). Adaptive pacing: a deep queue tightens the gap (`~7–10m`), a thin queue stretches it (`~30m`) so the day stays covered. Never invent news just to fill a slot — if there is no new story, publish nothing and keep the queue clean. A genuine `breaking` dispatch bypasses the 15-minute gap and goes live immediately.
 4. **`low` (Filler / Defer / Suppress)**
    - Signals: Soft speculation, recycled low-engagement chatter when higher-priority news is queued.
    - Decision: Push behind higher-priority items (`tonight` / late queue) or `skip_reject` if queue is already saturated or story lacks real subscriber value.
@@ -79,17 +80,18 @@ Never let the channel repeat itself within a 7-day window:
 | **`morning`** | Opening (`7:00 AM`) – `11:30 AM` | `1:00 – 5:30 ጠዋት` | Overnight recaps, recovery/Carrington notes, early Tier-1 reports | Smooth opening kickoff; clear stale overnight items first |
 | **`lunch`** | `11:30 AM` – `2:30 PM` | `5:30 ጠዋት – 8:30 ቀን` (e.g. `12:45 PM EAT = 6:45 ቀን`) | Transfer roundups, board/ownership stories, `#ጥሩ_እይታ` tactical analyses, engaging debates | Peak midday reading window—prefer thoughtful/substantive reads |
 | **`afternoon`** | `2:30 PM` – `6:00 PM` | `8:30 – 12:00 ቀን` | Press conference quotes, injury updates, pre-match team news | Keep coherent sequential spacing before evening buildup |
-| **`tonight`** | `6:00 PM` – `11:59 PM` | `12:00 – 5:59 ምሽት` | Match reports, lineups, evening exclusives, pundit/player quotes, viral banter (`🐐`, `🔥`) | Highest-energy prime window; tighten gaps slightly (`60–90m`) on busy nights |
+| **`tonight`** | `6:00 PM` – `11:59 PM` | `12:00 – 5:59 ምሽት` | Match reports, lineups, evening exclusives, pundit/player quotes, viral banter (`🐐`, `🔥`) | Highest-energy prime window; keep the tightest gap (`7–15m`) while prime stories exist |
 | **`off_hours`** | `12:00 AM` – Opening Hour | `6:00 ሌሊት` – Opening | Non-urgent items arriving after midnight | **`hold_for_window`** -> queue cleanly at next active opening slot |
 
 ---
 
 ## 5. Smooth Coherent Experience & Anti-Burst Rules
 
-1. **No Sudden Floods**: Even if 6 polished posts arrive together from source channels, do NOT dump all 6 at once unless 1–2 are genuine `breaking` dispatches and the rest are paced cleanly across lunch/afternoon/tonight slots!
+1. **No Sudden Floods — But Never Dead Air**: Publish exactly one post per gap. If 6 polished posts arrive together, drain them at the configured `15m` cadence (tightened to `~7–10m` while the queue is deep) instead of dumping them at once — but never leave the channel silent while eligible stories are queued. After a long silence, the top story must go out `post_now`.
 2. **Thread & Topic Variety**: If two queued stories cover the same club angle or tactical topic, separate them or promote a different topic in between so the channel feels curated by a thoughtful human football editor.
 3. **Reschedule / Re-pace Existing Queue When Needed**: If breaking news drops or an urgent Tier-1 report outranks a low-priority feature currently sitting at `#1`, reorder queue priorities coherently without losing active drafts.
 4. **7 Days a Week Consistency**: Monday through Sunday—always check the weekday (e.g., weekend matchdays vs midweek Champions League vs quiet international break days) and adjust spacing intelligently: tighter cadence on matchdays/deadline days, balanced spacing on quiet days.
+5. **Always-On 18-Hour Drive (`06:00–24:00 EAT`, every day)**: The channel is a fast news wire. The only acceptable reason to publish nothing is an empty eligible queue — never idleness, never waiting for a "better" slot while stories sit ready. Thin queue → stretch to `~30m`; deep queue → tighten to `~7–10m`; breaking → immediate.
 
 ---
 

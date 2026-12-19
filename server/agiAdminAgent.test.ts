@@ -251,6 +251,41 @@ test('planAgiDecisionsDeterministically holds all posts cleanly during overnight
   assert.ok((plan.decisions[0].scheduledForMs ?? 0) >= temporal.nextOpeningAtMs);
 });
 
+test('buildCandidatePool skips drafts already committed to a future slot but keeps overdue ones', () => {
+  const nowMs = 1_700_003_000_000;
+  const futureDraft = makeDraft({
+    id: 'future-slot',
+    status: 'scheduled',
+    scheduledFor: nowMs + 20 * 60_000,
+    sourcePostId: 'post-future',
+  });
+  const dueDraft = makeDraft({
+    id: 'overdue-slot',
+    status: 'scheduled',
+    scheduledFor: nowMs - 60_000,
+    sourcePostId: 'post-due',
+  });
+
+  const candidates = buildCandidatePool({
+    posts: [
+      makePost({
+        id: 'post-future',
+        originalText: 'Manchester United training update.',
+        amharicText: 'ማንቸስተር ዩናይትድ በካሪንግተን ልምምድ አድርጓል።',
+        postedAtMs: nowMs - 10 * 60_000,
+        editorialVerdict: 'approve_new',
+      }),
+    ],
+    drafts: [futureDraft, dueDraft],
+    nowMs,
+  });
+
+  const ids = candidates.map((c) => c.itemId);
+  assert.ok(!ids.includes('draft:future-slot'), 'future slot must not burn verification budget');
+  assert.ok(!ids.includes('post:post-future'), 'source post of a future slot is already covered');
+  assert.ok(ids.includes('draft:overdue-slot'), 'overdue drafts must stay actionable');
+});
+
 test('runAgiAutonomousDirector falls back deterministically when Gemini key pool is empty', async () => {
   const morningUtcMs = zonedWallClockToUtcMs(2026, 12, 11, 10, 0, 'Africa/Addis_Ababa');
   const emptyPool = new GeminiKeyPool([]);

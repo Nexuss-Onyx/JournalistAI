@@ -26,6 +26,11 @@ export interface LoadedCoherenceAuditorPrompts {
   skillGuide: string;
 }
 
+export interface LoadedTriagePrompts {
+  systemPrompt: string;
+  skillGuide: string;
+}
+
 export interface LoadedAgiAdminPrompts {
   systemPrompt: string;
   skillGuide: string;
@@ -72,10 +77,16 @@ const FALLBACK_PRE_AGI_VERDICT_SYSTEM =
 const FALLBACK_PRE_AGI_VERDICT_SKILL =
   'Compare summary, claims, uniqueMarkers, entities, reportedBy, postedAtIso, and full originalText of pointed-to original posts. Reject cross-channel duplicates and 3rd+ source echoes before AGI Director ever sees them; approve brand-new stories, 2nd-source confirmations (confirm_short / confirm_with_new_detail), and distinct coach quote continuations (link_continuation) if factually correct.';
 
+const FALLBACK_TRIAGE_SYSTEM =
+  'You are the Pre-Queue Triage Agent. Read a batch of raw football dispatches, never translate or reject them, and return ONLY JSON scoring each item with priority (0-1), redundancyScore (0-1), clusterId, similarItemIds, and a concrete reason. High redundancy is a warning for the next agent, never a rejection.';
+const FALLBACK_TRIAGE_SKILL =
+  'Cluster by atomic claim, not topic. Same claim in another language scores 0.90+. Same event with a distinct quote or new detail scores 0.35-0.64. Add 0.10 for HERE WE GO, official, Tier-1 journalists, direct quotes, or above-average views. Reasons must name exact anchors (names, fees, dates).';
+
 let cachedPrompts: LoadedEditorialPrompts | null = null;
 let cachedFinalJournalistPrompts: LoadedFinalJournalistPrompts | null = null;
 let cachedConsistencyVerdictPrompts: LoadedConsistencyVerdictPrompts | null = null;
 let cachedCoherenceAuditorPrompts: LoadedCoherenceAuditorPrompts | null = null;
+let cachedTriagePrompts: LoadedTriagePrompts | null = null;
 let cachedAgiAdminPrompts: LoadedAgiAdminPrompts | null = null;
 let cachedPreAgiVerdictPrompts: LoadedPreAgiVerdictPrompts | null = null;
 
@@ -497,4 +508,18 @@ export function createBoundedTranslationCache<T = string>(maxEntries = 500) {
       return store.size;
     },
   };
+}
+
+export function loadTriagePrompts(forceReload = false): LoadedTriagePrompts {
+  if (cachedTriagePrompts && !forceReload) {
+    return cachedTriagePrompts;
+  }
+
+  const systemPrompt =
+    resolvePromptFile('triage-system-prompt.md') || FALLBACK_TRIAGE_SYSTEM;
+  const skillGuide =
+    resolvePromptFile('triage-skill.md') || FALLBACK_TRIAGE_SKILL;
+
+  cachedTriagePrompts = { systemPrompt, skillGuide };
+  return cachedTriagePrompts;
 }

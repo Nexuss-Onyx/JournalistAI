@@ -12,7 +12,11 @@ import type {
   TelegramUserProfile,
 } from '../types.js';
 import { ensureAdminsHaveInvitationCodes } from './profileLogic.js';
-import { createDefaultPublisherConfig } from './publishingLogic.js';
+import {
+  createDefaultPublisherConfig,
+  DEFAULT_SCHEDULE_INSTRUCTION,
+  DEFAULT_WORKING_START_HOUR,
+} from './publishingLogic.js';
 import { sanitizeRawQueue } from './rawQueueLogic.js';
 
 export interface SharedWorkspaceState {
@@ -20,6 +24,8 @@ export interface SharedWorkspaceState {
   channels: TelegramChannel[];
   posts: NewsPost[];
   rawQueue?: QueuedRawPost[];
+  triagedQueue?: QueuedRawPost[];
+  lastTriageAt?: number;
   drafts: DraftPost[];
   publisherConfig: PublisherConfig;
   adminGroup: AdminGroupConfig;
@@ -44,6 +50,8 @@ export function createEmptyWorkspaceState(): SharedWorkspaceState {
     channels: [],
     posts: [],
     rawQueue: [],
+    triagedQueue: [],
+    lastTriageAt: 0,
     drafts: [],
     publisherConfig: createDefaultPublisherConfig(),
     adminGroup: { name: 'Admins Group', avatarUrl: null, pinnedMessage: null },
@@ -84,6 +92,49 @@ function mergeById<T extends { id: string }>(primary: T[], secondary: T[]): T[] 
     result.push(item);
   }
   return result;
+}
+
+/**
+ * Publication is monotonic: once a draft is sent, no stale instance may turn it
+ * back into a `scheduled` draft. This is what previously caused the same story
+ * to be re-polished and re-published several times per minute.
+ */
+function mergeDraftRecord(primary: DraftPost, secondary: DraftPost): DraftPost {
+  const primaryPublished = primary.status === 'published';
+  const secondaryPublished = secondary.status === 'published';
+  if (secondaryPublished && !primaryPublished) return { ...primary, ...secondary };
+  if (primaryPublished && !secondaryPublished) return { ...secondary, ...primary };
+
+  const winner =
+    (primary.updatedAt ?? 0) >= (secondary.updatedAt ?? 0) ? primary : secondary;
+  const loser = winner === primary ? secondary : primary;
+  return {
+    ...loser,
+    ...winner,
+    publishedAt: winner.publishedAt ?? loser.publishedAt ?? null,
+    telegramMessageId: winner.telegramMessageId ?? loser.telegramMessageId ?? null,
+  };
+}
+
+function mergeDraftsById(primary: DraftPost[], secondary: DraftPost[]): DraftPost[] {
+  const byId = new Map<string, DraftPost>();
+  const order: string[] = [];
+  for (const draft of primary) {
+    if (!draft || typeof draft.id !== 'string' || byId.has(draft.id)) continue;
+    byId.set(draft.id, draft);
+    order.push(draft.id);
+  }
+  for (const draft of secondary) {
+    if (!draft || typeof draft.id !== 'string') continue;
+    const existing = byId.get(draft.id);
+    if (existing) {
+      byId.set(draft.id, mergeDraftRecord(draft, existing));
+    } else {
+      byId.set(draft.id, draft);
+      order.push(draft.id);
+    }
+  }
+  return order.map((id) => byId.get(id)).filter((d): d is DraftPost => Boolean(d));
 }
 
 function preserveHigherChannelBaseline(
@@ -178,6 +229,8 @@ export function normalizeDraftDedupBody(text: string): string {
     .trim()
     .toLowerCase();
 }
+
+
 
 /**
  * Removes deleted drafts, redundancy-rejection cards, and duplicate drafts sharing
@@ -309,8 +362,8 @@ export function mergeWorkspaceStates(
 
   const rawNextDrafts = Array.isArray(incoming.drafts)
     ? preferIncoming
-      ? incoming.drafts
-      : mergeById(base.drafts, incoming.drafts)
+      ? mergeDraftsById(incoming.drafts, base.drafts)
+      : mergeDraftsById(base.drafts, incoming.drafts)
     : base.drafts;
   const nextDrafts = sanitizeDraftQueue(rawNextDrafts, {
     deletedDraftIds: nextDeletedDraftIds,
@@ -326,7 +379,17 @@ export function mergeWorkspaceStates(
     existingPostIds: nextPosts.map((p) => p.id),
   });
 
-  const nextPublisherConfig: PublisherConfig =
+  const rawNextTriagedQueue = Array.isArray(incoming.triagedQueue)
+    ? preferIncoming
+      ? incoming.triagedQueue
+      : mergeById(incoming.triagedQueue, base.triagedQueue ?? [])
+    : (base.triagedQueue ?? []);
+  const nextTriagedQueue = sanitizeRawQueue(rawNextTriagedQueue, {
+    deletedPostIds: nextDeletedPostIds,
+    existingPostIds: nextPosts.map((p) => p.id),
+  });
+
+  const mergedPublisherConfig: PublisherConfig =
     incoming.publisherConfig && typeof incoming.publisherConfig === 'object'
       ? {
           ...base.publisherConfig,
@@ -337,6 +400,27 @@ export function mergeWorkspaceStates(
           ) || null,
         }
       : base.publisherConfig;
+
+  // Upgrade the legacy 20-minute / 07:00 defaults in place. Without this, an
+  // instance that loaded state before a deploy can write the old cadence back
+  // and silently undo the fast-news configuration.
+  const legacyCadenceInstruction = /every\s+20\s*minute/i.test(
+    mergedPublisherConfig.scheduleInstruction || ''
+  );
+  const nextPublisherConfig: PublisherConfig = {
+    ...mergedPublisherConfig,
+    scheduleInstruction: legacyCadenceInstruction
+      ? DEFAULT_SCHEDULE_INSTRUCTION
+      : mergedPublisherConfig.scheduleInstruction,
+    defaultGapMinutes:
+      mergedPublisherConfig.defaultGapMinutes === 20
+        ? 15
+        : mergedPublisherConfig.defaultGapMinutes,
+    workingHoursStartHour:
+      mergedPublisherConfig.workingHoursStartHour === 7
+        ? DEFAULT_WORKING_START_HOUR
+        : mergedPublisherConfig.workingHoursStartHour,
+  };
 
   const nextAdminGroup =
     incoming.adminGroup &&
@@ -382,6 +466,11 @@ export function mergeWorkspaceStates(
     channels: nextChannels,
     posts: nextPosts.slice(0, 120),
     rawQueue: nextRawQueue,
+    triagedQueue: nextTriagedQueue,
+    lastTriageAt:
+      typeof incoming.lastTriageAt === 'number'
+        ? incoming.lastTriageAt
+        : (base.lastTriageAt ?? 0),
     drafts: nextDrafts,
     publisherConfig: nextPublisherConfig,
     adminGroup: nextAdminGroup,

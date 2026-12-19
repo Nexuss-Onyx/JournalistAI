@@ -2,10 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   enqueueRawPosts,
+  markQueueAttempt,
+  pickNextRawQueueItem,
   queuedRawPostToPulled,
   removePublishedPostFromFeed,
   removeQueuedRawPost,
   sanitizeRawQueue,
+  shouldTombstoneQueueItem,
+  MAX_PROCESS_ATTEMPTS,
+  MAX_RAW_QUEUE,
 } from './rawQueueLogic';
 import type { NewsPost, PulledTelegramPost, QueuedRawPost } from '../types';
 
@@ -139,4 +144,59 @@ test('removePublishedPostFromFeed removes processed posts posted to Telegram cha
   assert.ok(result.deletedPostIds.includes('older-id'));
   assert.ok(result.deletedPostIds.includes('post-1'));
   assert.ok(result.deletedPostIds.includes('post-3'));
+});
+
+test('sanitizeRawQueue resets a stale processing flag left by a crash', () => {
+  const stale = makePulled({ id: 'tg-a-9', messageId: 9, text: 'Stale item' });
+  const enqueued = enqueueRawPosts([], [stale], { now: 1000 });
+  const withProcessing = enqueued.queue.map((q) => ({ ...q, status: 'processing' as const }));
+  const clean = sanitizeRawQueue(withProcessing);
+  assert.equal(clean.length, 1);
+  assert.equal(clean[0].status, 'queued');
+});
+
+test('pickNextRawQueueItem skips paused and backed-off items so one failure cannot block the queue', () => {
+  const a = makePulled({ id: 'tg-a-1', messageId: 1, text: 'First unique raw message here' });
+  const b = makePulled({ id: 'tg-a-2', messageId: 2, text: 'Second unique raw message here' });
+  const enqueued = enqueueRawPosts([], [a, b], { now: 1000 });
+  const queued = enqueued.queue.map((q) =>
+    q.id === 'tg-a-1'
+      ? { ...q, status: 'paused' as const }
+      : { ...q, nextRetryAt: 5000 }
+  );
+
+  assert.equal(pickNextRawQueueItem(queued, 2000), null);
+  assert.equal(pickNextRawQueueItem(queued, 6000)?.id, 'tg-a-2');
+});
+
+test('markQueueAttempt applies exponential backoff and tombstones after max attempts', () => {
+  const enqueued = enqueueRawPosts([], [makePulled({ id: 'tg-a-3', messageId: 3 })], { now: 1000 });
+  let item = enqueued.queue[0];
+
+  item = markQueueAttempt(item, 10_000, 'timeout');
+  assert.equal(item.attempts, 1);
+  assert.equal(item.nextRetryAt, 10_000 + 60_000);
+  assert.equal(shouldTombstoneQueueItem(item), false);
+
+  for (let i = 1; i < MAX_PROCESS_ATTEMPTS; i += 1) {
+    item = markQueueAttempt(item, 100_000 + i * 1000, 'timeout');
+  }
+  assert.equal(item.attempts, MAX_PROCESS_ATTEMPTS);
+  assert.equal(shouldTombstoneQueueItem(item), true);
+  assert.ok(item.nextRetryAt! - item.lastAttemptAt! <= 30 * 60_000);
+});
+
+test('enqueueRawPosts deduplicates identical text from another channel and caps queue size', () => {
+  const story = 'Manchester United are targeting a new goalkeeper in January right now';
+  const duplicate = enqueueRawPosts([], [
+    makePulled({ id: 'tg-a-1', messageId: 1, text: story }),
+    makePulled({ id: 'tg-b-1', messageId: 2, channelHandle: '@b', text: story }),
+  ], { now: 1000 });
+  assert.equal(duplicate.addedCount, 1);
+
+  const flood = Array.from({ length: MAX_RAW_QUEUE + 25 }, (_, i) =>
+    makePulled({ id: `tg-flood-${i}`, messageId: 1000 + i, text: `Unique raw story number ${i} here` })
+  );
+  const capped = enqueueRawPosts([], flood, { now: 2000 });
+  assert.equal(capped.queue.length, MAX_RAW_QUEUE);
 });

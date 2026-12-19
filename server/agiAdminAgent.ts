@@ -21,12 +21,12 @@ import {
 } from '../src/utils/publishingLogic.js';
 import { normalizeDraftDedupBody } from '../src/utils/workspaceSync.js';
 import {
-  GEMINI_TEXT_MODEL,
   isThinkingUnsupportedError,
   type GeminiKeyPool,
   type GeminiPoolStatus,
 } from './geminiKeyPool.js';
 import { buildAgiAdminSystemInstruction } from './prompts.js';
+import { runStructuredStage } from './providerRouter.js';
 import {
   findFastDeterministicDuplicate,
   getCurrentWeekMemories,
@@ -526,6 +526,16 @@ export function buildCandidatePool(params: {
     if (bodyKey.length >= 24) draftBodyKeys.add(bodyKey);
 
     if (draft.status === 'published') continue;
+    // Already committed to a future slot: the scheduler will deliver it. Re-
+    // verifying it every cycle starves fresh posts from the small per-pass
+    // verification budget, so only surface it again once its slot is due.
+    if (
+      draft.status === 'scheduled' &&
+      typeof draft.scheduledFor === 'number' &&
+      draft.scheduledFor > params.nowMs
+    ) {
+      continue;
+    }
     const body = draft.amharicText.trim() || draft.sourceText.trim();
     if (!body) continue;
 
@@ -647,7 +657,7 @@ export function planAgiDecisionsDeterministically(params: {
   temporalAssessment: string;
 } {
   const { temporal } = params;
-  const gapMinutes = Math.max(20, Math.min(480, Math.round(params.defaultGapMinutes || 120)));
+  const gapMinutes = Math.max(3, Math.min(480, Math.round(params.defaultGapMinutes || 15)));
   const gapMs = gapMinutes * 60_000;
   const minBreakingGapMs = 10 * 60_000;
 
@@ -859,6 +869,160 @@ export function planAgiDecisionsDeterministically(params: {
     decisions: [...activeDecisions, ...rejected],
     situationAnalysis: `${AGI_ADMIN_TITLE} reviewed ${params.candidates.length} candidate(s) (${activeDecisions.length} active, ${rejected.length} suppressed) with ${params.autonomousPostEnabled ? 'Autonomous Live ON' : 'Safe Schedule Mode'}.`,
     temporalAssessment: `${temporal.formattedDateTime} · ${todayStatus}${minutesSinceLast !== null ? ` · Last sent ${minutesSinceLast}m ago` : ' · Channel ready for dispatch'}.`,
+  };
+}
+
+interface DirectorRawAiResult {
+  situationAnalysis?: string;
+  temporalAssessment?: string;
+  decisions?: Array<{
+    itemId?: string;
+    action?: string;
+    urgency?: string;
+    preferredDaypart?: string;
+    scheduledOffsetMinutes?: number;
+    queueOrder?: number;
+    reasoning?: string;
+  }>;
+}
+
+interface DirectorMergedResult {
+  situationAnalysis: string;
+  temporalAssessment: string;
+  decisions: AgiPlannedDecision[];
+}
+
+/**
+ * Shared validation/merge for AI director output — used by both the Gemini path
+ * and the NVIDIA path so neither can inject invalid actions or burst scheduling.
+ */
+function mergeDirectorAiResult(params: {
+  raw: DirectorRawAiResult;
+  deterministicPlan: DirectorMergedResult;
+  temporal: AgiTemporalContext;
+  nowMs: number;
+}): DirectorMergedResult {
+  const { raw: parsed, deterministicPlan, temporal, nowMs } = params;
+  const validActions = new Set<AgiDecisionAction>([
+    'post_now',
+    'schedule_slot',
+    'hold_for_window',
+    'skip_reject',
+  ]);
+  const validUrgencies = new Set<AgiUrgency>(['breaking', 'high', 'normal', 'low']);
+  const validDayparts = new Set<AgiDaypart>([
+    'now',
+    'morning',
+    'lunch',
+    'afternoon',
+    'tonight',
+    'next_opening',
+    'off_hours',
+  ]);
+
+  const aiById = new Map<string, NonNullable<DirectorRawAiResult['decisions']>[number]>();
+  for (const d of parsed.decisions ?? []) {
+    if (d && typeof d.itemId === 'string' && d.itemId.trim()) {
+      aiById.set(d.itemId.trim(), d);
+    }
+  }
+
+  let postNowUsed = false;
+  let lastScheduledSlotMs = nowMs;
+  const minSlotGapMs = 20 * 60_000;
+
+  const mergedDecisions: AgiPlannedDecision[] = [];
+  for (const det of deterministicPlan.decisions) {
+    if (det.action === 'skip_reject') {
+      mergedDecisions.push(det);
+      continue;
+    }
+
+    const aiPick = aiById.get(det.itemId);
+    if (!aiPick) {
+      mergedDecisions.push(det);
+      continue;
+    }
+
+    let action: AgiDecisionAction =
+      typeof aiPick.action === 'string' && validActions.has(aiPick.action as AgiDecisionAction)
+        ? (aiPick.action as AgiDecisionAction)
+        : det.action;
+
+    const urgency: AgiUrgency =
+      typeof aiPick.urgency === 'string' && validUrgencies.has(aiPick.urgency as AgiUrgency)
+        ? (aiPick.urgency as AgiUrgency)
+        : det.urgency;
+
+    const preferredDaypart: AgiDaypart =
+      typeof aiPick.preferredDaypart === 'string' &&
+      validDayparts.has(aiPick.preferredDaypart as AgiDaypart)
+        ? (aiPick.preferredDaypart as AgiDaypart)
+        : det.preferredDaypart;
+
+    if (action === 'post_now') {
+      if (!temporal.isWithinWorkingHours || postNowUsed) {
+        action = temporal.isWithinWorkingHours ? 'schedule_slot' : 'hold_for_window';
+      } else {
+        postNowUsed = true;
+      }
+    }
+
+    let scheduledForMs: number | null = null;
+    if (action === 'schedule_slot' || action === 'hold_for_window') {
+      const offsetMin =
+        typeof aiPick.scheduledOffsetMinutes === 'number' &&
+        Number.isFinite(aiPick.scheduledOffsetMinutes) &&
+        aiPick.scheduledOffsetMinutes >= 5
+          ? Math.min(48 * 60, Math.round(aiPick.scheduledOffsetMinutes))
+          : null;
+      const rawTargetMs =
+        offsetMin !== null
+          ? nowMs + offsetMin * 60_000
+          : (det.scheduledForMs ?? temporal.nextOpeningAtMs);
+      const clampedMs = clampIntoWorkingWindow(
+        Math.max(rawTargetMs, lastScheduledSlotMs + minSlotGapMs),
+        temporal
+      );
+      scheduledForMs = clampedMs;
+      lastScheduledSlotMs = clampedMs;
+    }
+
+    mergedDecisions.push({
+      itemId: det.itemId,
+      itemKind: det.itemKind,
+      action,
+      urgency,
+      preferredDaypart: action === 'post_now' ? 'now' : preferredDaypart,
+      scheduledForMs,
+      queueOrder:
+        action === 'schedule_slot' || action === 'hold_for_window'
+          ? typeof aiPick.queueOrder === 'number' && aiPick.queueOrder > 0
+            ? Math.floor(aiPick.queueOrder)
+            : det.queueOrder
+          : 0,
+      reasoning:
+        typeof aiPick.reasoning === 'string' && aiPick.reasoning.trim()
+          ? aiPick.reasoning.trim()
+          : det.reasoning,
+    });
+  }
+
+  const queuedSorted = mergedDecisions
+    .filter((d) => d.action === 'schedule_slot' || d.action === 'hold_for_window')
+    .sort((a, b) => (a.scheduledForMs ?? 0) - (b.scheduledForMs ?? 0));
+  queuedSorted.forEach((d, idx) => {
+    d.queueOrder = idx + 1;
+  });
+
+  return {
+    situationAnalysis:
+      (typeof parsed.situationAnalysis === 'string' && parsed.situationAnalysis.trim()) ||
+      deterministicPlan.situationAnalysis,
+    temporalAssessment:
+      (typeof parsed.temporalAssessment === 'string' && parsed.temporalAssessment.trim()) ||
+      deterministicPlan.temporalAssessment,
+    decisions: mergedDecisions,
   };
 }
 
@@ -1091,12 +1255,20 @@ export async function runAgiAutonomousDirector(params: {
     required: ['situationAnalysis', 'temporalAssessment', 'decisions'],
   };
 
-  const result = await params.pool.executeWithFallback(async (apiKey, _idx, reportUsage) => {
-    const ai = createAiClient(apiKey);
+  const result = await runStructuredStage<DirectorMergedResult, DirectorRawAiResult>({
+    stage: 'agi_director',
+    pool: params.pool,
+    systemInstruction,
+    contents: userPrompt,
+    thinkingLevel: 'HIGH',
+    normalize: (raw) =>
+      mergeDirectorAiResult({ raw, deterministicPlan, temporal, nowMs }),
+    geminiOperation: async (apiKey, _idx, reportUsage) => {
+      const ai = createAiClient(apiKey);
     let response;
     try {
       response = await ai.models.generateContent({
-        model: GEMINI_TEXT_MODEL,
+        model: params.pool.getModel(),
         contents: userPrompt,
         config: {
           systemInstruction,
@@ -1110,7 +1282,7 @@ export async function runAgiAutonomousDirector(params: {
         throw err;
       }
       response = await ai.models.generateContent({
-        model: GEMINI_TEXT_MODEL,
+        model: params.pool.getModel(),
         contents: userPrompt,
         config: {
           systemInstruction,
@@ -1122,143 +1294,9 @@ export async function runAgiAutonomousDirector(params: {
 
     reportUsage({ tokens: response.usageMetadata?.totalTokenCount ?? 0 });
 
-    const parsed = JSON.parse((response.text ?? '{}').trim()) as {
-      situationAnalysis?: string;
-      temporalAssessment?: string;
-      decisions?: Array<{
-        itemId?: string;
-        action?: string;
-        urgency?: string;
-        preferredDaypart?: string;
-        scheduledOffsetMinutes?: number;
-        queueOrder?: number;
-        reasoning?: string;
-      }>;
-    };
-
-    const validActions = new Set<AgiDecisionAction>([
-      'post_now',
-      'schedule_slot',
-      'hold_for_window',
-      'skip_reject',
-    ]);
-    const validUrgencies = new Set<AgiUrgency>(['breaking', 'high', 'normal', 'low']);
-    const validDayparts = new Set<AgiDaypart>([
-      'now',
-      'morning',
-      'lunch',
-      'afternoon',
-      'tonight',
-      'next_opening',
-      'off_hours',
-    ]);
-
-    const aiById = new Map<string, NonNullable<typeof parsed.decisions>[number]>();
-    for (const d of parsed.decisions ?? []) {
-      if (d && typeof d.itemId === 'string' && d.itemId.trim()) {
-        aiById.set(d.itemId.trim(), d);
-      }
-    }
-
-    let postNowUsed = false;
-    let lastScheduledSlotMs = nowMs;
-    const minSlotGapMs = 20 * 60_000;
-
-    const mergedDecisions: AgiPlannedDecision[] = [];
-    for (const det of deterministicPlan.decisions) {
-      if (det.action === 'skip_reject') {
-        mergedDecisions.push(det);
-        continue;
-      }
-
-      const aiPick = aiById.get(det.itemId);
-      if (!aiPick) {
-        mergedDecisions.push(det);
-        continue;
-      }
-
-      let action: AgiDecisionAction =
-        typeof aiPick.action === 'string' && validActions.has(aiPick.action as AgiDecisionAction)
-          ? (aiPick.action as AgiDecisionAction)
-          : det.action;
-
-      const urgency: AgiUrgency =
-        typeof aiPick.urgency === 'string' && validUrgencies.has(aiPick.urgency as AgiUrgency)
-          ? (aiPick.urgency as AgiUrgency)
-          : det.urgency;
-
-      const preferredDaypart: AgiDaypart =
-        typeof aiPick.preferredDaypart === 'string' &&
-        validDayparts.has(aiPick.preferredDaypart as AgiDaypart)
-          ? (aiPick.preferredDaypart as AgiDaypart)
-          : det.preferredDaypart;
-
-      // Enforce working hours & anti-burst invariants cleanly
-      if (action === 'post_now') {
-        if (!temporal.isWithinWorkingHours || postNowUsed) {
-          action = temporal.isWithinWorkingHours ? 'schedule_slot' : 'hold_for_window';
-        } else {
-          postNowUsed = true;
-        }
-      }
-
-      let scheduledForMs: number | null = null;
-      if (action === 'schedule_slot' || action === 'hold_for_window') {
-        const offsetMin =
-          typeof aiPick.scheduledOffsetMinutes === 'number' &&
-          Number.isFinite(aiPick.scheduledOffsetMinutes) &&
-          aiPick.scheduledOffsetMinutes >= 5
-            ? Math.min(48 * 60, Math.round(aiPick.scheduledOffsetMinutes))
-            : null;
-        const rawTargetMs =
-          offsetMin !== null
-            ? nowMs + offsetMin * 60_000
-            : (det.scheduledForMs ?? temporal.nextOpeningAtMs);
-        const clampedMs = clampIntoWorkingWindow(
-          Math.max(rawTargetMs, lastScheduledSlotMs + minSlotGapMs),
-          temporal
-        );
-        scheduledForMs = clampedMs;
-        lastScheduledSlotMs = clampedMs;
-      }
-
-      mergedDecisions.push({
-        itemId: det.itemId,
-        itemKind: det.itemKind,
-        action,
-        urgency,
-        preferredDaypart: action === 'post_now' ? 'now' : preferredDaypart,
-        scheduledForMs,
-        queueOrder:
-          action === 'schedule_slot' || action === 'hold_for_window'
-            ? typeof aiPick.queueOrder === 'number' && aiPick.queueOrder > 0
-              ? Math.floor(aiPick.queueOrder)
-              : det.queueOrder
-            : 0,
-        reasoning:
-          typeof aiPick.reasoning === 'string' && aiPick.reasoning.trim()
-            ? aiPick.reasoning.trim()
-            : det.reasoning,
-      });
-    }
-
-    // Ensure sequential 1..N queueOrder for scheduled/held decisions sorted chronologically
-    const queuedSorted = mergedDecisions
-      .filter((d) => d.action === 'schedule_slot' || d.action === 'hold_for_window')
-      .sort((a, b) => (a.scheduledForMs ?? 0) - (b.scheduledForMs ?? 0));
-    queuedSorted.forEach((d, idx) => {
-      d.queueOrder = idx + 1;
-    });
-
-    return {
-      situationAnalysis:
-        (typeof parsed.situationAnalysis === 'string' && parsed.situationAnalysis.trim()) ||
-        deterministicPlan.situationAnalysis,
-      temporalAssessment:
-        (typeof parsed.temporalAssessment === 'string' && parsed.temporalAssessment.trim()) ||
-        deterministicPlan.temporalAssessment,
-      decisions: mergedDecisions,
-    };
+    const parsed = JSON.parse((response.text ?? '{}').trim()) as DirectorRawAiResult;
+    return mergeDirectorAiResult({ raw: parsed, deterministicPlan, temporal, nowMs });
+    },
   });
 
   if (!result.ok || !result.value) {

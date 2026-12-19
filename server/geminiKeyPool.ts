@@ -1,4 +1,18 @@
 export const GEMINI_TEXT_MODEL = 'gemini-3.5-flash-lite' as const;
+export const GEMINI_FALLBACK_MODEL = 'gemini-3.1-flash-lite' as const;
+
+/** Primary model first, overflow model second. Free-tier RPD is per model, so two models double capacity. */
+export function resolveGeminiModels(): string[] {
+  const raw = process.env.GEMINI_MODELS;
+  if (typeof raw === 'string' && raw.trim()) {
+    const list = raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (list.length > 0) return list;
+  }
+  return [GEMINI_TEXT_MODEL, GEMINI_FALLBACK_MODEL];
+}
 
 export const GEMINI_MODEL_LIMITS = {
   model: GEMINI_TEXT_MODEL,
@@ -11,6 +25,8 @@ export type GeminiPauseReason = 'manual' | 'rate_limit';
 
 export interface GeminiPoolStatus {
   model: string;
+  modelIndex?: number;
+  lastUsedKeyIndex?: number;
   configured: boolean;
   paused: boolean;
   pauseReason: GeminiPauseReason | null;
@@ -58,6 +74,47 @@ export function parseGeminiApiKeys(rawValue: string | undefined | null): string[
   }
 
   return keys;
+}
+
+/**
+ * Upper bound for a single Gemini API operation (one generateContent call).
+ * Override with GEMINI_OPERATION_TIMEOUT_MS (ms) for tests.
+ */
+function getGeminiOperationTimeoutMs(): number {
+  const raw = process.env.GEMINI_OPERATION_TIMEOUT_MS;
+  if (typeof raw === 'string' && raw.trim()) {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return 60_000;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        reject(new Error(`${label} timed out after ${ms}ms`));
+      }
+    }, ms);
+    promise.then(
+      (value) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        }
+      },
+      (err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(err);
+        }
+      }
+    );
+  });
 }
 
 export function classifyGeminiError(err: unknown): GeminiErrorClassification {
@@ -144,6 +201,8 @@ export interface ExecuteWithFallbackResult<T> {
 }
 
 export interface GeminiKeyPoolOptions {
+  /** Models in fallback order. Defaults to GEMINI_MODELS env or primary + overflow. */
+  models?: string[];
   rateLimitCooldownMs?: number;
   authErrorCooldownMs?: number;
   allFailedShortCircuitMs?: number;
@@ -156,6 +215,10 @@ export interface GeminiKeyPoolOptions {
 
 export class GeminiKeyPool {
   private keys: string[] = [];
+  private readonly models: string[];
+  private modelIndex = 0;
+  /** Rotation cursor: the next request must never reuse the previously successful key. */
+  private lastUsedKeyIndex = -1;
   private cooldownUntilByKey = new Map<string, number>();
   private requestTimestampsByKey = new Map<string, number[]>();
   private tokenWindowByKey = new Map<string, Array<{ ts: number; tokens: number }>>();
@@ -167,6 +230,7 @@ export class GeminiKeyPool {
   private pauseMessage: string | null = null;
 
   private allKeysFailed = false;
+  private consecutiveAllFailures = 0;
   private lastErrorCode: number | null = null;
   private lastFailureMessage: string | null = null;
   private failedAt: number | null = null;
@@ -183,6 +247,10 @@ export class GeminiKeyPool {
   private readonly nowFn: () => number;
 
   constructor(initialKeys: string[] = [], options: GeminiKeyPoolOptions = {}) {
+    this.models =
+      Array.isArray(options.models) && options.models.length > 0
+        ? options.models
+        : resolveGeminiModels();
     this.rateLimitCooldownMs = options.rateLimitCooldownMs ?? 60_000;
     this.authErrorCooldownMs = options.authErrorCooldownMs ?? 5 * 60_000;
     this.allFailedShortCircuitMs = options.allFailedShortCircuitMs ?? 10_000;
@@ -196,6 +264,34 @@ export class GeminiKeyPool {
 
   private getUtcDayKey(now: number): string {
     return new Date(now).toISOString().slice(0, 10);
+  }
+
+  /** Model used by the next request. Agents must pass this to generateContent. */
+  getModel(): string {
+    return this.models[this.modelIndex] ?? GEMINI_TEXT_MODEL;
+  }
+
+  /** Daily counters are per (model, key) because free-tier RPD is per model. */
+  private dailyMapKey(key: string): string {
+    return `${this.getModel()}::${key}`;
+  }
+
+  /** Moves to the overflow model. Returns false when every model is exhausted. */
+  private switchToNextModel(): boolean {
+    if (this.modelIndex + 1 >= this.models.length) return false;
+    this.modelIndex += 1;
+    // Cooldowns and failure state belonged to the previous model's quota bucket.
+    this.cooldownUntilByKey.clear();
+    this.allKeysFailed = false;
+    this.lastErrorCode = null;
+    this.lastFailureMessage = null;
+    this.failedAt = null;
+    this.lastProbeAt = null;
+    this.paused = false;
+    this.pauseReason = null;
+    this.pausedAt = null;
+    this.pauseMessage = null;
+    return true;
   }
 
   private pruneRpmWindow(key: string, now: number): number[] {
@@ -251,7 +347,7 @@ export class GeminiKeyPool {
 
   private getKeyDailyCount(key: string, now: number): number {
     const dayKey = this.getUtcDayKey(now);
-    const entry = this.dailyCountByKey.get(key);
+    const entry = this.dailyCountByKey.get(this.dailyMapKey(key));
     if (!entry || entry.dayKey !== dayKey) {
       return 0;
     }
@@ -269,11 +365,14 @@ export class GeminiKeyPool {
     this.requestTimestampsByKey.set(key, pruned);
 
     const dayKey = this.getUtcDayKey(now);
-    const prev = this.dailyCountByKey.get(key);
+    const prev = this.dailyCountByKey.get(this.dailyMapKey(key));
     if (!prev || prev.dayKey !== dayKey) {
-      this.dailyCountByKey.set(key, { dayKey, count: units });
+      this.dailyCountByKey.set(this.dailyMapKey(key), { dayKey, count: units });
     } else {
-      this.dailyCountByKey.set(key, { dayKey, count: prev.count + units });
+      this.dailyCountByKey.set(this.dailyMapKey(key), {
+        dayKey,
+        count: prev.count + units,
+      });
     }
   }
 
@@ -313,6 +412,17 @@ export class GeminiKeyPool {
   }
 
   isPaused(): boolean {
+    // A rate-limit pause is a circuit breaker, not a manual stop: probe again
+    // after a short cool-down instead of staying dead until someone resumes it.
+    if (
+      this.paused &&
+      this.pauseReason === 'rate_limit' &&
+      this.pausedAt !== null &&
+      !/daily limit/i.test(this.pauseMessage ?? '') &&
+      this.nowFn() - this.pausedAt >= 60_000
+    ) {
+      this.resumeOperations();
+    }
     return this.paused;
   }
 
@@ -375,7 +485,9 @@ export class GeminiKeyPool {
       : this.lastFailureMessage;
 
     return {
-      model: GEMINI_TEXT_MODEL,
+      model: this.getModel(),
+      modelIndex: this.modelIndex,
+      lastUsedKeyIndex: this.lastUsedKeyIndex,
       configured: totalKeys > 0,
       paused: this.paused,
       pauseReason: this.pauseReason,
@@ -473,8 +585,19 @@ export class GeminiKeyPool {
         ready.push({ key, index, rpmUsed, tpmUsed });
       });
 
-      // Prefer keys with lowest recent RPM/TPM usage to balance load across keys evenly
-      ready.sort((a, b) => a.rpmUsed - b.rpmUsed || a.tpmUsed - b.tpmUsed || a.index - b.index);
+      // Strict round-robin: start immediately after the last successfully used key.
+      // A 6-call post therefore spreads over 6 different keys when 8 are available.
+      // RPM/TPM usage only breaks ties for the same rotation slot.
+      const total = this.keys.length;
+      const rotationRank = (index: number) =>
+        total <= 1 ? 0 : (index - this.lastUsedKeyIndex - 1 + total) % total;
+      ready.sort(
+        (a, b) =>
+          rotationRank(a.index) - rotationRank(b.index) ||
+          a.rpmUsed - b.rpmUsed ||
+          a.tpmUsed - b.tpmUsed ||
+          a.index - b.index
+      );
       rpmFull.sort((a, b) => a.waitMs - b.waitMs || a.index - b.index);
       cooling.sort((a, b) => a.until - b.until || a.index - b.index);
 
@@ -495,9 +618,13 @@ export class GeminiKeyPool {
     const { ready, rpmFull, cooling, dailyExhausted } = partition;
 
     if (dailyExhausted.length === this.keys.length) {
+      // Primary model's daily bucket is spent — roll to the overflow model before pausing.
+      if (this.switchToNextModel()) {
+        return this.executeWithFallback(operation, options);
+      }
       const rpdMsg = `All ${this.keys.length} Gemini ${
         this.keys.length === 1 ? 'key reached' : 'keys reached'
-      } the daily limit (${this.rpdLimit} RPD) for ${GEMINI_TEXT_MODEL}. Operations are paused until tomorrow UTC or new keys are added.`;
+      } the daily limit (${this.rpdLimit} RPD) for ${this.getModel()}. Operations are paused until tomorrow UTC or new keys are added.`;
       this.allKeysFailed = true;
       this.lastErrorCode = 429;
       this.lastFailureMessage = rpdMsg;
@@ -522,7 +649,7 @@ export class GeminiKeyPool {
       return {
         ok: false,
         rateLimited: true,
-        error: `${limitLabel} reached for ${GEMINI_TEXT_MODEL}; pacing requests cleanly (${waitSeconds}s).`,
+        error: `${limitLabel} reached for ${this.getModel()}; pacing requests cleanly (${waitSeconds}s).`,
         statusCode: 429,
         status: this.getStatus(),
       };
@@ -558,7 +685,7 @@ export class GeminiKeyPool {
         rateLimited: true,
         error:
           this.lastFailureMessage ||
-          `No eligible Gemini API keys available within ${GEMINI_TEXT_MODEL} RPM/RPD limits.`,
+          `No eligible Gemini API keys available within ${this.getModel()} RPM/RPD limits.`,
         statusCode: 429,
         status: this.getStatus(),
       };
@@ -595,9 +722,15 @@ export class GeminiKeyPool {
         };
 
         try {
-          const value = await operation(candidate.key, candidate.index, reportUsage);
+          const value = await withTimeout(
+            operation(candidate.key, candidate.index, reportUsage),
+            getGeminiOperationTimeoutMs(),
+            'Gemini operation'
+          );
+          this.lastUsedKeyIndex = candidate.index;
           this.cooldownUntilByKey.delete(candidate.key);
           this.allKeysFailed = false;
+          this.consecutiveAllFailures = 0;
           this.lastErrorCode = null;
           this.lastFailureMessage = null;
           this.failedAt = null;
@@ -655,28 +788,36 @@ export class GeminiKeyPool {
       return {
         ok: false,
         rateLimited: true,
-        error: `RPM limit (${this.rpmLimit} req/min per key) reached for ${GEMINI_TEXT_MODEL}.`,
+        error: `RPM limit (${this.rpmLimit} req/min per key) reached for ${this.getModel()}.`,
         statusCode: 429,
         status: this.getStatus(),
       };
     }
 
+    // Every key on this model is rate-limited — roll to the overflow model before pausing.
+    if (sawRateLimit && !anyHealthyReady && this.switchToNextModel()) {
+      return this.executeWithFallback(operation, options);
+    }
+
     const finalStatusCode = sawRateLimit ? 429 : (lastClassification?.statusCode ?? 502);
     const summaryMessage = sawRateLimit
       ? total === 1
-        ? `Gemini API key reached rate limit (429) on ${GEMINI_TEXT_MODEL}. Operations are paused until resumed.`
-        : `All ${total} Gemini API keys reached rate limit (429) or failed on ${GEMINI_TEXT_MODEL}. Operations are paused until resumed.`
+        ? `Gemini API key reached rate limit (429) on ${this.getModel()}. Operations are paused until resumed.`
+        : `All ${total} Gemini API keys reached rate limit (429) or failed on ${this.getModel()}. Operations are paused until resumed.`
       : total === 1
         ? `Gemini API key failed${lastClassification?.message ? `: ${lastClassification.message}` : '.'}`
         : `All ${total} Gemini API keys failed${lastClassification?.message ? `: ${lastClassification.message}` : '.'}`;
 
     this.allKeysFailed = true;
+    this.consecutiveAllFailures += 1;
     this.lastErrorCode = finalStatusCode;
     this.lastFailureMessage = summaryMessage;
     this.failedAt = this.nowFn();
     this.lastProbeAt = this.failedAt;
 
-    if (sawRateLimit && !anyHealthyReady) {
+    // A single burst of 429s (e.g. "model experiencing high demand") must not
+    // freeze the whole pipeline. Pause only after repeated all-key failures.
+    if (sawRateLimit && !anyHealthyReady && this.consecutiveAllFailures >= 3) {
       this.paused = true;
       this.pauseReason = 'rate_limit';
       this.pausedAt = this.failedAt;

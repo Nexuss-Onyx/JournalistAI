@@ -98,6 +98,30 @@ export interface QueuedRawPost {
   queuedAt: number;
   status?: 'queued' | 'processing' | 'paused';
   lastError?: string | null;
+  attempts?: number;
+  lastAttemptAt?: number | null;
+  nextRetryAt?: number | null;
+  priority?: number;
+  redundancyScore?: number;
+  redundancyClusterId?: string;
+  similarItemIds?: string[];
+  triageReason?: string;
+  triagedAt?: number;
+  batchVerdict?: string;
+  batchPolisherMode?: string;
+  batchPolisherDirective?: string;
+  batchStoryKey?: string;
+  batchStoryThreadId?: string;
+  batchConfirmationStage?: number;
+}
+
+export interface TriageAssessment {
+  itemId: string;
+  priority: number;
+  redundancyScore: number;
+  clusterId: string;
+  similarItemIds: string[];
+  reason: string;
 }
 
 export interface GeminiWarningStatus {

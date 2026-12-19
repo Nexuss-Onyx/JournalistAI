@@ -1,6 +1,5 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
-  GEMINI_TEXT_MODEL,
   isThinkingUnsupportedError,
   type GeminiKeyPool,
   type GeminiPoolStatus,
@@ -208,7 +207,7 @@ export async function runFinalJournalistAgent(params: {
     let response;
     try {
       response = await ai.models.generateContent({
-        model: GEMINI_TEXT_MODEL,
+        model: params.pool.getModel(),
         contents: userPrompt,
         config: {
           systemInstruction,
@@ -222,7 +221,7 @@ export async function runFinalJournalistAgent(params: {
         throw err;
       }
       response = await ai.models.generateContent({
-        model: GEMINI_TEXT_MODEL,
+        model: params.pool.getModel(),
         contents: userPrompt,
         config: {
           systemInstruction,

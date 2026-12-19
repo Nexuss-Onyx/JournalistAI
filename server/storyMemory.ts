@@ -392,8 +392,42 @@ export function getCurrentWeekMemories(
     if (!norm) continue;
     if (norm.createdAt < cutoff) continue;
     const prev = deduped.get(norm.id);
-    if (!prev || norm.createdAt >= prev.createdAt) {
+    if (!prev) {
       deduped.set(norm.id, norm);
+      continue;
+    }
+
+    const newer = norm.createdAt >= prev.createdAt ? norm : prev;
+    // Publication is monotonic: a memory that was sent to the channel can never
+    // revert to "unpublished" because a stale instance loaded an older copy.
+    const published = prev.publishedToChannel === true || norm.publishedToChannel === true;
+    if (published && newer.publishedToChannel !== true) {
+      const refSource =
+        newer.originalPostRef ?? prev.originalPostRef ?? norm.originalPostRef ?? undefined;
+      deduped.set(norm.id, {
+        ...newer,
+        publishedToChannel: true,
+        originalPostRef: buildOriginalPostPointer({
+          postId: refSource?.postId || newer.postId || newer.id,
+          channelHandle: refSource?.channelHandle || newer.channelHandle,
+          channelName: refSource?.channelName || newer.channelName,
+          messageId: refSource?.messageId,
+          postedAtMs: refSource?.postedAtMs ?? newer.postedAtMs ?? newer.createdAt,
+          processedAtMs: refSource?.processedAtMs,
+          publishedAtMs:
+            prev.originalPostRef?.publishedAtMs ??
+            norm.originalPostRef?.publishedAtMs ??
+            newer.originalPostRef?.publishedAtMs ??
+            null,
+          publishedTelegramMessageId:
+            prev.originalPostRef?.publishedTelegramMessageId ??
+            norm.originalPostRef?.publishedTelegramMessageId ??
+            newer.originalPostRef?.publishedTelegramMessageId ??
+            null,
+        }),
+      });
+    } else {
+      deduped.set(norm.id, newer);
     }
   }
 
@@ -619,7 +653,7 @@ export function findFastDeterministicDuplicate(params: {
 
     if (origTokens.length >= 10) {
       const memOrigTokens = tokenizeForSearch(mem.originalText);
-      if (memOrigTokens.length >= 10 && computeTokenJaccard(origTokens, memOrigTokens) >= 0.88) {
+      if (memOrigTokens.length >= 10 && computeTokenJaccard(origTokens, memOrigTokens) >= 0.65) {
         return {
           matchedMemory: mem,
           reason: crossChannel
@@ -631,7 +665,10 @@ export function findFastDeterministicDuplicate(params: {
 
     if (amhTokens.length >= 10) {
       const memAmhTokens = tokenizeForSearch(mem.amharicText);
-      if (memAmhTokens.length >= 10 && computeTokenJaccard(amhTokens, memAmhTokens) >= 0.88) {
+      // Amharic retellings of one story measured 0.65–0.75 Jaccard across real
+      // channel variants, while unrelated stories stay below 0.10. The old 0.88
+      // threshold meant reworded duplicates were never detected.
+      if (memAmhTokens.length >= 10 && computeTokenJaccard(amhTokens, memAmhTokens) >= 0.55) {
         return {
           matchedMemory: mem,
           reason: crossChannel

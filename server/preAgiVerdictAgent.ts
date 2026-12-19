@@ -1,15 +1,16 @@
+import crypto from 'node:crypto';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { DraftPost, NewsPost } from '../src/types.js';
 import { normalizeDraftDedupBody } from '../src/utils/workspaceSync.js';
 import type { AgiCandidateItem } from './agiAdminAgent.js';
 import type { PolisherMode } from './consistencyAgent.js';
 import {
-  GEMINI_TEXT_MODEL,
   isThinkingUnsupportedError,
   type GeminiKeyPool,
   type GeminiPoolStatus,
 } from './geminiKeyPool.js';
 import { buildPreAgiVerdictSystemInstruction } from './prompts.js';
+import { runStructuredStage } from './providerRouter.js';
 import {
   buildOriginalPostPointer,
   findFastDeterministicDuplicate,
@@ -400,46 +401,64 @@ export async function enrichCandidateHiddenMemory(params: {
     ],
   };
 
-  const result = await params.pool.executeWithFallback(async (apiKey, _idx, reportUsage) => {
-    const ai = createAiClient(apiKey);
-    let response;
-    try {
-      response = await ai.models.generateContent({
-        model: GEMINI_TEXT_MODEL,
-        contents: prompt,
-        config: {
-          systemInstruction:
-            'You are a precision football memory indexer and factual correctness auditor. Produce uniquely expressible English summaries with concrete markers and verify Amharic fidelity against the original post.',
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-          responseMimeType: 'application/json',
-          responseSchema: schema,
-        },
-      });
-    } catch (err) {
-      if (!isThinkingUnsupportedError(err)) throw err;
-      response = await ai.models.generateContent({
-        model: GEMINI_TEXT_MODEL,
-        contents: prompt,
-        config: {
-          systemInstruction:
-            'You are a precision football memory indexer and factual correctness auditor. Produce uniquely expressible English summaries with concrete markers and verify Amharic fidelity against the original post.',
-          responseMimeType: 'application/json',
-          responseSchema: schema,
-        },
-      });
-    }
-    reportUsage({ tokens: response.usageMetadata?.totalTokenCount ?? 0 });
-    return JSON.parse((response.text ?? '{}').trim()) as {
-      summary?: string;
-      entities?: string[];
-      claims?: string[];
-      uniqueMarkers?: string[];
-      reportedBy?: string[];
-      sourceKind?: string;
-      storyKey?: string;
-      correctnessPassed?: boolean;
-      correctnessIssue?: string;
-    };
+  const result = await runStructuredStage<{
+    summary?: string;
+    entities?: string[];
+    claims?: string[];
+    uniqueMarkers?: string[];
+    reportedBy?: string[];
+    sourceKind?: string;
+    storyKey?: string;
+    correctnessPassed?: boolean;
+    correctnessIssue?: string;
+  }>({
+    stage: 'pre_agi_enrich',
+    pool: params.pool,
+    systemInstruction:
+      'You are a precision football memory indexer and factual correctness auditor. Produce uniquely expressible English summaries with concrete markers and verify Amharic fidelity against the original post.',
+    contents: prompt,
+    thinkingLevel: 'LOW',
+    geminiOperation: async (apiKey, _idx, reportUsage) => {
+      const ai = createAiClient(apiKey);
+      let response;
+      try {
+        response = await ai.models.generateContent({
+          model: params.pool.getModel(),
+          contents: prompt,
+          config: {
+            systemInstruction:
+              'You are a precision football memory indexer and factual correctness auditor. Produce uniquely expressible English summaries with concrete markers and verify Amharic fidelity against the original post.',
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: schema,
+          },
+        });
+      } catch (err) {
+        if (!isThinkingUnsupportedError(err)) throw err;
+        response = await ai.models.generateContent({
+          model: params.pool.getModel(),
+          contents: prompt,
+          config: {
+            systemInstruction:
+              'You are a precision football memory indexer and factual correctness auditor. Produce uniquely expressible English summaries with concrete markers and verify Amharic fidelity against the original post.',
+            responseMimeType: 'application/json',
+            responseSchema: schema,
+          },
+        });
+      }
+      reportUsage({ tokens: response.usageMetadata?.totalTokenCount ?? 0 });
+      return JSON.parse((response.text ?? '{}').trim()) as {
+        summary?: string;
+        entities?: string[];
+        claims?: string[];
+        uniqueMarkers?: string[];
+        reportedBy?: string[];
+        sourceKind?: string;
+        storyKey?: string;
+        correctnessPassed?: boolean;
+        correctnessIssue?: string;
+      };
+    },
   });
 
   if (!result.ok || !result.value) {
@@ -945,44 +964,61 @@ export async function runPreAgiCandidateVerification(params: {
     ],
   };
 
-  const aiResult = await params.pool.executeWithFallback(async (apiKey, _idx, reportUsage) => {
-    const ai = createAiClient(apiKey);
-    let response;
-    try {
-      response = await ai.models.generateContent({
-        model: GEMINI_TEXT_MODEL,
-        contents: userPrompt,
-        config: {
-          systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
-          responseMimeType: 'application/json',
-          responseSchema,
-        },
-      });
-    } catch (err) {
-      if (!isThinkingUnsupportedError(err)) throw err;
-      response = await ai.models.generateContent({
-        model: GEMINI_TEXT_MODEL,
-        contents: userPrompt,
-        config: {
-          systemInstruction,
-          responseMimeType: 'application/json',
-          responseSchema,
-        },
-      });
-    }
-    reportUsage({ tokens: response.usageMetadata?.totalTokenCount ?? 0 });
-    return JSON.parse((response.text ?? '{}').trim()) as {
-      verdict?: string;
-      correctnessPassed?: boolean;
-      correctnessIssue?: string;
-      matchedMemoryIds?: unknown;
-      targetStoryThreadId?: string;
-      isOfficialMilestone?: boolean;
-      detectedReportedBy?: unknown;
-      polisherDirective?: string;
-      reason?: string;
-    };
+  const aiResult = await runStructuredStage<{
+    verdict?: string;
+    correctnessPassed?: boolean;
+    correctnessIssue?: string;
+    matchedMemoryIds?: unknown;
+    targetStoryThreadId?: string;
+    isOfficialMilestone?: boolean;
+    detectedReportedBy?: unknown;
+    polisherDirective?: string;
+    reason?: string;
+  }>({
+    stage: 'pre_agi_verdict',
+    pool: params.pool,
+    systemInstruction,
+    contents: userPrompt,
+    thinkingLevel: 'HIGH',
+    geminiOperation: async (apiKey, _idx, reportUsage) => {
+      const ai = createAiClient(apiKey);
+      let response;
+      try {
+        response = await ai.models.generateContent({
+          model: params.pool.getModel(),
+          contents: userPrompt,
+          config: {
+            systemInstruction,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
+            responseMimeType: 'application/json',
+            responseSchema,
+          },
+        });
+      } catch (err) {
+        if (!isThinkingUnsupportedError(err)) throw err;
+        response = await ai.models.generateContent({
+          model: params.pool.getModel(),
+          contents: userPrompt,
+          config: {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema,
+          },
+        });
+      }
+      reportUsage({ tokens: response.usageMetadata?.totalTokenCount ?? 0 });
+      return JSON.parse((response.text ?? '{}').trim()) as {
+        verdict?: string;
+        correctnessPassed?: boolean;
+        correctnessIssue?: string;
+        matchedMemoryIds?: unknown;
+        targetStoryThreadId?: string;
+        isOfficialMilestone?: boolean;
+        detectedReportedBy?: unknown;
+        polisherDirective?: string;
+        reason?: string;
+      };
+    },
   });
 
   if (!aiResult.ok || !aiResult.value) {
@@ -1089,6 +1125,46 @@ export async function runPreAgiCandidateVerification(params: {
  * schedules or publishes them, while every approved post is indexed in hidden memory with a
  * uniquely expressible summary, structured metadata, timestamp, and pointer to the original post.
  */
+const PRE_AGI_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+const MAX_PRE_AGI_CACHE = 400;
+
+interface CachedPreAgiVerification {
+  hash: string;
+  at: number;
+  verification: PreAgiCandidateVerification;
+}
+
+/**
+ * Verified results are reused while the candidate text, the current-week memory
+ * set and the published-draft set are unchanged. This is what stops the 30s
+ * autonomous tick from re-running enrich + verdict on the same stale queue item.
+ */
+const preAgiVerificationCache = new Map<string, CachedPreAgiVerification>();
+
+function buildPreAgiCacheHash(
+  candidate: AgiCandidateItem,
+  memories: StoryMemoryRecord[],
+  publishedDrafts: DraftPost[]
+): string {
+  const memorySignature = memories
+    .map((m) => `${m.id}:${m.storyThreadId}:${m.confirmationCount ?? 0}`)
+    .join('|');
+  const draftSignature = publishedDrafts.map((d) => d.id).join('|');
+  return crypto
+    .createHash('sha256')
+    .update(
+      JSON.stringify([
+        candidate.itemId,
+        candidate.amharicText,
+        candidate.sourceText,
+        candidate.postedAtMs,
+        memorySignature,
+        draftSignature,
+      ])
+    )
+    .digest('hex');
+}
+
 export async function runPreAgiVerificationLoop(params: {
   pool: GeminiKeyPool;
   candidates: AgiCandidateItem[];
@@ -1096,6 +1172,13 @@ export async function runPreAgiVerificationLoop(params: {
   posts: NewsPost[];
   drafts: DraftPost[];
   nowMs?: number;
+  /**
+   * Maximum number of candidates verified in one pass. Each verification makes
+   * several AI calls, so verifying an unbounded backlog in a single request can
+   * never finish on a short-lived container. Unverified candidates stay in the
+   * feed and are picked up by the next pass.
+   */
+  maxCandidates?: number;
   verifyCandidateFn?: typeof runPreAgiCandidateVerification;
 }): Promise<PreAgiLoopResult> {
   const nowMs = params.nowMs ?? Date.now();
@@ -1104,16 +1187,24 @@ export async function runPreAgiVerificationLoop(params: {
   const draftById = new Map(params.drafts.map((d) => [d.id, d]));
   const publishedDrafts = params.drafts.filter((d) => d.status === 'published');
 
-  // Sort oldest -> newest so the earliest original channel post wins and later 18-channel clones lose
-  const orderedCandidates = [...params.candidates].sort((a, b) => {
-    if (a.postedAtMs !== b.postedAtMs) {
-      return a.postedAtMs - b.postedAtMs;
-    }
-    if (a.itemKind !== b.itemKind) {
-      return a.itemKind === 'draft' ? -1 : 1;
-    }
-    return a.itemId.localeCompare(b.itemId);
-  });
+  // Recency tiers, then oldest-first inside each tier. A 13-hour match backlog
+  // must not delay a two-hour-old story from reaching the Director, but within
+  // the same freshness tier the earliest original still wins over its clones.
+  const freshnessTier = (postedAtMs: number): number =>
+    postedAtMs >= nowMs - 6 * 3_600_000 ? 0 : postedAtMs >= nowMs - 24 * 3_600_000 ? 1 : 2;
+  const orderedCandidates = [...params.candidates]
+    .sort((a, b) => {
+      const tierDiff = freshnessTier(a.postedAtMs) - freshnessTier(b.postedAtMs);
+      if (tierDiff !== 0) return tierDiff;
+      if (a.postedAtMs !== b.postedAtMs) {
+        return a.postedAtMs - b.postedAtMs;
+      }
+      if (a.itemKind !== b.itemKind) {
+        return a.itemKind === 'draft' ? -1 : 1;
+      }
+      return a.itemId.localeCompare(b.itemId);
+    })
+    .slice(0, Math.max(1, params.maxCandidates ?? params.candidates.length));
 
   let workingMemories = getCurrentWeekMemories(params.storyMemories, nowMs);
   const approvedCandidates: AgiCandidateItem[] = [];
@@ -1135,15 +1226,40 @@ export async function runPreAgiVerificationLoop(params: {
       candidate.itemKind === 'draft' ? draftById.get(candidate.rawId) : undefined;
 
     const existingBefore = findExistingMemoryForCandidate(candidate, workingMemories, postById);
-    const verification = await verifyFn({
-      pool: params.pool,
-      candidate,
-      memories: workingMemories,
-      publishedDrafts,
-      sourcePost,
-      sourceDraft,
-      nowMs,
-    });
+    const cacheHash = buildPreAgiCacheHash(candidate, workingMemories, publishedDrafts);
+    const cached = preAgiVerificationCache.get(candidate.itemId);
+    const canReuse =
+      !params.verifyCandidateFn &&
+      Boolean(cached) &&
+      cached!.hash === cacheHash &&
+      nowMs - cached!.at <= PRE_AGI_CACHE_TTL_MS;
+
+    let verification: PreAgiCandidateVerification;
+    if (canReuse) {
+      verification = cached!.verification;
+    } else {
+      verification = await verifyFn({
+        pool: params.pool,
+        candidate,
+        memories: workingMemories,
+        publishedDrafts,
+        sourcePost,
+        sourceDraft,
+        nowMs,
+      });
+      if (!params.verifyCandidateFn) {
+        preAgiVerificationCache.set(candidate.itemId, {
+          hash: cacheHash,
+          at: nowMs,
+          verification,
+        });
+        while (preAgiVerificationCache.size > MAX_PRE_AGI_CACHE) {
+          const oldest = preAgiVerificationCache.keys().next().value;
+          if (oldest === undefined) break;
+          preAgiVerificationCache.delete(oldest);
+        }
+      }
+    }
 
     verificationsByItemId.set(candidate.itemId, verification);
     if (verification.aiWarning) {

@@ -1,12 +1,12 @@
 import type { DraftPost, NewsPost, PublisherConfig } from '../types.js';
 
 export const DEFAULT_SCHEDULE_INSTRUCTION =
-  'Pace drafts every 2 hours in logical order and prioritize stories meeting average views';
+  'High-volume fast news: post every 15 minutes whenever an eligible story exists, all day from 06:00 to 24:00 EAT, 7 days a week; prioritise breaking dispatches immediately, keep logical order for the rest, tighten the gap when the queue is deep and stretch it when the queue is thin, and never invent news';
 
 export const AGI_ADMIN_TITLE = '𝙰𝚗𝚍𝚎𝚛 𝙷𝚎𝚛𝚎𝚛𝚊 ➋➊';
 export const DEFAULT_WORKING_TIMEZONE = 'Africa/Addis_Ababa';
-export const DEFAULT_WORKING_START_HOUR = 7; // 07:00 EAT (Morning 1:00 Ethiopian clock)
-export const DEFAULT_WORKING_END_HOUR = 24; // 00:00 Midnight EAT
+export const DEFAULT_WORKING_START_HOUR = 6; // 06:00 EAT (12:00 Ethiopian clock)
+export const DEFAULT_WORKING_END_HOUR = 24; // 00:00 Midnight EAT (18-hour operating day)
 
 export function getEffectiveWorkingHours(config?: Partial<PublisherConfig>): {
   startHour: number;
@@ -45,9 +45,9 @@ export function createDefaultPublisherConfig(
     channelTitle: '',
     channelVerified: false,
     botIsAdmin: false,
-    autonomousPostEnabled: false,
+    autonomousPostEnabled: true,
     scheduleInstruction: DEFAULT_SCHEDULE_INSTRUCTION,
-    defaultGapMinutes: 120,
+    defaultGapMinutes: 15,
     lastPublishedAt: null,
   };
 }

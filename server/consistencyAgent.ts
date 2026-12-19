@@ -1,6 +1,5 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
-  GEMINI_TEXT_MODEL,
   isThinkingUnsupportedError,
   type GeminiKeyPool,
   type GeminiPoolStatus,
@@ -510,7 +509,7 @@ export async function runConsistencyVerdictAgent(params: {
     let response;
     try {
       response = await ai.models.generateContent({
-        model: GEMINI_TEXT_MODEL,
+        model: params.pool.getModel(),
         contents: userPrompt,
         config: {
           systemInstruction,
@@ -524,7 +523,7 @@ export async function runConsistencyVerdictAgent(params: {
         throw err;
       }
       response = await ai.models.generateContent({
-        model: GEMINI_TEXT_MODEL,
+        model: params.pool.getModel(),
         contents: userPrompt,
         config: {
           systemInstruction,
@@ -626,4 +625,243 @@ export async function runConsistencyVerdictAgent(params: {
     ...result.value,
     aiWarning: result.status,
   };
+}
+
+export interface BatchVerdictInput {
+  itemId: string;
+  channelHandle?: string;
+  originalText: string;
+  postedAtMs?: number;
+  priority: number;
+  redundancyScore: number;
+  clusterId: string;
+  similarItemIds: string[];
+  triageReason: string;
+}
+
+export interface BatchVerdictItem {
+  itemId: string;
+  accepted: boolean;
+  verdict: ConsistencyVerdictType;
+  polisherMode: PolisherMode;
+  polisherDirective: string;
+  reason: string;
+  storyKey: string;
+  storyThreadId: string;
+  confirmationStage: number;
+  matchedMemoryIds: string[];
+}
+
+export interface BatchVerdictResult {
+  ok: boolean;
+  verdicts: BatchVerdictItem[];
+  usedFallback: boolean;
+  aiWarning?: GeminiPoolStatus;
+}
+
+function deterministicBatchVerdict(item: BatchVerdictInput): BatchVerdictItem {
+  const storyKey = normalizeStoryKey(item.clusterId, item.originalText);
+  return {
+    itemId: item.itemId,
+    accepted: true,
+    verdict: 'approve_new',
+    polisherMode: 'standard',
+    polisherDirective: '',
+    reason: 'Approved by deterministic fallback: batch verdict AI unavailable.',
+    storyKey,
+    storyThreadId: `thread-${storyKey}`,
+    confirmationStage: 1,
+    matchedMemoryIds: [],
+  };
+}
+
+/**
+ * One Gemini call for the whole triaged batch. Stage 2 sees the NVIDIA triage
+ * signals (priority + redundancy) and the 7-day memory digest together, then
+ * makes the real keep/reject verdict for every item.
+ */
+export async function runBatchConsistencyVerdict(params: {
+  pool: GeminiKeyPool;
+  items: BatchVerdictInput[];
+  memories: StoryMemoryRecord[];
+  nowMs?: number;
+}): Promise<BatchVerdictResult> {
+  const nowMs = params.nowMs ?? Date.now();
+  if (params.items.length === 0) {
+    return { ok: true, verdicts: [], usedFallback: false };
+  }
+
+  const pool = params.pool;
+  if (!pool.hasKeys() || pool.isPaused()) {
+    return {
+      ok: false,
+      verdicts: params.items.map(deterministicBatchVerdict),
+      usedFallback: true,
+      aiWarning: pool.getStatus(),
+    };
+  }
+
+  const weekMemories = getCurrentWeekMemories(params.memories, nowMs).slice(0, 60);
+  const memoryDigest = weekMemories.map((m) =>
+    [
+      `- [${m.id}]`,
+      `${m.sourceKind}`,
+      `thread:${m.storyThreadId}`,
+      `reportedBy:${(m.reportedBy ?? []).join('/') || 'none'}`,
+      m.summary.slice(0, 300),
+    ].join(' ')
+  );
+
+  const candidateDigest = params.items.map((item, idx) => ({
+    index: idx,
+    itemId: item.itemId,
+    channelHandle: item.channelHandle ?? '@unknown',
+    postedAgeMinutes: Math.max(0, Math.round((nowMs - (item.postedAtMs ?? nowMs)) / 60_000)),
+    priority: item.priority,
+    redundancyScore: item.redundancyScore,
+    clusterId: item.clusterId,
+    similarItemIds: item.similarItemIds,
+    triageReason: item.triageReason,
+    originalText: item.originalText.slice(0, 1200),
+  }));
+
+  const systemInstruction = [
+    buildConsistencyVerdictSystemInstruction(),
+    '',
+    'BATCH MODE: You are given several candidates at once plus NVIDIA triage signals.',
+    '- priority (0-1) is editorial value. Never reject merely because priority is low.',
+    '- redundancyScore (0-1) and clusterId are WARNING signals, not verdicts. Confirm with the actual text and weekly memory before rejecting.',
+    '- When several items in one cluster report the SAME atomic claim, keep the earliest or the strongest source as approve_new/confirm_short and reject the redundant echoes.',
+    '- When a cluster contains a genuine new detail, quote, or official escalation, keep it (confirm_with_new_detail or approve_new) even if its redundancy score is high.',
+    '- Never reject a post solely because its wording is similar; verify the underlying claim.',
+  ].join('\n');
+
+  const contents = [
+    'BATCH CONSISTENCY VERDICT — decide keep/reject for every candidate below.',
+    `Candidates in this batch: ${candidateDigest.length}`,
+    `Rolling 7-day memory (${memoryDigest.length} records):`,
+    memoryDigest.length > 0 ? memoryDigest.join('\n') : '(empty — first story of the week)',
+    '',
+    'Candidates with triage signals:',
+    JSON.stringify(candidateDigest, null, 2),
+  ].join('\n\n');
+
+  const responseSchema = {
+    type: Type.OBJECT,
+    properties: {
+      verdicts: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            itemId: { type: Type.STRING },
+            verdict: { type: Type.STRING },
+            accepted: { type: Type.BOOLEAN },
+            reason: { type: Type.STRING },
+            matchedMemoryIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+            confirmationStage: { type: Type.NUMBER },
+          },
+          required: ['itemId', 'verdict', 'accepted', 'reason'],
+        },
+      },
+    },
+    required: ['verdicts'],
+  };
+
+  const result = await pool.executeWithFallback(async (apiKey, _idx, reportUsage) => {
+    const ai = createAiClient(apiKey);
+    let response;
+    try {
+      response = await ai.models.generateContent({
+        model: pool.getModel(),
+        contents,
+        config: {
+          systemInstruction,
+          thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH },
+          responseMimeType: 'application/json',
+          responseSchema,
+        },
+      });
+    } catch (err) {
+      if (!isThinkingUnsupportedError(err)) throw err;
+      response = await ai.models.generateContent({
+        model: pool.getModel(),
+        contents,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema,
+        },
+      });
+    }
+    reportUsage({ tokens: response.usageMetadata?.totalTokenCount ?? 0 });
+    return JSON.parse((response.text ?? '{}').trim()) as {
+      verdicts?: Array<{
+        itemId?: string;
+        verdict?: string;
+        accepted?: boolean;
+        reason?: string;
+        matchedMemoryIds?: unknown;
+        confirmationStage?: number;
+      }>;
+    };
+  });
+
+  if (!result.ok || !result.value || !Array.isArray(result.value.verdicts)) {
+    return {
+      ok: false,
+      verdicts: params.items.map(deterministicBatchVerdict),
+      usedFallback: true,
+      aiWarning: result.status,
+    };
+  }
+
+  const byId = new Map(params.items.map((item) => [item.itemId, item]));
+  const seen = new Set<string>();
+  const verdicts: BatchVerdictItem[] = [];
+
+  for (const raw of result.value.verdicts) {
+    if (!raw || typeof raw.itemId !== 'string') continue;
+    const itemId = raw.itemId.trim();
+    const item = byId.get(itemId);
+    if (!item || seen.has(itemId)) continue;
+    seen.add(itemId);
+
+    const verdict = normalizeVerdict(raw.verdict);
+    const accepted = typeof raw.accepted === 'boolean' ? raw.accepted : isAcceptedVerdict(verdict);
+    const storyKey = normalizeStoryKey(item.clusterId, item.originalText);
+    verdicts.push({
+      itemId,
+      accepted,
+      verdict,
+      polisherMode: accepted ? verdictToPolisherMode(verdict) : 'none',
+      polisherDirective:
+        verdict === 'confirm_short'
+          ? 'Second independent source confirms the same claim — keep it short.'
+          : verdict === 'confirm_with_new_detail'
+            ? 'Confirm the core story and highlight only the new detail.'
+            : verdict === 'link_continuation'
+              ? 'Distinct follow-up in the same story thread.'
+              : '',
+      reason:
+        typeof raw.reason === 'string' && raw.reason.trim()
+          ? raw.reason.trim().slice(0, 500)
+          : `Batch verdict ${verdict} for ${itemId}.`,
+      storyKey,
+      storyThreadId: `thread-${storyKey}`,
+      confirmationStage:
+        typeof raw.confirmationStage === 'number' && raw.confirmationStage > 0
+          ? Math.floor(raw.confirmationStage)
+          : 1,
+      matchedMemoryIds: Array.isArray(raw.matchedMemoryIds)
+        ? raw.matchedMemoryIds.filter((id): id is string => typeof id === 'string')
+        : [],
+    });
+  }
+
+  for (const item of params.items) {
+    if (!seen.has(item.itemId)) verdicts.push(deterministicBatchVerdict(item));
+  }
+
+  return { ok: true, verdicts, usedFallback: false, aiWarning: result.status };
 }
