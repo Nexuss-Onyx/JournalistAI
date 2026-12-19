@@ -1,12 +1,16 @@
 import type { DraftPost, NewsPost, PublisherConfig } from '../types.js';
 
 export const DEFAULT_SCHEDULE_INSTRUCTION =
-  'High-volume fast news: post every 15 minutes whenever an eligible story exists, all day from 06:00 to 24:00 EAT, 7 days a week; prioritise breaking dispatches immediately, keep logical order for the rest, tighten the gap when the queue is deep and stretch it when the queue is thin, and never invent news';
+  'High-volume fast news (18h working day 06:00–24:00 EAT / 12:00 ጠዋት–6:00 ሌሊት): prep & deduplicate 06:00–07:00 EAT (12:00–1:00 ጠዋት), start with Good Morning + first post at 07:00 EAT (1:00 ጠዋት), post every 15 minutes during the day, wind-down notice at 23:00 EAT (5:00 ምሽት), warning at 23:50 EAT (5:50 ምሽት), zero posts at 00:00 EAT (6:00 ሌሊት), and deep sleep closed (no LLM) 00:10–06:00 EAT (6:10–12:00 ሌሊት)';
 
 export const AGI_ADMIN_TITLE = '𝙰𝚗𝚍𝚎𝚛 𝙷𝚎𝚛𝚎𝚛𝚊 ➋➊';
 export const DEFAULT_WORKING_TIMEZONE = 'Africa/Addis_Ababa';
-export const DEFAULT_WORKING_START_HOUR = 6; // 06:00 EAT (12:00 Ethiopian clock)
-export const DEFAULT_WORKING_END_HOUR = 24; // 00:00 Midnight EAT (18-hour operating day)
+export const DEFAULT_WORKING_START_HOUR = 6; // 06:00 EAT (12:00 ጠዋት Ethiopian — wake up & 1h prep)
+export const DEFAULT_FIRST_PUBLISH_HOUR = 7; // 07:00 EAT (1:00 ጠዋት Ethiopian — Good Morning + first channel post)
+export const DEFAULT_WORKING_END_HOUR = 24; // 00:00 Midnight EAT (6:00 ሌሊት Ethiopian — 18h working day)
+export const DEFAULT_SLEEP_WIND_DOWN_HOUR = 23; // 23:00 EAT (5:00 ምሽት Ethiopian — 1h sleep notice)
+export const DEFAULT_SLEEP_CLOSING_WARN_MINUTE = 50; // 23:50 EAT (5:50 ምሽት Ethiopian — 10m closing warning)
+export const DEFAULT_SLEEP_HARD_CLOSE_MINUTE = 10; // 00:10 EAT (6:10 ሌሊት Ethiopian — closed, no LLM)
 
 export function getEffectiveWorkingHours(config?: Partial<PublisherConfig>): {
   startHour: number;

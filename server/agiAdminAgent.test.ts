@@ -7,6 +7,7 @@ import {
   MAX_CANDIDATE_POOL_SIZE,
   buildCandidatePool,
   classifyStoryUrgencyAndDaypart,
+  getSleepWakePhase,
   getTemporalContext,
   isFreshForTodayPublishing,
   planAgiDecisionsDeterministically,
@@ -416,4 +417,120 @@ test('buildCandidatePool drops yesterday/2-day-old posts, sorts newest-first, an
   for (let i = 1; i < pool.length; i++) {
     assert.ok(pool[i - 1].postedAtMs >= pool[i].postedAtMs, 'pool must be sorted newest-first');
   }
+});
+
+test('getSleepWakePhase enforces exact 18-hour Ethiopian sleep/wake cycle (5:00 notice, 5:50 warn, 6:00 no-post, 6:10-12:00 no-LLM, 12:00-1:00 prep, 1:00 opening)', () => {
+  // 23:00 EAT (5:00 ምሽት) -> wind_down notice (1h left)
+  const windDown = getSleepWakePhase(
+    zonedWallClockToUtcMs(2026, 12, 19, 23, 0, 'Africa/Addis_Ababa'),
+    { timezone: 'Africa/Addis_Ababa' }
+  );
+  assert.equal(windDown.phase, 'wind_down');
+  assert.equal(windDown.isWindDownNotice, true);
+  assert.equal(windDown.allowChannelPost, true);
+  assert.equal(windDown.allowLlmCalls, true);
+  assert.equal(windDown.workingHoursCount, 18);
+
+  // 23:50 EAT (5:50 ምሽት) -> closing_grace warning (10m to midnight)
+  const warn550 = getSleepWakePhase(
+    zonedWallClockToUtcMs(2026, 12, 19, 23, 50, 'Africa/Addis_Ababa'),
+    { timezone: 'Africa/Addis_Ababa' }
+  );
+  assert.equal(warn550.phase, 'closing_grace');
+  assert.equal(warn550.isClosingWarning, true);
+  assert.equal(warn550.allowChannelPost, true);
+  assert.equal(warn550.allowLlmCalls, true);
+
+  // 00:05 EAT (6:05 ሌሊት) -> closing_grace hard NO-POST at midnight, settle until 00:10
+  const midnightSettle = getSleepWakePhase(
+    zonedWallClockToUtcMs(2026, 12, 20, 0, 5, 'Africa/Addis_Ababa'),
+    { timezone: 'Africa/Addis_Ababa' }
+  );
+  assert.equal(midnightSettle.phase, 'closing_grace');
+  assert.equal(midnightSettle.isClosingWarning, true);
+  assert.equal(midnightSettle.isMidnightClosed, true);
+  assert.equal(midnightSettle.allowChannelPost, false);
+  assert.equal(midnightSettle.allowLlmCalls, true);
+
+  // 00:10 EAT (6:10 ሌሊት) & 02:30 EAT (8:30 ሌሊት) -> deep_sleep, ZERO posts & ZERO LLM calls
+  for (const [h, m] of [
+    [0, 10],
+    [2, 30],
+    [5, 59],
+  ] as const) {
+    const sleep = getSleepWakePhase(
+      zonedWallClockToUtcMs(2026, 12, 20, h, m, 'Africa/Addis_Ababa'),
+      { timezone: 'Africa/Addis_Ababa' }
+    );
+    assert.equal(sleep.phase, 'deep_sleep');
+    assert.equal(sleep.allowChannelPost, false);
+    assert.equal(sleep.allowLlmCalls, false);
+  }
+
+  // 06:00 & 06:45 EAT (12:00 & 12:45 ጠዋት) -> pre_dawn_prep, LLM allowed for dedup/order, NO channel posts yet
+  for (const m of [0, 45]) {
+    const prep = getSleepWakePhase(
+      zonedWallClockToUtcMs(2026, 12, 20, 6, m, 'Africa/Addis_Ababa'),
+      { timezone: 'Africa/Addis_Ababa' }
+    );
+    assert.equal(prep.phase, 'pre_dawn_prep');
+    assert.equal(prep.allowChannelPost, false);
+    assert.equal(prep.allowLlmCalls, true);
+    assert.equal(prep.allowPrepOnly, true);
+    assert.equal(prep.requiresMorningGreetingFirst, true);
+    assert.equal(
+      prep.nextFirstPostAtMs,
+      zonedWallClockToUtcMs(2026, 12, 20, 7, 0, 'Africa/Addis_Ababa')
+    );
+  }
+
+  // 07:00 EAT (1:00 ጠዋት) -> active, Good Morning prioritized first
+  const opening = getSleepWakePhase(
+    zonedWallClockToUtcMs(2026, 12, 20, 7, 0, 'Africa/Addis_Ababa'),
+    { timezone: 'Africa/Addis_Ababa', morningGreetingSentDateKey: null }
+  );
+  assert.equal(opening.phase, 'active');
+  assert.equal(opening.allowChannelPost, true);
+  assert.equal(opening.allowLlmCalls, true);
+  assert.equal(opening.requiresMorningGreetingFirst, true);
+});
+
+test('planAgiDecisionsDeterministically during pre_dawn_prep (06:30 EAT / 12:30 ጠዋት) orders posts without sending before 07:00 EAT', () => {
+  const prepUtcMs = zonedWallClockToUtcMs(2026, 12, 20, 6, 30, 'Africa/Addis_Ababa');
+  const temporal = getTemporalContext(prepUtcMs, { workingStartHour: 6, workingEndHour: 24 });
+  assert.equal(temporal.sleep.phase, 'pre_dawn_prep');
+  assert.equal(temporal.isWithinWorkingHours, false);
+
+  const breakingDraft = makeDraft({
+    id: 'prep-breaking',
+    amharicText: '🚨 ሰበር | ማንቸስተር ዩናይትድ አዲስ ተጫዋች አስፈረመ !!',
+    sourceText: 'BREAKING: Manchester United completed signing!',
+    updatedAt: prepUtcMs - 10 * 60_000,
+  });
+
+  const candidates = buildCandidatePool({
+    posts: [],
+    drafts: [breakingDraft],
+    nowMs: prepUtcMs,
+    timezone: 'Africa/Addis_Ababa',
+  });
+  const plan = planAgiDecisionsDeterministically({
+    candidates,
+    publishedDrafts: [],
+    weekMemories: [],
+    temporal,
+    lastPublishedAt: null,
+    defaultGapMinutes: 15,
+    averageViews: 1000,
+    autonomousPostEnabled: true,
+  });
+
+  assert.equal(plan.decisions.length, 1);
+  assert.equal(plan.decisions[0].action, 'hold_for_window');
+  assert.match(plan.decisions[0].reasoning, /Good Morning/i);
+  assert.ok(
+    (plan.decisions[0].scheduledForMs ?? 0) >=
+      zonedWallClockToUtcMs(2026, 12, 20, 7, 0, 'Africa/Addis_Ababa'),
+    'Must hold strictly until >= 07:00 EAT (1:00 ጠዋት)'
+  );
 });

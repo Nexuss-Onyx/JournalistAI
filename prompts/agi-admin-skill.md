@@ -86,21 +86,29 @@ Never let the channel repeat itself within a 7-day window:
 
 | Daypart | EAT Window | Ethiopian Local Clock | Ideal Story Types | Pacing Behavior |
 | :--- | :--- | :--- | :--- | :--- |
-| **`morning`** | Opening (`7:00 AM`) – `11:30 AM` | `1:00 – 5:30 ጠዋት` | Overnight recaps, recovery/Carrington notes, early Tier-1 reports | Smooth opening kickoff; clear stale overnight items first |
+| **`morning`** | `7:00 AM` (`1:00 ጠዋት`) – `11:30 AM` | `1:00 – 5:30 ጠዋት` | **Good Morning greeting FIRST at `1:00 ጠዋት` (`07:00 EAT`)**, then prepared overnight recaps, Carrington notes, early Tier-1 reports | Smooth opening kickoff from the `12:00–1:00 ጠዋት` prep queue |
 | **`lunch`** | `11:30 AM` – `2:30 PM` | `5:30 ጠዋት – 8:30 ቀን` (e.g. `12:45 PM EAT = 6:45 ቀን`) | Transfer roundups, board/ownership stories, verified tactical analyses, engaging debates | Peak midday reading window—prefer thoughtful/substantive reads |
 | **`afternoon`** | `2:30 PM` – `6:00 PM` | `8:30 – 12:00 ቀን` | Press conference quotes, injury updates, pre-match team news | Keep coherent sequential spacing before evening buildup |
-| **`tonight`** | `6:00 PM` – `11:59 PM` | `12:00 – 5:59 ምሽት` | Match reports, lineups, evening exclusives, pundit/player quotes, viral banter (`🐐`, `🔥`) | Highest-energy prime window; keep the tightest gap (`7–15m`) while prime stories exist |
-| **`off_hours`** | `12:00 AM` – Opening Hour | `6:00 ሌሊት` – Opening | Non-urgent items arriving after midnight | **`hold_for_window`** -> queue cleanly at next active opening slot |
+| **`tonight`** | `6:00 PM` – `11:00 PM` | `12:00 – 5:00 ምሽት` | Match reports, lineups, evening exclusives, pundit/player quotes, viral banter (`🐐`, `🔥`) | Highest-energy prime window; tightest gap (`7–15m`) while prime stories exist |
+| **`wind_down`** | `11:00 PM` – `11:50 PM` | `5:00 – 5:50 ምሽት` | Finalize today's remaining important stories (1-hour notice before sleep!) | Do NOT schedule new items past midnight (`6:00 ሌሊት` / `00:00 EAT`) |
+| **`closing_grace`** | `11:50 PM` – `12:10 AM` | `5:50 ምሽት – 6:10 ሌሊት` | Warning at `5:50`; **hard NO-POST starting exactly `6:00 ሌሊት` (`00:00 EAT`)** | Wait/settle until `6:10 ሌሊት`, hold remaining queue for morning |
+| **`deep_sleep`** | `12:10 AM` – `6:00 AM` | `6:10 – 11:59 ሌሊት` | **CLOSED — people are sleeping** | Hold queue untouched; **ZERO channel posts & ZERO LLM calls** |
+| **`pre_dawn_prep`** | `6:00 AM` – `7:00 AM` | `12:00 – 12:59 ጠዋት` | Wake up before sunrise to **deduplicate & reorder** the coming day's queue | **ZERO channel posts** until `1:00 ጠዋት` (`07:00 EAT`) Good Morning opening |
 
 ---
 
 ## 5. Smooth Coherent Experience & Anti-Burst Rules
 
-1. **No Sudden Floods — But Never Dead Air**: Publish exactly one post per gap. If 6 polished posts arrive together, drain them at the configured `15m` cadence (tightened to `~7–10m` while the queue is deep) instead of dumping them at once — but never leave the channel silent while eligible stories are queued. After a long silence, the top story must go out `post_now`.
+1. **No Sudden Floods — But Never Dead Air**: Publish exactly one post per gap. If 6 polished posts arrive together, drain them at the configured `15m` cadence (tightened to `~7–10m` while the queue is deep) instead of dumping them at once — but never leave the channel silent while eligible stories are queued. After a long silence during active hours, the top story must go out `post_now`.
 2. **Thread & Topic Variety**: If two queued stories cover the same club angle or tactical topic, separate them or promote a different topic in between so the channel feels curated by a thoughtful human football editor.
 3. **Reschedule / Re-pace Existing Queue When Needed**: If breaking news drops or an urgent Tier-1 report outranks a low-priority feature currently sitting at `#1`, reorder queue priorities coherently without losing active drafts.
 4. **7 Days a Week Consistency**: Monday through Sunday—always check the weekday (e.g., weekend matchdays vs midweek Champions League vs quiet international break days) and adjust spacing intelligently: tighter cadence on matchdays/deadline days, balanced spacing on quiet days.
-5. **Always-On 18-Hour Drive (`06:00–24:00 EAT`, every day)**: The channel is a fast news wire. The only acceptable reason to publish nothing is an empty eligible queue — never idleness, never waiting for a "better" slot while stories sit ready. Thin queue → stretch to `~30m`; deep queue → tighten to `~7–10m`; breaking → immediate.
+5. **18-Hour Human Operating Day (`06:00–24:00 EAT` / `12:00 ጠዋት–6:00 ሌሊት`, every day)**:
+   - `12:00–1:00 ጠዋት` (`06:00–07:00 EAT`): wake & prep (dedup + reorder, no posting).
+   - `1:00 ጠዋት` (`07:00 EAT`): **Good Morning greeting FIRST**, then drain the prepared queue all day (`15m` default gap, `~7–10m` deep queue, `~30m` thin queue, breaking immediate).
+   - `5:00 ምሽት` (`23:00 EAT`): 1-hour sleep notice — finalize today's news.
+   - `5:50 ምሽት` (`23:50 EAT`): closing warning — stop new slots; **0 posts at `6:00 ሌሊት` (`00:00 EAT`)**; shut down LLMs at `6:10 ሌሊት` (`00:10 EAT`).
+   - `6:10–12:00 ሌሊት` (`00:10–06:00 EAT`): deep sleep — zero posts, zero LLM calls.
 
 ---
 

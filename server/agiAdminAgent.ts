@@ -9,6 +9,10 @@ import type {
 } from '../src/types.js';
 import {
   AGI_ADMIN_TITLE,
+  DEFAULT_FIRST_PUBLISH_HOUR,
+  DEFAULT_SLEEP_CLOSING_WARN_MINUTE,
+  DEFAULT_SLEEP_HARD_CLOSE_MINUTE,
+  DEFAULT_SLEEP_WIND_DOWN_HOUR,
   DEFAULT_WORKING_END_HOUR,
   DEFAULT_WORKING_START_HOUR,
   DEFAULT_WORKING_TIMEZONE,
@@ -37,6 +41,29 @@ import {
   type StoryMemoryRecord,
 } from './storyMemory.js';
 
+export type AgiSleepPhase =
+  | 'active'
+  | 'wind_down'
+  | 'closing_grace'
+  | 'deep_sleep'
+  | 'pre_dawn_prep';
+
+export interface AgiSleepScheduleState {
+  phase: AgiSleepPhase;
+  allowChannelPost: boolean;
+  allowLlmCalls: boolean;
+  allowPrepOnly: boolean;
+  isWindDownNotice: boolean;
+  isClosingWarning: boolean;
+  isMidnightClosed: boolean;
+  requiresMorningGreetingFirst: boolean;
+  nextWakeAtMs: number;
+  nextFirstPostAtMs: number;
+  hardCloseAtMs: number;
+  workingHoursCount: number;
+  noticeMessage: string;
+}
+
 export interface AgiTemporalContext {
   nowMs: number;
   timezone: string;
@@ -58,10 +85,12 @@ export interface AgiTemporalContext {
   formattedDateTime: string;
   workingStartHour: number;
   workingEndHour: number;
+  firstPublishHour: number;
   isWithinWorkingHours: boolean;
   currentDaypart: AgiDaypart;
   nextOpeningAtMs: number;
   windowEndAtMs: number;
+  sleep: AgiSleepScheduleState;
 }
 
 export interface AgiCandidateItem {
@@ -183,12 +212,211 @@ export function classifyDaypartForHour(
   return 'tonight';
 }
 
+/**
+ * Ethiopian human sleep/wake schedule (Africa/Addis_Ababa EAT; Ethiopian clock = EAT - 6h):
+ * - 07:00 – 22:59 EAT (1:00 ጠዋት – 4:59 ምሽት): active publishing (Good Morning first at 07:00 EAT)
+ * - 23:00 – 23:49 EAT (5:00 – 5:49 ምሽት): wind_down — 1-hour sleep notice, finalize today's news
+ * - 23:50 – 23:59 EAT (5:50 – 5:59 ምሽት): closing_grace — 10-min warning, finish wrap-up only
+ * - 00:00 – 00:09 EAT (6:00 – 6:09 ሌሊት): closing_grace — HARD NO-POST, finish closing settle until 00:10
+ * - 00:10 – 05:59 EAT (6:10 – 11:59 ሌሊት): deep_sleep — CLOSED, hold queue, ZERO LLM calls
+ * - 06:00 – 06:59 EAT (12:00 – 12:59 ጠዋት): pre_dawn_prep — wake before sunrise, deduplicate & order queue, NO channel posts until 07:00 EAT
+ * Total active/prep working window: 06:00 -> 24:00 EAT = 18 hours.
+ */
+export function getSleepWakePhase(
+  nowMs = Date.now(),
+  options?: {
+    timezone?: string;
+    workingStartHour?: number;
+    workingEndHour?: number;
+    firstPublishHour?: number;
+    morningGreetingSentDateKey?: string | null;
+  }
+): AgiSleepScheduleState {
+  const timezone =
+    typeof options?.timezone === 'string' && options.timezone.trim()
+      ? options.timezone.trim()
+      : DEFAULT_WORKING_TIMEZONE;
+  const wakeHour = DEFAULT_WORKING_START_HOUR; // 06:00 EAT (12:00 ጠዋት)
+  const workingStartHour =
+    typeof options?.workingStartHour === 'number' &&
+    Number.isFinite(options.workingStartHour) &&
+    options.workingStartHour >= 0 &&
+    options.workingStartHour <= 23
+      ? Math.floor(options.workingStartHour)
+      : DEFAULT_WORKING_START_HOUR;
+  const rawFirstPost = options?.firstPublishHour ?? DEFAULT_FIRST_PUBLISH_HOUR;
+  const firstPublishHour = Math.max(
+    workingStartHour,
+    typeof rawFirstPost === 'number' && Number.isFinite(rawFirstPost) && rawFirstPost >= 0 && rawFirstPost <= 23
+      ? Math.floor(rawFirstPost)
+      : DEFAULT_FIRST_PUBLISH_HOUR
+  );
+  const { year, month, day, hour, minute } = getZonedDateParts(nowMs, timezone);
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const dateKey = `${year}-${pad2(month)}-${pad2(day)}`;
+  const minsOfDay = hour * 60 + minute;
+
+  const windDownStartMins = DEFAULT_SLEEP_WIND_DOWN_HOUR * 60; // 23:00 (5:00 ምሽት)
+  const closingWarnMins = DEFAULT_SLEEP_WIND_DOWN_HOUR * 60 + DEFAULT_SLEEP_CLOSING_WARN_MINUTE; // 23:50 (5:50 ምሽት)
+  const hardCloseMins = DEFAULT_SLEEP_HARD_CLOSE_MINUTE; // 00:10 (6:10 ሌሊት)
+  const wakeMins = wakeHour * 60; // 06:00 (12:00 ጠዋት)
+  const firstPostMins = firstPublishHour * 60; // 07:00 (1:00 ጠዋት)
+
+  const nextDay = addCalendarDays(year, month, day, 1);
+  const nextWakeAtMs =
+    minsOfDay < wakeMins
+      ? zonedWallClockToUtcMs(year, month, day, wakeHour, 0, timezone)
+      : zonedWallClockToUtcMs(nextDay.year, nextDay.month, nextDay.day, wakeHour, 0, timezone);
+  const nextFirstPostAtMs =
+    minsOfDay < firstPostMins
+      ? zonedWallClockToUtcMs(year, month, day, firstPublishHour, 0, timezone)
+      : zonedWallClockToUtcMs(
+          nextDay.year,
+          nextDay.month,
+          nextDay.day,
+          firstPublishHour,
+          0,
+          timezone
+        );
+  const hardCloseAtMs =
+    minsOfDay < hardCloseMins
+      ? zonedWallClockToUtcMs(year, month, day, 0, DEFAULT_SLEEP_HARD_CLOSE_MINUTE, timezone)
+      : zonedWallClockToUtcMs(
+          nextDay.year,
+          nextDay.month,
+          nextDay.day,
+          0,
+          DEFAULT_SLEEP_HARD_CLOSE_MINUTE,
+          timezone
+        );
+
+  const greetingSentToday = Boolean(
+    options?.morningGreetingSentDateKey && options.morningGreetingSentDateKey === dateKey
+  );
+  const workingHoursCount = 24 - wakeHour; // 18 hours
+
+  if (minsOfDay >= hardCloseMins && minsOfDay < wakeMins) {
+    return {
+      phase: 'deep_sleep',
+      allowChannelPost: false,
+      allowLlmCalls: false,
+      allowPrepOnly: false,
+      isWindDownNotice: false,
+      isClosingWarning: false,
+      isMidnightClosed: true,
+      requiresMorningGreetingFirst: false,
+      nextWakeAtMs,
+      nextFirstPostAtMs,
+      hardCloseAtMs,
+      workingHoursCount,
+      noticeMessage:
+        'SLEEP CLOSED (6:10 ሌሊት – 12:00 ጠዋት / 00:10–06:00 EAT): people are sleeping. Queue held untouched; zero channel posts and zero LLM calls until wake-up at 12:00 ጠዋት (06:00 EAT).',
+    };
+  }
+
+  if (minsOfDay >= wakeMins && minsOfDay < firstPostMins) {
+    return {
+      phase: 'pre_dawn_prep',
+      allowChannelPost: false,
+      allowLlmCalls: true,
+      allowPrepOnly: true,
+      isWindDownNotice: false,
+      isClosingWarning: false,
+      isMidnightClosed: true,
+      requiresMorningGreetingFirst: !greetingSentToday,
+      nextWakeAtMs,
+      nextFirstPostAtMs,
+      hardCloseAtMs,
+      workingHoursCount,
+      noticeMessage:
+        'PRE-DAWN PREP HOUR (12:00 – 1:00 ጠዋት / 06:00–07:00 EAT): deduplicate and reorder overnight posts for the new day. DO NOT post to the channel yet — wait strictly until 1:00 ጠዋት (07:00 EAT), starting with the Good Morning greeting first.',
+    };
+  }
+
+  if (minsOfDay >= 0 && minsOfDay < hardCloseMins) {
+    return {
+      phase: 'closing_grace',
+      allowChannelPost: false,
+      allowLlmCalls: true,
+      allowPrepOnly: false,
+      isWindDownNotice: false,
+      isClosingWarning: true,
+      isMidnightClosed: true,
+      requiresMorningGreetingFirst: false,
+      nextWakeAtMs,
+      nextFirstPostAtMs,
+      hardCloseAtMs,
+      workingHoursCount,
+      noticeMessage:
+        'MIDNIGHT HARD STOP (6:00 – 6:10 ሌሊት / 00:00–00:10 EAT): NO channel posts allowed. Finish closing bookkeeping and hold remaining queue until 1:00 ጠዋት (07:00 EAT). Full LLM shutoff at 6:10 ሌሊት (00:10 EAT).',
+    };
+  }
+
+  if (minsOfDay >= closingWarnMins) {
+    return {
+      phase: 'closing_grace',
+      allowChannelPost: true,
+      allowLlmCalls: true,
+      allowPrepOnly: false,
+      isWindDownNotice: false,
+      isClosingWarning: true,
+      isMidnightClosed: false,
+      requiresMorningGreetingFirst: false,
+      nextWakeAtMs,
+      nextFirstPostAtMs,
+      hardCloseAtMs,
+      workingHoursCount,
+      noticeMessage:
+        'CLOSING WARNING (5:50 ምሽት / 23:50 EAT — 10 min until midnight): sleep time is reaching! Stop opening new queue slots, finalize wrap-up cleanly, hard no-post at 6:00 ሌሊት (00:00 EAT), and close completely at 6:10 ሌሊት (00:10 EAT).',
+    };
+  }
+
+  if (minsOfDay >= windDownStartMins) {
+    return {
+      phase: 'wind_down',
+      allowChannelPost: true,
+      allowLlmCalls: true,
+      allowPrepOnly: false,
+      isWindDownNotice: true,
+      isClosingWarning: false,
+      isMidnightClosed: false,
+      requiresMorningGreetingFirst: false,
+      nextWakeAtMs,
+      nextFirstPostAtMs,
+      hardCloseAtMs,
+      workingHoursCount,
+      noticeMessage:
+        'WIND-DOWN NOTICE (5:00 ምሽት / 23:00 EAT — 1 hour until sleep): sleep time is coming at midnight (6:00 ሌሊት / 00:00 EAT). Finalize today\'s remaining important news cleanly over this last hour; do not schedule past midnight.',
+    };
+  }
+
+  return {
+    phase: 'active',
+    allowChannelPost: true,
+    allowLlmCalls: true,
+    allowPrepOnly: false,
+    isWindDownNotice: false,
+    isClosingWarning: false,
+    isMidnightClosed: false,
+    requiresMorningGreetingFirst: !greetingSentToday,
+    nextWakeAtMs,
+    nextFirstPostAtMs,
+    hardCloseAtMs,
+    workingHoursCount,
+    noticeMessage: !greetingSentToday
+      ? 'ACTIVE DAY (1:00 ጠዋት – 5:00 ምሽት / 07:00–23:00 EAT): today\'s Good Morning greeting is prioritized first at 1:00 ጠዋት (07:00 EAT), then continue with the prepared queue.'
+      : 'ACTIVE DAY (1:00 ጠዋት – 5:00 ምሽት / 07:00–23:00 EAT): normal 18-hour operating schedule active.',
+  };
+}
+
 export function getTemporalContext(
   nowMs = Date.now(),
   options?: {
     workingStartHour?: number;
     workingEndHour?: number;
+    firstPublishHour?: number;
     timezone?: string;
+    morningGreetingSentDateKey?: string | null;
   }
 ): AgiTemporalContext {
   const workingStartHour =
@@ -203,6 +431,15 @@ export function getTemporalContext(
     typeof rawEnd === 'number' && Number.isFinite(rawEnd) && rawEnd > workingStartHour && rawEnd <= 24
       ? Math.floor(rawEnd)
       : DEFAULT_WORKING_END_HOUR;
+  const firstPublishHour = Math.max(
+    workingStartHour,
+    typeof options?.firstPublishHour === 'number' &&
+      Number.isFinite(options.firstPublishHour) &&
+      options.firstPublishHour >= 0 &&
+      options.firstPublishHour <= 23
+      ? Math.floor(options.firstPublishHour)
+      : DEFAULT_FIRST_PUBLISH_HOUR
+  );
   const timezone =
     typeof options?.timezone === 'string' && options.timezone.trim()
       ? options.timezone.trim()
@@ -213,8 +450,18 @@ export function getTemporalContext(
   const dateKey = `${year}-${pad2(month)}-${pad2(day)}`;
   const formattedTime = `${pad2(hour)}:${pad2(minute)}`;
   const dual = formatDualEatTime(nowMs, timezone);
-  const isWithinWorkingHours = hour >= workingStartHour && hour < workingEndHour;
-  const currentDaypart = classifyDaypartForHour(hour, minute, workingStartHour, workingEndHour);
+  const sleep = getSleepWakePhase(nowMs, {
+    timezone,
+    workingStartHour,
+    workingEndHour,
+    firstPublishHour,
+    morningGreetingSentDateKey: options?.morningGreetingSentDateKey,
+  });
+  const isWithinWorkingHours =
+    hour >= firstPublishHour && hour < workingEndHour && sleep.allowChannelPost;
+  const currentDaypart = isWithinWorkingHours
+    ? classifyDaypartForHour(hour, minute, firstPublishHour, workingEndHour)
+    : 'off_hours';
 
   const windowEndAtMs = zonedWallClockToUtcMs(
     year,
@@ -227,12 +474,12 @@ export function getTemporalContext(
 
   let nextOpeningAtMs = nowMs;
   if (!isWithinWorkingHours) {
-    if (hour < workingStartHour) {
+    if (hour < firstPublishHour) {
       nextOpeningAtMs = zonedWallClockToUtcMs(
         year,
         month,
         day,
-        workingStartHour,
+        firstPublishHour,
         0,
         timezone
       );
@@ -242,7 +489,7 @@ export function getTemporalContext(
         nextDay.year,
         nextDay.month,
         nextDay.day,
-        workingStartHour,
+        firstPublishHour,
         0,
         timezone
       );
@@ -270,10 +517,12 @@ export function getTemporalContext(
     formattedDateTime: dual.fullDateTimeLabel,
     workingStartHour,
     workingEndHour,
+    firstPublishHour,
     isWithinWorkingHours,
     currentDaypart,
     nextOpeningAtMs,
     windowEndAtMs,
+    sleep,
   };
 }
 
@@ -487,23 +736,23 @@ export function resolveDaypartAnchorMs(
 }
 
 /**
- * Ensures any scheduled timestamp falls strictly inside [workingStartHour, workingEndHour)
- * in the configured editorial timezone, rolling cleanly to the next day's opening slot if past midnight/close.
+ * Ensures any scheduled timestamp falls strictly inside [firstPublishHour, workingEndHour)
+ * (07:00 EAT / 1:00 ጠዋት – 00:00 EAT / 6:00 ሌሊት by default), rolling cleanly to the next
+ * morning opening slot (right after the Good Morning greeting) if past midnight/close.
  */
 export function clampIntoWorkingWindow(
   utcMs: number,
-  temporal: Pick<AgiTemporalContext, 'workingStartHour' | 'workingEndHour' | 'timezone'>
+  temporal: Pick<AgiTemporalContext, 'workingStartHour' | 'workingEndHour' | 'timezone'> & {
+    firstPublishHour?: number;
+  }
 ): number {
+  const openHour = Math.max(
+    temporal.workingStartHour,
+    temporal.firstPublishHour ?? DEFAULT_FIRST_PUBLISH_HOUR
+  );
   const { year, month, day, hour } = getZonedDateParts(utcMs, temporal.timezone);
-  if (hour < temporal.workingStartHour) {
-    return zonedWallClockToUtcMs(
-      year,
-      month,
-      day,
-      temporal.workingStartHour,
-      10,
-      temporal.timezone
-    );
+  if (hour < openHour) {
+    return zonedWallClockToUtcMs(year, month, day, openHour, 10, temporal.timezone);
   }
   if (hour >= temporal.workingEndHour) {
     const nextDay = addCalendarDays(year, month, day, 1);
@@ -511,7 +760,7 @@ export function clampIntoWorkingWindow(
       nextDay.year,
       nextDay.month,
       nextDay.day,
-      temporal.workingStartHour,
+      openHour,
       10,
       temporal.timezone
     );
@@ -936,6 +1185,10 @@ export function planAgiDecisionsDeterministically(params: {
       const slotMs = clampIntoWorkingWindow(nextSlotCursor, temporal);
       const slotDual = formatDualEatTime(slotMs, temporal.timezone);
       nextSlotCursor = slotMs + gapMs;
+      const holdReason =
+        temporal.sleep.phase === 'pre_dawn_prep'
+          ? `Pre-dawn prep hour (${temporal.dualTimeLabel}). Deduped & ordered #${queueRank} for ${slotDual.dualLabel} — waits strictly for 1:00 ጠዋት (07:00 EAT) Good Morning greeting first.`
+          : `Sleep/closed hours (${temporal.dualTimeLabel}, posts strictly ${startDual}–12:00 AM EAT / 6:00 ሌሊት). Holding #${queueRank} cleanly for ${slotDual.dualLabel}.`;
       activeDecisions.push({
         itemId: candidate.itemId,
         itemKind: candidate.itemKind,
@@ -944,7 +1197,7 @@ export function planAgiDecisionsDeterministically(params: {
         preferredDaypart: 'next_opening',
         scheduledForMs: slotMs,
         queueOrder: queueRank,
-        reasoning: `Outside working hours (${temporal.dualTimeLabel}, window ${startDual}–12:00 AM EAT / 6:00 ሌሊት). Holding #${queueRank} cleanly for ${slotDual.dualLabel}.`,
+        reasoning: holdReason,
       });
       continue;
     }
@@ -966,15 +1219,20 @@ export function planAgiDecisionsDeterministically(params: {
     });
   }
 
-  const startDualLabel = `${formatStandard12hTime(temporal.workingStartHour, 0)} EAT / ${formatEthiopianLocalClock(temporal.workingStartHour, 0).formatted}`;
-  const todayStatus =
-    temporal.isWithinWorkingHours
-      ? `Active ${temporal.currentDaypart} window (${startDualLabel} – 12:00 AM / 6:00 ሌሊት)`
-      : `Quiet off-hours (${temporal.dualTimeLabel}; next window at ${startDualLabel})`;
+  const startDualLabel = `${formatStandard12hTime(temporal.firstPublishHour, 0)} EAT / ${formatEthiopianLocalClock(temporal.firstPublishHour, 0).formatted}`;
+  const todayStatus = temporal.isWithinWorkingHours
+    ? temporal.sleep.phase === 'wind_down'
+      ? `Wind-down notice (${temporal.dualTimeLabel} — finalize today's news before 6:00 ሌሊት / 00:00 EAT)`
+      : temporal.sleep.phase === 'closing_grace'
+        ? `Closing warning (${temporal.dualTimeLabel} — stop new posts by 6:00 ሌሊት / 00:00 EAT, close at 6:10 ሌሊት / 00:10 EAT)`
+        : `Active ${temporal.currentDaypart} window (${startDualLabel} – 12:00 AM / 6:00 ሌሊት)`
+    : temporal.sleep.phase === 'pre_dawn_prep'
+      ? `Pre-dawn prep hour (${temporal.dualTimeLabel}; deduplicating & ordering for ${startDualLabel} Good Morning opening)`
+      : `Sleep closed (${temporal.dualTimeLabel}; zero posts until ${startDualLabel})`;
 
   return {
     decisions: [...activeDecisions, ...rejected],
-    situationAnalysis: `${AGI_ADMIN_TITLE} reviewed ${params.candidates.length} candidate(s) (${activeDecisions.length} active, ${rejected.length} suppressed) with ${params.autonomousPostEnabled ? 'Autonomous Live ON' : 'Safe Schedule Mode'}.`,
+    situationAnalysis: `${AGI_ADMIN_TITLE} reviewed ${params.candidates.length} candidate(s) (${activeDecisions.length} active, ${rejected.length} suppressed) with ${params.autonomousPostEnabled ? 'Autonomous Live ON' : 'Safe Schedule Mode'} · Phase: ${temporal.sleep.phase}.`,
     temporalAssessment: `${temporal.formattedDateTime} · ${todayStatus}${minutesSinceLast !== null ? ` · Last sent ${minutesSinceLast}m ago` : ' · Channel ready for dispatch'}.`,
   };
 }
@@ -1293,6 +1551,8 @@ export async function runAgiAutonomousDirector(params: {
     `- Explicit Dual Clock Reference: ${temporal.formattedDateTime}`,
     `- Current UTC ISO: ${temporal.utcIso} | Unix Epoch (ms): ${nowMs}`,
     `- Active Working Window Right Now: ${temporal.isWithinWorkingHours} (Editorial Daypart: ${temporal.currentDaypart})`,
+    `- Sleep / Wake Phase: ${temporal.sleep.phase} | Allow Channel Post: ${temporal.sleep.allowChannelPost} | Allow Prep Only: ${temporal.sleep.allowPrepOnly} | Working Hours Total: ${temporal.sleep.workingHoursCount}h (06:00–24:00 EAT / 12:00 ጠዋት–6:00 ሌሊት)`,
+    `- SLEEP/WAKE NOTICE: ${temporal.sleep.noticeMessage}`,
     `- Next Opening Window: ${nextOpeningDual.fullDateTimeLabel} [epoch ${temporal.nextOpeningAtMs}]`,
     `- Note on Amharic post time references: When reading Ethiopian time inside Amharic news (e.g. "በ2 ሰዓት ሌሊት" = 8:00 PM EAT, "በ11 ሰዓት ጠዋት" = 5:00 AM EAT, "6:45 ቀን" = 12:45 PM EAT), convert using this exact 6-hour Ethiopian clock relation before deciding staleness or daypart fit.`,
     ``,

@@ -62,7 +62,7 @@ Most items below require **substantial, high-precision markdown upgrades** (syst
 
 ### 1.7 AGI Admin System Prompt & Skill (`prompts/agi-admin-{system-prompt,skill}.md`)
 - [x] Man Utd fan admin persona (`𝙰𝚗𝚍𝚎𝚛 𝙷𝚎𝚛𝚎𝚛𝚊 ➋➊`); Ethiopian time (EAT + 6-hour clock) awareness
-- [ ] Block all autonomous posting 00:00–01:00 EAT inside skill/prompt
+- [x] Block all autonomous posting during sleep hours (`00:00–07:00 EAT` / `6:00 ሌሊት–1:00 ጠዋት`), wind-down notice (`23:00 EAT` / `5:00 ምሽት`), warning (`23:50 EAT` / `5:50 ምሽት`), closed deep sleep with zero LLM calls (`00:10–06:00 EAT` / `6:10–12:00 ሌሊት`), pre-dawn prep hour (`06:00–07:00 EAT` / `12:00–1:00 ጠዋት`), and Good Morning first hook at `07:00 EAT` (`1:00 ጠዋት`) — 18-hour working day
 - [x] Today-only news enforcement (`<24h` & same EAT calendar day, latest 200 sorted newest-first, 7-day memory kept for zero repeats, reject 2-day-old Crystal Palace `ስብስብ` lineup)
 - [x] Single-post-ID + content-fingerprint + in-flight publish guard (`server/publishGuard.ts`) wired across all 5 publishing paths
 - [ ] Self-aware coherent editing/merging/interconnecting of posts

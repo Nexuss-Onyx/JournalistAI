@@ -67,6 +67,7 @@ import {
 } from './server/prompts.js';
 import {
   buildCandidatePool,
+  getSleepWakePhase,
   getTemporalContext,
   isFreshForTodayPublishing,
   MAX_CANDIDATE_POOL_SIZE,
@@ -1264,6 +1265,17 @@ async function processDueScheduledDraftsOnServer(): Promise<number> {
   const targetChannel = sharedWorkspaceState.publisherConfig.targetChannel.trim();
   if (!botToken || !targetChannel) return 0;
 
+  // Hard Ethiopian sleep gate: ZERO channel posts from 00:00 EAT (6:00 ሌሊት) until 07:00 EAT (1:00 ጠዋት).
+  const workingHours = getEffectiveWorkingHours(sharedWorkspaceState.publisherConfig);
+  const sleepState = getSleepWakePhase(now, {
+    timezone: workingHours.timezone,
+    workingStartHour: workingHours.startHour,
+    workingEndHour: workingHours.endHour,
+  });
+  if (!sleepState.allowChannelPost) {
+    return 0;
+  }
+
   const dueDrafts = getDueScheduledDrafts(sharedWorkspaceState.drafts, now);
   if (dueDrafts.length === 0) return 0;
 
@@ -1556,6 +1568,38 @@ async function runAutonomousAgiCycleOnServer(options?: {
     const workingHours = getEffectiveWorkingHours(sharedWorkspaceState.publisherConfig);
     const mtprotoConnected = Boolean(getMtprotoStatusSnapshot().connected);
 
+    // Hard Ethiopian human sleep/wake schedule gate:
+    // - 00:10–05:59 EAT (6:10–11:59 ሌሊት): CLOSED deep sleep — zero LLM calls, queue held untouched.
+    // - 06:00–06:59 EAT (12:00–12:59 ጠዋት): pre-dawn prep — LLM dedup/reorder allowed, zero channel posts.
+    // - 00:00–00:09 EAT (6:00–6:09 ሌሊት): midnight hard no-post stop — settle only, zero channel posts.
+    const sleepState = getSleepWakePhase(nowMs, {
+      timezone: workingHours.timezone,
+      workingStartHour: workingHours.startHour,
+      workingEndHour: workingHours.endHour,
+    });
+    if (!sleepState.allowLlmCalls) {
+      if (sharedWorkspaceState.agiState) {
+        sharedWorkspaceState = {
+          ...sharedWorkspaceState,
+          agiState: {
+            ...sharedWorkspaceState.agiState,
+            lastTemporalNote: sleepState.noticeMessage,
+          },
+          updatedAt: nowMs,
+        };
+        persistWorkspaceState();
+      }
+      return {
+        ok: true,
+        ran: false,
+        skipped: 'sleep_closed',
+        sleepPhase: sleepState.phase,
+        agiState: sharedWorkspaceState.agiState ?? null,
+      };
+    }
+
+    const effectiveExecuteLive = options?.executeLive !== false && sleepState.allowChannelPost;
+
     const { publishedIds, publishedFingerprints } = publishGuard.getPublishedSetsForChannel(
       targetChannel,
       nowMs
@@ -1789,9 +1833,9 @@ async function runAutonomousAgiCycleOnServer(options?: {
         continue;
       }
 
-      if (decision.action === 'post_now') {
+      if (decision.action === 'post_now' && sleepState.allowChannelPost) {
         const canSendLive =
-          options?.executeLive !== false &&
+          effectiveExecuteLive &&
           Boolean(sharedWorkspaceState.publisherConfig.autonomousPostEnabled) &&
           Boolean(botToken) &&
           Boolean(targetChannel);
@@ -1992,14 +2036,17 @@ async function runAutonomousAgiCycleOnServer(options?: {
         continue;
       }
 
-      // schedule_slot or hold_for_window
+      // schedule_slot or hold_for_window (also catches downgraded post_now during pre_dawn_prep / midnight stop)
       const formattedText = bodyText.includes(expectedWatermark)
         ? bodyText
         : applyBottomWatermark(bodyText, watermarkTarget);
+      const minAllowedSlotMs = !sleepState.allowChannelPost
+        ? sleepState.nextFirstPostAtMs
+        : director.temporal.nextOpeningAtMs;
       const targetSlotMs =
         typeof decision.scheduledForMs === 'number' && Number.isFinite(decision.scheduledForMs)
-          ? decision.scheduledForMs
-          : director.temporal.nextOpeningAtMs;
+          ? Math.max(decision.scheduledForMs, !sleepState.allowChannelPost ? sleepState.nextFirstPostAtMs : 0)
+          : minAllowedSlotMs;
 
       upsertDraftEntry({
         id: existingDraft?.id ?? `draft-agi-${sourcePost?.id ?? nowMs}`,
