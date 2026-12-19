@@ -154,9 +154,9 @@ import {
 import {
   CLIENT_SESSION_COOKIE_NAME,
   DEFAULT_COMPOSER_DRAFT,
-  wasmerStorage,
+  diskStorage as wasmerStorage,
   type ClientSessionRecord,
-} from './server/wasmerStorage.js';
+} from './server/diskStorage.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -769,7 +769,6 @@ app.use(express.json({ limit: '25mb' }));
 
 app.get('/api/health', async (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  await wasmerStorage.getPool().catch(() => null);
   res.json({
     ok: true,
     status: 'healthy',

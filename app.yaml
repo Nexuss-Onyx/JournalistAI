@@ -11,9 +11,6 @@ env:
   JOURNALIST_STATE_FILE: /data/journalist-state.json
   WASMER_STORAGE_DIR: /data
   WASMER_MEDIA_DIR: /data/media
-capabilities:
-  database:
-    engine: postgres
 volumes:
 - name: data
   mount: /data
@@ -32,10 +29,8 @@ annotations:
     node_package_name: react-example
     node_remove_native_binaries: true
     node_server: express
-    services:
-    - engine: postgres
-      name: database
+    npm_version: '11'
   anybuild.run/provider: node
   anybuild.run/version: 0.34.0
   wasmer.io/version: 7.6.0
-enableDatabase: true
+enableDatabase: false

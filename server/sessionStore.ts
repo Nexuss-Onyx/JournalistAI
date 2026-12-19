@@ -14,10 +14,9 @@ import {
   type StoryMemoryRecord,
 } from './storyMemory.js';
 import {
-  isWasmerPostgresConfigured,
   resolveVolumeStorageDir,
-  wasmerStorage,
-} from './wasmerStorage.js';
+  diskStorage,
+} from './diskStorage.js';
 
 export const TELEGRAM_BACKUP_COOKIE_NAME = 'ja_tg_session';
 
@@ -298,8 +297,6 @@ export class PersistentSessionStore {
 
   async hydrateFromRemoteOnce(): Promise<boolean> {
     const kv = resolveRemoteKvConfig();
-    const pgConfigured = isWasmerPostgresConfigured();
-    if (!kv && !pgConfigured) return false;
     if (Date.now() - this.lastRemoteHydratedAt < 20_000) {
       return false;
     }
@@ -308,10 +305,7 @@ export class PersistentSessionStore {
     }
     this.remoteHydrationPromise = (async () => {
       try {
-        let rawRemoteState: unknown = null;
-        if (pgConfigured) {
-          rawRemoteState = await wasmerStorage.loadAppStateFromPostgres();
-        }
+        let rawRemoteState: unknown = await diskStorage.loadAppState().catch(() => null);
         if (!rawRemoteState && kv) {
           const res = await fetch(`${kv.url}/get/${encodeURIComponent(kv.key)}`, {
             headers: { Authorization: `Bearer ${kv.token}` },
@@ -406,9 +400,7 @@ export class PersistentSessionStore {
           }
         }
 
-        if (isWasmerPostgresConfigured()) {
-          await wasmerStorage.saveAppStateToPostgres(stateToPersist).catch(() => false);
-        }
+        await diskStorage.saveAppState(stateToPersist).catch(() => false);
 
         const kv = resolveRemoteKvConfig();
         if (kv) {
