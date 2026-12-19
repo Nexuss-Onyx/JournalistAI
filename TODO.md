@@ -14,7 +14,8 @@ Most items below require **substantial, high-precision markdown upgrades** (syst
 - [x] Enforce **context-first idiom & reference translation** (translate meaning & cultural context instead of blind phonetic loanwords like `ጁንገሉ` when `ጫካው` is clear)
 - [x] Enforce **whole-sentence comprehension self-check**: read every headline and sentence back as an Ethiopian teen fan; if ANY phrase is confusing (`ከዚህ ሰልፍ አስቀድሞ`, `የከፍተኛ ከ18 ዓመት በታች`), rewrite cleanly from the true English meaning
 - [x] Keep strict direct speech (`«...»` / `"..."`), casual singular `he`/`she` verbs (`ቢያደርገውም`, `ጽፏል`, `አለ`), and pure Ethiopic output hygiene
-- [ ] Add Man United family voice & ban meta-laughing / auto-hashtags (align with Phase 1.3–1.4 below)
+- [x] **Item 3 — Man United Family Voice & Zero Self-Mocking**: act as a true, loyal Red fan posting for the Man United family — NEVER put `🤣`/`😂`/`😅`/`🤡`/`💀` at the start of statements or laugh/joke at Manchester United's pain, bad runs, or rival criticism (`ማት ሎው`, `"መጥፎ ሩጫ መስበር / ያ ሰባሪ ሆኖ የተገኘው"`)
+- [ ] Ban auto-hashtags everywhere outside explicit source markers (align with Phase 1.3–1.4 below)
 
 ### 1.2 Translation & Football Transliteration Skill (`prompts/translation-transliteration.md`)
 - [x] Contextual idiom rule: `"take me back to the jungle"` (Rooney jungle show context) → **`ወደ ጫካው መልሱኝ።`** (NOT confusing `ወደ ጁንገሉ መልሱኝ።`)

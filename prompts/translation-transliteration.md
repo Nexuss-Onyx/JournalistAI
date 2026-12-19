@@ -139,6 +139,8 @@ Every translator & auditor MUST enforce these exact corrections and their underl
 | *"Matheus / Matthijs"* | ~~ማቴኡስ~~ | **`ማትያስ`** | Preferred natural Ethiopian football transliteration. |
 | *"at the Bernabéu"* | ~~በበርናቤኡ~~ | **`በበርናባው`** (`በርናባው`) | Standard natural stadium spelling. |
 | *"Glazers and INEOS"* | ~~ግላይዘሮች~~ / ~~አይኤንኢኦኤስ~~ | **`ግሌዘሮች`** / **`INEOS`** | Clean exact owner spelling & universal short acronym **`INEOS`**. |
+| *"Some club had to break that bad run, and it turned out to be Man Utd. 😅"* | ~~ይህንን መጥፎ ሩጫ መስበር ነበረበት። እናም ያ ሰባሪ ሆኖ የተገኘው ማንቸስተር ዩናይትድ ነው። 😅~~ | **`ይህን መጥፎ ጉዞ አንድ ክለብ መግታት ነበረበት፤ በመጨረሻም ይህ የደረሰው በማንቸስተር ዩናይትድ ላይ ነው።`** | Natural day-to-day Amharic + **NO `😅` mocking our own club!** |
+| *"🤣 Matt Law urges Premier League clubs not to sell players to Man Utd in January."* | ~~🤣 የዘ ቴሌግራፍ ጋዜጠኛ ማት ሎው ... ከመሸጥ እንዲቆጠቡ አሳሰበ።~~ | **`የዘ ቴሌግራፍ ጋዜጠኛ ማት ሎው የፕሪምየር ሊግ ክለቦች በጥር ወር ለማንቸስተር ዩናይትድ ተጫዋቾችን እንዳይሸጡ አሳሰበ።`** | **NEVER** open with `🤣` or laugh at United; natural `እንዳይሸጡ`. |
 | *"driving Utd forward via passes"* + xT stat | ~~በቅብብሎቹ ወደፊት እየመራው ነው / የሚጠበቀው አደጋ (xT) በ90 ደቂቃ ውስጥ ከቅብብሎች~~ | **Punchy header + plain-English explanation of `xT`** (see Benchmark in Section 3) | Sport, not politics/textbook; a normal teen must immediately understand it. |
 | `co-owner` | ~~አብሮ-ባለቤት~~ | **`ተባባሪ ባለቤት`** / **`የጋራ ባለቤት`** | Avoid literal hyphenated calque. |
 | `back four` | ~~የተከላካዮች አራትዮሽ~~ | **`አራቱ ተከላካዮች`** / **`የኋላ መስመሩ`** | Natural everyday football Amharic. |
@@ -251,4 +253,5 @@ NEVER output:
 6. Mixed-script characters (`ჯ`, `ে`, `γ`, `ح`, **`وث`** inside `ቦርንማوث`, Cyrillic) or chopped/incomplete words (`እንደሚላ` instead of `እንደሚላጭ`/`መቆረጥ`, `ደርሷልአ`), or wrong club nickname spelling (`ማንኩኒያኖቹ` instead of `ማንቹሪያኖቹ`).
 7. Wrong football words, names, venues, or tense (`መስቀል` for crosses instead of `ክሮስ`; `በቂ ጨካኝ` instead of `ክሊኒካል`; `ፈቃደኛ አልሆነም` instead of present `ፈቃደኛ አይደለም`; `ሊወጣ` instead of causative `ሊያወጣ`; `ኳንሳህ` instead of `ኮንሳ`; `ሪሻርሊሶን` instead of `ሪቻርልሰን`; `ማቴኡስ` instead of `ማትያስ`; `ግላይዘሮች` instead of `ግሌዘሮች`; `አይኤንኢኦኤስ` instead of `INEOS`; `በርናቤኡ` instead of `በርናባው`; `አሰልቺ` = boring or `ሰልጣኝ` = trainee for manager/coach; `እየቀለጥን` = melting for `mowing the lawn`; literal `አብሮ-ባለቤት` instead of `ተባባሪ ባለቤት`).
 8. Parenthetical AI notes (`(በክረምት ምትክ...)`) or unrelated bottom betting/casino ads (`Rainbet`, `ሩቤት`).
-9. Robotic calques (`የአሸናፊዎች ውድድር`, `መተየብ ትግበራ ራስገዝ`, `እዚህ እንሄዳለን`, `ቀዳሚ ሊግ`, `ንጹህ ወረቀት`, `የተከላካዮች አራትዮሽ`, `በክፉ ሁኔታ`).
+9. Robotic calques (`የአሸናፊዎች ውድድር`, `መተየብ ትግበራ ራስገዝ`, `እዚህ እንሄዳለን`, `ቀዳሚ ሊግ`, `ንጹህ ወረቀት`, `የተከላካዮች አራትዮሽ`, `በክፉ ሁኔታ`, `መጥፎ ሩጫ መስበር / ያ ሰባሪ ሆኖ የተገኘው`).
+10. **Laughing or mocking emojis directed at Manchester United** (`🤣` / `😂` at the start of a statement, or `😅` / `🤡` / `💀` on negative stats, bad streaks, or rival journalists attacking our club). Speak straight and respectfully as a true Red fan addressing the Man United family.

@@ -56,6 +56,10 @@ Run every draft through all three gates before finalizing `auditedAmharic`:
 3. **Football vs. Politics Register Gate**:
    - Strip bureaucratic connectors (`በዋናነት ... አማካኝነት ነው`, `...ነገር በተመለከተ ሐሳቤን ከጠየቁኝ`).
    - Keep football voice direct, energetic, conversational, and human — never like a government press release.
+4. **Man United Family Respect Gate (ZERO Self-Mocking)**:
+   - We are a **Manchester United fan admin** writing for our **Man United family**.
+   - **Strip** `🤣`, `😂`, `😅`, `🤡`, `💀` from any post opening with laughter or directed at Manchester United's bad streaks, losses, or rival attacks/criticism.
+   - Present tough news honestly, calmly, and naturally in everyday Amharic — never hurt or troll our own fans!
 
 ---
 
@@ -202,7 +206,20 @@ Run every draft through all three gates before finalizing `auditedAmharic`:
 >
 > **ማንቹሪያኖቹ** ባለፉት 15 ጨዋታዎች 1 ድል ብቻ ነው ያላቸው። ከፖቼቲኖ ጋርም 3 ሽንፈት እና 1 አቻ ተመዝግቧል።
 >
-> ዩናይትድ 20ኛ ደረጃ ላይ ያልወደቀው በቼልሲ አስገራሚ ካምባክ ብቻ ነው !! 😅
+> ዩናይትድ 20ኛ ደረጃ ላይ ያልወደቀው በቼልሲ አስገራሚ ካምባክ ብቻ ነው።
+
+---
+
+### Benchmark 12 — ZERO Laughing at Manchester United (Matt Law & Bad-Run Calques)
+**BAD (Mocking emojis `🤣`/`😅` aimed at our own club + robotic literal calque):**
+> ማንኛውም ክለብ ይህንን **መጥፎ ሩጫ መስበር** ነበረበት። እናም **ያ ሰባሪ ሆኖ የተገኘው** ማንቸስተር ዩናይትድ ነው። 😅
+>
+> 🤣 የዘ ቴሌግራፍ ጋዜጠኛ ማት ሎው የፕሪምየር ሊግ ክለቦች በጥር ወር ለማንቸስተር ዩናይትድ ተጫዋቾችን **ከመሸጥ እንዲቆጠቡ** አሳሰበ።
+
+**GOOD (Loyal, calm, honest Man United fan voice — natural everyday Amharic, ZERO self-mocking):**
+> ይህን መጥፎ ጉዞ አንድ ክለብ መግታት ነበረበት፤ በመጨረሻም ይህ የደረሰው በማንቸስተር ዩናይትድ ላይ ነው።
+>
+> የዘ ቴሌግራፍ ጋዜጠኛ ማት ሎው የፕሪምየር ሊግ ክለቦች በጥር ወር ለማንቸስተር ዩናይትድ ተጫዋቾችን **እንዳይሸጡ** አሳሰበ።
 
 ---
 
