@@ -443,3 +443,109 @@ test('processUpcomingPostsPipeline normalizes custom emoji artifacts before Redu
   assert.ok(result.posts[1].text.includes('🚨'));
 });
 
+test('processUpcomingPostsPipeline runs translateAndPolishBatch for multiple standard posts, catches intra-batch duplicates, and falls back sequentially on omitted items', async () => {
+  let batchCalls = 0;
+  let sequentialTranslateCount = 0;
+  const acceptedKeys: string[] = [];
+
+  const posts = [
+    makeRawPost({ id: 'msg-b1', messageId: 601, text: 'United track Benfica left-back for January.' }),
+    makeRawPost({ id: 'msg-b2', messageId: 602, text: 'United also keen on Benfica left-back in January.' }),
+    makeRawPost({ id: 'msg-b3', messageId: 603, text: 'Mainoo back in full Carrington training today.' }),
+  ];
+
+  const result = await processUpcomingPostsPipeline({
+    rawPosts: posts,
+    checkRedundancy: async (post) => makeApprovedVerdict({ storyKey: `sk-${post.id}` }),
+    checkPostTranslationRedundancy: async ({ post, initialVerdict }) => {
+      if (post.id === 'msg-b2' && acceptedKeys.includes('msg-b1')) {
+        return makeApprovedVerdict({
+          accepted: false,
+          verdict: 'reject_duplicate',
+          polisherMode: 'none',
+          reason: 'Duplicate of earlier batch item msg-b1',
+        });
+      }
+      return initialVerdict;
+    },
+    translateAndPolishBatch: async (batchItems) => {
+      batchCalls += 1;
+      assert.equal(batchItems.length, 3);
+      return {
+        ok: true,
+        outputs: [
+          {
+            itemId: 'msg-b1',
+            rejected: false,
+            englishText: 'United track Benfica left-back for January.',
+            amharicText: 'ዩናይትድ የቤንፊካ የግራ ተከላካይን እየተከታተለ ነው።',
+            polishedText: 'ዩናይትድ የቤንፊካ የግራ ተከላካይን እየተከታተለ ነው።\n\n@united_editor\n@united_editor',
+            summary: 'Benfica LB tracked',
+            entities: ['Benfica'],
+            claims: ['tracking'],
+            uniqueMarkers: [],
+            reportedBy: [],
+            sourceKind: 'transfer',
+            storyKey: 'sk-msg-b1',
+            coherenceFixes: [],
+            archetype: 'summary_headline',
+            editSummary: '',
+          },
+          {
+            itemId: 'msg-b2',
+            rejected: false,
+            englishText: 'United keen on Benfica left-back.',
+            amharicText: 'ዩናይትድ የቤንፊካ ተከላካይን ይፈልጋል።',
+            polishedText: 'ዩናይትድ የቤንፊካ ተከላካይን ይፈልጋል።\n\n@united_editor\n@united_editor',
+            summary: 'Benfica LB echo',
+            entities: ['Benfica'],
+            claims: ['keen'],
+            uniqueMarkers: [],
+            reportedBy: [],
+            sourceKind: 'transfer',
+            storyKey: 'sk-msg-b2',
+            coherenceFixes: [],
+            archetype: 'summary_headline',
+            editSummary: '',
+          },
+          // Intentionally omit msg-b3 to verify automatic sequential fallback
+        ],
+      };
+    },
+    translatePost: async (raw) => {
+      sequentialTranslateCount += 1;
+      return {
+        amharicText: 'ሜይኑ ወደ ካሪንግተን ልምምድ ተመልሷል።',
+        englishText: raw,
+        isEnglishSource: true,
+      };
+    },
+    auditCoherence: async ({ amharicText }) => ({
+      ok: true,
+      auditedAmharic: amharicText,
+      issuesFixed: [],
+      auditSummary: 'Clean',
+      usedFallback: false,
+    }),
+    polishFinal: async ({ amharicText }) => ({
+      ok: true,
+      polishedText: `${amharicText}\n\n@united_editor\n@united_editor`,
+      archetype: 'summary_headline',
+      editSummary: 'Polished',
+      usedFallback: false,
+    }),
+    onPostAccepted: ({ post }) => {
+      acceptedKeys.push(post.id);
+    },
+  });
+
+  assert.equal(batchCalls, 1);
+  assert.equal(sequentialTranslateCount, 1);
+  assert.equal(result.consistencyRejectedCount, 1);
+  assert.equal(result.posts.length, 2);
+  assert.deepEqual(
+    result.posts.map((p) => p.id),
+    ['msg-b3', 'msg-b1']
+  );
+  assert.equal(result.haltedForPauseOrError, false);
+});

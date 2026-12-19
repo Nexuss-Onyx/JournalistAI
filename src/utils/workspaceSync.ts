@@ -102,8 +102,20 @@ function mergeById<T extends { id: string }>(primary: T[], secondary: T[]): T[] 
 function mergeDraftRecord(primary: DraftPost, secondary: DraftPost): DraftPost {
   const primaryPublished = primary.status === 'published';
   const secondaryPublished = secondary.status === 'published';
-  if (secondaryPublished && !primaryPublished) return { ...primary, ...secondary };
-  if (primaryPublished && !secondaryPublished) return { ...secondary, ...primary };
+  if (secondaryPublished && !primaryPublished) {
+    return {
+      ...primary,
+      ...secondary,
+      replyToMessageId: secondary.replyToMessageId ?? primary.replyToMessageId ?? null,
+    };
+  }
+  if (primaryPublished && !secondaryPublished) {
+    return {
+      ...secondary,
+      ...primary,
+      replyToMessageId: primary.replyToMessageId ?? secondary.replyToMessageId ?? null,
+    };
+  }
 
   const winner =
     (primary.updatedAt ?? 0) >= (secondary.updatedAt ?? 0) ? primary : secondary;
@@ -113,6 +125,7 @@ function mergeDraftRecord(primary: DraftPost, secondary: DraftPost): DraftPost {
     ...winner,
     publishedAt: winner.publishedAt ?? loser.publishedAt ?? null,
     telegramMessageId: winner.telegramMessageId ?? loser.telegramMessageId ?? null,
+    replyToMessageId: winner.replyToMessageId ?? loser.replyToMessageId ?? null,
   };
 }
 

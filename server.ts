@@ -117,6 +117,7 @@ import {
   applyDeterministicCoherenceFixes,
   runCoherenceAuditAgent,
 } from './server/coherenceAgent.js';
+import { runBatchEditorial } from './server/batchEditorialAgent.js';
 import {
   runConsistencyVerdictAgent,
   type PolisherMode,
@@ -1505,6 +1506,7 @@ async function processDueScheduledDraftsOnServer(): Promise<number> {
         targetChannel,
         text: finalText,
         mediaItems: nextDraft.mediaItems,
+        replyToMessageId: nextDraft.replyToMessageId ?? null,
         downloadMtprotoMediaFn: downloadMtprotoMessageMedia,
       });
     } catch (err) {
@@ -2089,10 +2091,12 @@ async function runAutonomousAgiCycleOnServer(options?: {
         continue;
       }
 
-      if (
-        (decision.action === 'post_now' || decision.action === 'reply_continue') &&
-        sleepState.allowChannelPost
-      ) {
+      const isImmediateDispatch =
+        decision.action === 'post_now' ||
+        (decision.action === 'reply_continue' &&
+          (!decision.scheduledForMs || decision.scheduledForMs <= nowMs));
+
+      if (isImmediateDispatch && sleepState.allowChannelPost) {
         const canSendLive =
           effectiveExecuteLive &&
           Boolean(sharedWorkspaceState.publisherConfig.autonomousPostEnabled) &&
@@ -2237,6 +2241,7 @@ async function runAutonomousAgiCycleOnServer(options?: {
               queueOrder: undefined,
               pacingReason: undefined,
               telegramMessageId: pubResult.messageId ?? null,
+              replyToMessageId: decision.replyToMessageId ?? existingDraft?.replyToMessageId ?? null,
               sourcePostId,
               sourceViewsCount,
               storyThreadId,
@@ -2278,6 +2283,7 @@ async function runAutonomousAgiCycleOnServer(options?: {
           pacingReason: sharedWorkspaceState.publisherConfig.autonomousPostEnabled
             ? `Priority #1 (${AGI_ADMIN_TITLE}) — awaiting bot admin verification`
             : `Priority #1 (${AGI_ADMIN_TITLE}) — ready for live send`,
+          replyToMessageId: decision.replyToMessageId ?? existingDraft?.replyToMessageId ?? null,
           sourcePostId,
           sourceViewsCount,
           storyThreadId,
@@ -2297,7 +2303,7 @@ async function runAutonomousAgiCycleOnServer(options?: {
         continue;
       }
 
-      // schedule_slot or hold_for_window (also catches downgraded post_now during pre_dawn_prep / midnight stop)
+      // schedule_slot, hold_for_window, or deferred reply_continue (plus downgraded off-hours actions)
       const formattedText = bodyText.includes(expectedWatermark)
         ? bodyText
         : applyBottomWatermark(bodyText, watermarkTarget);
@@ -2322,6 +2328,7 @@ async function runAutonomousAgiCycleOnServer(options?: {
         scheduledFor: targetSlotMs,
         queueOrder: decision.queueOrder > 0 ? decision.queueOrder : undefined,
         pacingReason: decision.reasoning,
+        replyToMessageId: decision.replyToMessageId ?? existingDraft?.replyToMessageId ?? null,
         sourcePostId,
         sourceViewsCount,
         storyThreadId,
@@ -3573,6 +3580,18 @@ async function fetchSingleChannelPoll(
             skipCoherenceAudit: true,
             hasMedia: Boolean(post && post.mediaItems.length > 0),
           }),
+        translateAndPolishBatch: async (batchItems) =>
+          runBatchEditorial({
+            pool,
+            watermarkHandle: activeWatermark,
+            posts: batchItems.map((item) => ({
+              itemId: item.post.id,
+              originalText: item.rawOriginal,
+              channelHandle: item.post.channelHandle,
+              channelName: item.post.channelName,
+              hasMedia: item.post.mediaItems.length > 0,
+            })),
+          }),
         auditCoherence: async ({ amharicText, sourceText, englishText }) => {
           const audited = await runCoherenceAuditAgent({
             pool,
@@ -3868,8 +3887,40 @@ async function pollTargetsSequentiallyOrBounded(
   return results;
 }
 
+function extractCronToken(req: express.Request): string {
+  const authHeader =
+    typeof req.headers.authorization === 'string' ? req.headers.authorization.trim() : '';
+  if (authHeader.toLowerCase().startsWith('bearer ')) {
+    return authHeader.slice(7).trim();
+  }
+  const headerToken =
+    typeof req.headers['x-cron-secret'] === 'string' ? req.headers['x-cron-secret'].trim() : '';
+  if (headerToken) return headerToken;
+  if (typeof req.query.secret === 'string' && req.query.secret.trim()) {
+    return req.query.secret.trim();
+  }
+  if (req.body && typeof req.body.secret === 'string' && req.body.secret.trim()) {
+    return req.body.secret.trim();
+  }
+  return '';
+}
+
+function isAuthorizedCronRequest(req: express.Request): boolean {
+  const expectedSecret = (process.env.CRON_SECRET || '').trim();
+  if (!expectedSecret) return true;
+  const provided = extractCronToken(req);
+  if (!provided) return false;
+  const a = Buffer.from(provided, 'utf8');
+  const b = Buffer.from(expectedSecret, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
 const handleCronRefresh: express.RequestHandler = async (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
+  if (!isAuthorizedCronRequest(req)) {
+    res.status(401).json({ ok: false, error: 'Unauthorized cron request.' });
+    return;
+  }
   try {
     await syncSharedStateFromRemote(req, res);
     const pool = getSyncedGeminiPool();
@@ -3903,7 +3954,14 @@ const handleCronRefresh: express.RequestHandler = async (req, res) => {
       lastSyncedAt = new Date().toISOString();
     }
 
-    await processDueScheduledDraftsOnServer().catch(() => 0);
+    const scheduledPublishedCount = await processDueScheduledDraftsOnServer().catch(() => 0);
+    const agiCycleResult =
+      sharedWorkspaceState.publisherConfig.autonomousPostEnabled && !pool.isPaused()
+        ? await runAutonomousAgiCycleOnServer({
+            executeLive: true,
+            reason: 'cron_refresh',
+          }).catch(() => null)
+        : null;
 
     res.json({
       ok: true,
@@ -3914,6 +3972,8 @@ const handleCronRefresh: express.RequestHandler = async (req, res) => {
       sessionConfigured: status.sessionConfigured,
       error: status.error,
       lastSyncedAt,
+      scheduledPublishedCount,
+      agiRan: Boolean(agiCycleResult && 'ran' in agiCycleResult && agiCycleResult.ran),
       aiWarning: pool.getStatus(),
       ...(results ? { results } : {}),
     });
@@ -3924,7 +3984,10 @@ const handleCronRefresh: express.RequestHandler = async (req, res) => {
   }
 };
 
-app.route('/api/telegram/cron-refresh').get(handleCronRefresh).post(handleCronRefresh);
+app
+  .route(['/api/telegram/cron-refresh', '/api/cron/refresh'])
+  .get(handleCronRefresh)
+  .post(handleCronRefresh);
 
 async function intakeSingleChannelToRawQueue(
   cleanChannel: string,
@@ -4143,6 +4206,18 @@ async function processNextRawQueueItemOnServer(targetPostId?: string | null): Pr
         translatePostWithEditorialSkill(rawOriginal, {
           skipCoherenceAudit: true,
           hasMedia: Boolean(post && post.mediaItems.length > 0),
+        }),
+      translateAndPolishBatch: async (batchItems) =>
+        runBatchEditorial({
+          pool,
+          watermarkHandle: activeWatermark,
+          posts: batchItems.map((item) => ({
+            itemId: item.post.id,
+            originalText: item.rawOriginal,
+            channelHandle: item.post.channelHandle,
+            channelName: item.post.channelName,
+            hasMedia: item.post.mediaItems.length > 0,
+          })),
         }),
       auditCoherence: async ({ amharicText, sourceText, englishText }) => {
         const audited = await runCoherenceAuditAgent({

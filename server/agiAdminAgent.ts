@@ -1388,6 +1388,7 @@ export function mergeDirectorAiResult(params: {
   }
 
   let postNowUsed = false;
+  let replyContinueImmediateUsed = false;
   let lastScheduledSlotMs = nowMs;
   const minSlotGapMs = 20 * 60_000;
 
@@ -1469,6 +1470,7 @@ export function mergeDirectorAiResult(params: {
     let targetTelegramMessageId: number | null = null;
     let replyToMessageId: number | null = null;
     let editedPostText: string | null = null;
+    let deferredReplyContinue = false;
 
     if (action === 'edit_existing') {
       const reqMemId =
@@ -1509,8 +1511,17 @@ export function mergeDirectorAiResult(params: {
       if (groundedReplyId) {
         targetMemoryId = reqMemId || null;
         replyToMessageId = groundedReplyId;
+        const requestedDeferredOffset =
+          typeof aiPick.scheduledOffsetMinutes === 'number' &&
+          Number.isFinite(aiPick.scheduledOffsetMinutes) &&
+          aiPick.scheduledOffsetMinutes >= 5;
         if (!temporal.isWithinWorkingHours) {
           action = 'hold_for_window';
+          deferredReplyContinue = true;
+        } else if (requestedDeferredOffset || replyContinueImmediateUsed) {
+          deferredReplyContinue = true;
+        } else {
+          replyContinueImmediateUsed = true;
         }
       } else {
         // Missing/hallucinated reply ID -> degrade cleanly to normal queued/post flow
@@ -1527,7 +1538,7 @@ export function mergeDirectorAiResult(params: {
     }
 
     let scheduledForMs: number | null = null;
-    if (action === 'schedule_slot' || action === 'hold_for_window') {
+    if (action === 'schedule_slot' || action === 'hold_for_window' || deferredReplyContinue) {
       const offsetMin =
         typeof aiPick.scheduledOffsetMinutes === 'number' &&
         Number.isFinite(aiPick.scheduledOffsetMinutes) &&
@@ -1537,9 +1548,12 @@ export function mergeDirectorAiResult(params: {
       const rawTargetMs =
         offsetMin !== null
           ? nowMs + offsetMin * 60_000
-          : (det.scheduledForMs ?? temporal.nextOpeningAtMs);
+          : deferredReplyContinue && temporal.isWithinWorkingHours
+            ? nowMs + 5 * 60_000
+            : (det.scheduledForMs ?? temporal.nextOpeningAtMs);
+      const minConsecutiveGapMs = deferredReplyContinue && temporal.isWithinWorkingHours ? 5 * 60_000 : minSlotGapMs;
       const clampedMs = clampIntoWorkingWindow(
-        Math.max(rawTargetMs, lastScheduledSlotMs + minSlotGapMs),
+        Math.max(rawTargetMs, lastScheduledSlotMs + minConsecutiveGapMs),
         temporal
       );
       scheduledForMs = clampedMs;
@@ -1552,10 +1566,14 @@ export function mergeDirectorAiResult(params: {
       action,
       urgency,
       preferredDaypart:
-        action === 'post_now' || action === 'edit_existing' ? 'now' : preferredDaypart,
+        action === 'post_now' ||
+        action === 'edit_existing' ||
+        (action === 'reply_continue' && !deferredReplyContinue)
+          ? 'now'
+          : preferredDaypart,
       scheduledForMs,
       queueOrder:
-        action === 'schedule_slot' || action === 'hold_for_window'
+        action === 'schedule_slot' || action === 'hold_for_window' || deferredReplyContinue
           ? typeof aiPick.queueOrder === 'number' && aiPick.queueOrder > 0
             ? Math.floor(aiPick.queueOrder)
             : det.queueOrder
@@ -1576,7 +1594,12 @@ export function mergeDirectorAiResult(params: {
   }
 
   const queuedSorted = mergedDecisions
-    .filter((d) => d.action === 'schedule_slot' || d.action === 'hold_for_window')
+    .filter(
+      (d) =>
+        d.action === 'schedule_slot' ||
+        d.action === 'hold_for_window' ||
+        (d.action === 'reply_continue' && d.scheduledForMs !== null)
+    )
     .sort((a, b) => (a.scheduledForMs ?? 0) - (b.scheduledForMs ?? 0));
   queuedSorted.forEach((d, idx) => {
     d.queueOrder = idx + 1;

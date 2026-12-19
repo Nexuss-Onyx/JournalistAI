@@ -1,9 +1,12 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { applyDeterministicCoherenceFixes } from './coherenceAgent.js';
 import { isThinkingUnsupportedError, type GeminiKeyPool } from './geminiKeyPool.js';
 import {
+  applyBottomWatermark,
+  buildCoherenceAuditorSystemInstruction,
   buildFinalJournalistSystemInstruction,
-  loadCoherenceAuditorPrompts,
-  loadEditorialPrompts,
+  buildTranslationSystemInstruction,
+  normalizeWatermarkHandle,
 } from './prompts.js';
 
 export interface BatchEditorialInput {
@@ -63,13 +66,11 @@ function asStringList(value: unknown): string[] {
 }
 
 function buildSystemInstruction(watermarkHandle: string): string {
-  const translation = loadEditorialPrompts();
-  const coherence = loadCoherenceAuditorPrompts();
+  const normalizedHandle = normalizeWatermarkHandle(watermarkHandle);
   return [
-    translation.systemPrompt,
-    translation.translationSkill,
-    buildFinalJournalistSystemInstruction(watermarkHandle),
-    coherence.systemPrompt,
+    buildTranslationSystemInstruction(),
+    buildFinalJournalistSystemInstruction(normalizedHandle),
+    buildCoherenceAuditorSystemInstruction(false),
     [
       'BATCH EDITORIAL MODE — handle EVERY item independently in ONE response.',
       'For each item perform, in order, the full editorial chain you already know:',
@@ -77,7 +78,7 @@ function buildSystemInstruction(watermarkHandle: string): string {
       '2) translate line-by-line into clean native football English (englishText) and extract the hidden-memory fields,',
       '3) translate ONLY that English into natural everyday Ethiopian Amharic (amharicText) with casual singular verbs, spaced names, pure Ethiopic script and exact line breaks,',
       '4) apply Amharic coherence/spelling/naturalness fixes,',
-      '5) transform into a polished human Telegram post (polishedText) ending with a blank line and the stacked watermark.',
+      `5) transform into a polished human Telegram post (polishedText) ending with a blank line and the stacked ${normalizedHandle} watermark.`,
       'NEVER merge items, NEVER copy facts between items, NEVER reuse another item\'s names, numbers, quotes, or storyKey.',
       'Return ONLY a JSON object: {"items":[...]} with exactly one entry per supplied itemId, in the supplied order.',
     ].join('\n'),
@@ -202,6 +203,7 @@ export async function runBatchEditorial(params: {
     return { ok: false, outputs: [], error: result.error ?? 'Batch editorial returned no items.' };
   }
 
+  const normalizedHandle = normalizeWatermarkHandle(params.watermarkHandle);
   const suppliedIds = new Set(params.posts.map((p) => p.itemId));
   const seen = new Set<string>();
   const outputs: BatchEditorialOutput[] = [];
@@ -211,12 +213,28 @@ export async function runBatchEditorial(params: {
     const itemId = raw.itemId.trim();
     if (!suppliedIds.has(itemId) || seen.has(itemId)) continue;
     seen.add(itemId);
+    const rejected = Boolean(raw.rejected);
+    const rawAmharic = typeof raw.amharicText === 'string' ? raw.amharicText.trim() : '';
+    const rawPolished = typeof raw.polishedText === 'string' ? raw.polishedText.trim() : '';
+    const amharicText = rejected
+      ? ''
+      : applyDeterministicCoherenceFixes(rawAmharic, { preserveFormatting: false }) || rawAmharic;
+    let polishedText = rejected
+      ? ''
+      : applyDeterministicCoherenceFixes(rawPolished || amharicText, {
+          preserveFormatting: true,
+          watermarkHandle: normalizedHandle,
+        });
+    if (!rejected && polishedText && !polishedText.includes(normalizedHandle)) {
+      polishedText = applyBottomWatermark(polishedText, normalizedHandle);
+    }
+
     outputs.push({
       itemId,
-      rejected: Boolean(raw.rejected),
+      rejected,
       englishText: typeof raw.englishText === 'string' ? raw.englishText.trim() : '',
-      amharicText: typeof raw.amharicText === 'string' ? raw.amharicText.trim() : '',
-      polishedText: typeof raw.polishedText === 'string' ? raw.polishedText.trim() : '',
+      amharicText,
+      polishedText,
       summary: typeof raw.summary === 'string' ? raw.summary.trim() : '',
       entities: asStringList(raw.entities),
       claims: asStringList(raw.claims),

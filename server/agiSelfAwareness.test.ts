@@ -266,3 +266,120 @@ test('upsertAgiReflectionNotes deduplicates lessons and caps rolling memory', ()
 
   assert.equal(sanitizeAgiReflectionNote({ lesson: 'too short' }), null);
 });
+
+test('mergeDirectorAiResult preserves replyToMessageId and scheduledForMs on deferred or off-hours reply_continue', () => {
+  const mem = makeMemory();
+  const workingTemporal = getTemporalContext(NOW_EAT_NOON);
+  const offHoursNow = Date.parse('2026-12-19T00:15:00.000Z'); // 03:15 EAT (sleep hours)
+  const offHoursTemporal = getTemporalContext(offHoursNow);
+
+  const deferredMerged = mergeDirectorAiResult({
+    raw: {
+      decisions: [
+        {
+          itemId: 'post:rooney-part2',
+          action: 'reply_continue',
+          urgency: 'normal',
+          preferredDaypart: 'now',
+          scheduledOffsetMinutes: 0,
+          queueOrder: 1,
+          targetMemoryId: 'mem-rooney-1',
+          replyToMessageId: 5102,
+          reasoning: 'Immediate Part 2 reply.',
+        },
+        {
+          itemId: 'post:rooney-part3',
+          action: 'reply_continue',
+          urgency: 'normal',
+          preferredDaypart: 'lunch',
+          scheduledOffsetMinutes: 8,
+          queueOrder: 2,
+          targetMemoryId: 'mem-rooney-1',
+          replyToMessageId: 5102,
+          reasoning: 'Deferred Part 3 reply spaced 8m later.',
+        },
+      ],
+    },
+    deterministicPlan: {
+      situationAnalysis: 'det',
+      temporalAssessment: 'det',
+      decisions: [
+        {
+          itemId: 'post:rooney-part2',
+          itemKind: 'post',
+          action: 'schedule_slot',
+          urgency: 'normal',
+          preferredDaypart: 'lunch',
+          scheduledForMs: NOW_EAT_NOON + 10 * 60_000,
+          queueOrder: 1,
+          reasoning: 'det',
+        },
+        {
+          itemId: 'post:rooney-part3',
+          itemKind: 'post',
+          action: 'schedule_slot',
+          urgency: 'normal',
+          preferredDaypart: 'lunch',
+          scheduledForMs: NOW_EAT_NOON + 25 * 60_000,
+          queueOrder: 2,
+          reasoning: 'det',
+        },
+      ],
+    },
+    temporal: workingTemporal,
+    nowMs: NOW_EAT_NOON,
+    weekMemories: [mem],
+  });
+
+  const part2 = deferredMerged.decisions.find((d) => d.itemId === 'post:rooney-part2');
+  const part3 = deferredMerged.decisions.find((d) => d.itemId === 'post:rooney-part3');
+  assert.equal(part2?.action, 'reply_continue');
+  assert.equal(part2?.scheduledForMs, null);
+  assert.equal(part2?.replyToMessageId, 5102);
+
+  assert.equal(part3?.action, 'reply_continue');
+  assert.equal(part3?.replyToMessageId, 5102);
+  assert.ok(typeof part3?.scheduledForMs === 'number' && part3.scheduledForMs >= NOW_EAT_NOON + 8 * 60_000);
+
+  const offHoursMerged = mergeDirectorAiResult({
+    raw: {
+      decisions: [
+        {
+          itemId: 'post:rooney-morning',
+          action: 'reply_continue',
+          urgency: 'normal',
+          preferredDaypart: 'morning',
+          scheduledOffsetMinutes: 0,
+          queueOrder: 1,
+          targetMemoryId: 'mem-rooney-1',
+          replyToMessageId: 5102,
+          reasoning: 'Continue Rooney thread at morning opening.',
+        },
+      ],
+    },
+    deterministicPlan: {
+      situationAnalysis: 'det',
+      temporalAssessment: 'det',
+      decisions: [
+        {
+          itemId: 'post:rooney-morning',
+          itemKind: 'post',
+          action: 'hold_for_window',
+          urgency: 'normal',
+          preferredDaypart: 'next_opening',
+          scheduledForMs: offHoursTemporal.nextOpeningAtMs,
+          queueOrder: 1,
+          reasoning: 'det',
+        },
+      ],
+    },
+    temporal: offHoursTemporal,
+    nowMs: offHoursNow,
+    weekMemories: [mem],
+  });
+
+  assert.equal(offHoursMerged.decisions[0].action, 'hold_for_window');
+  assert.equal(offHoursMerged.decisions[0].replyToMessageId, 5102);
+  assert.ok(typeof offHoursMerged.decisions[0].scheduledForMs === 'number');
+});
+

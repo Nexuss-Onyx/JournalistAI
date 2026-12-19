@@ -204,6 +204,7 @@ export interface DraftPost {
   sourceViewsCount?: number;
   publishedAt?: number | null;
   telegramMessageId?: number | null;
+  replyToMessageId?: number | null;
   editorialVerdict?: string;
   polisherMode?: string;
   polisherDirective?: string;
