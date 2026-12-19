@@ -68,6 +68,8 @@ import {
 import {
   buildCandidatePool,
   getTemporalContext,
+  isFreshForTodayPublishing,
+  MAX_CANDIDATE_POOL_SIZE,
   runAgiAutonomousDirector,
   toAgiDecisionRecord,
 } from './server/agiAdminAgent.js';
@@ -1300,10 +1302,30 @@ async function processDueScheduledDraftsOnServer(): Promise<number> {
       return 0;
     }
 
-    const pool = getSyncedGeminiPool();
     const linkedSourcePost = nextDraft.sourcePostId
       ? sharedWorkspaceState.posts.find((p) => p.id === nextDraft.sourcePostId)
       : undefined;
+    const workingHours = getEffectiveWorkingHours(sharedWorkspaceState.publisherConfig);
+    const originPostedAtMs = linkedSourcePost?.postedAtMs ?? nextDraft.updatedAt ?? now;
+    const freshness = isFreshForTodayPublishing(originPostedAtMs, now, workingHours.timezone);
+    if (!freshness.fresh) {
+      // Never publish yesterday's or >24h-old scheduled drafts (e.g. 2-day-old lineup).
+      // Drop them from the queue while keeping 7-day memory intact to prevent repeats.
+      const dropIds = [nextDraft.sourcePostId].filter((id): id is string => Boolean(id && id.trim()));
+      removePublishedPostsFromServerWorkspace(dropIds);
+      sharedWorkspaceState = {
+        ...sharedWorkspaceState,
+        drafts: sharedWorkspaceState.drafts.filter((d) => d.id !== nextDraft.id),
+        deletedDraftIds: Array.from(
+          new Set([...(sharedWorkspaceState.deletedDraftIds ?? []), nextDraft.id])
+        ).slice(-300),
+        updatedAt: Date.now(),
+      };
+      persistWorkspaceState();
+      return 0;
+    }
+
+    const pool = getSyncedGeminiPool();
     const verification = await withMemoryVerdictLock(async () =>
       runPreAgiCandidateVerification({
         pool,
@@ -1545,6 +1567,8 @@ async function runAutonomousAgiCycleOnServer(options?: {
       nowMs,
       publishedIds,
       publishedFingerprints,
+      timezone: workingHours.timezone,
+      maxCandidates: MAX_CANDIDATE_POOL_SIZE,
     });
 
     // Dedicated Pre-AGI Loop Verification Agent runs strictly BEFORE the AGI Director's verdict
@@ -1556,6 +1580,8 @@ async function runAutonomousAgiCycleOnServer(options?: {
         posts: sharedWorkspaceState.posts,
         drafts: sharedWorkspaceState.drafts,
         nowMs,
+        timezone: workingHours.timezone,
+        maxCandidates: MAX_CANDIDATE_POOL_SIZE,
       });
       storyMemories = result.updatedMemories;
       persistStoryMemories();
@@ -1688,6 +1714,36 @@ async function runAutonomousAgiCycleOnServer(options?: {
         decisionRecords.push(
           toAgiDecisionRecord({
             decision,
+            previewText: bodyText,
+            executed: true,
+            decidedAt: nowMs,
+          })
+        );
+        continue;
+      }
+
+      // HARD FRESHNESS GUARD: Only today's news within the last 24 hours may be posted or scheduled.
+      const originPostedAtMs = sourcePost?.postedAtMs ?? existingDraft?.updatedAt ?? nowMs;
+      const itemFreshness = isFreshForTodayPublishing(
+        originPostedAtMs,
+        nowMs,
+        workingHours.timezone
+      );
+      if (!itemFreshness.fresh) {
+        if (sourcePost) removedPostIds.push(sourcePost.id);
+        if (existingDraft) {
+          removedDraftIds.push(existingDraft.id);
+          if (existingDraft.sourcePostId) removedPostIds.push(existingDraft.sourcePostId);
+        }
+        decisionRecords.push(
+          toAgiDecisionRecord({
+            decision: {
+              ...decision,
+              action: 'skip_reject',
+              scheduledForMs: null,
+              queueOrder: 0,
+              reasoning: `[Hard Freshness Guard] Blocked ${decision.action}: ${itemFreshness.postDateKey} (${itemFreshness.ageHours}h old) is outside today (${itemFreshness.todayDateKey}) / 24h window. Kept in 7-day memory only.`,
+            },
             previewText: bodyText,
             executed: true,
             decidedAt: nowMs,

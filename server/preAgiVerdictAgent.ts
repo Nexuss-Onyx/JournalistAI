@@ -2,7 +2,11 @@ import crypto from 'node:crypto';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import type { DraftPost, NewsPost } from '../src/types.js';
 import { normalizeDraftDedupBody } from '../src/utils/workspaceSync.js';
-import type { AgiCandidateItem } from './agiAdminAgent.js';
+import {
+  isFreshForTodayPublishing,
+  MAX_CANDIDATE_POOL_SIZE,
+  type AgiCandidateItem,
+} from './agiAdminAgent.js';
 import type { PolisherMode } from './consistencyAgent.js';
 import {
   isThinkingUnsupportedError,
@@ -1172,6 +1176,7 @@ export async function runPreAgiVerificationLoop(params: {
   posts: NewsPost[];
   drafts: DraftPost[];
   nowMs?: number;
+  timezone?: string;
   /**
    * Maximum number of candidates verified in one pass. Each verification makes
    * several AI calls, so verifying an unbounded backlog in a single request can
@@ -1182,36 +1187,55 @@ export async function runPreAgiVerificationLoop(params: {
   verifyCandidateFn?: typeof runPreAgiCandidateVerification;
 }): Promise<PreAgiLoopResult> {
   const nowMs = params.nowMs ?? Date.now();
+  const timezone = params.timezone || 'Africa/Addis_Ababa';
   const verifyFn = params.verifyCandidateFn ?? runPreAgiCandidateVerification;
   const postById = new Map(params.posts.map((p) => [p.id, p]));
   const draftById = new Map(params.drafts.map((d) => [d.id, d]));
   const publishedDrafts = params.drafts.filter((d) => d.status === 'published');
 
-  // Recency tiers, then oldest-first inside each tier. A 13-hour match backlog
-  // must not delay a two-hour-old story from reaching the Director, but within
-  // the same freshness tier the earliest original still wins over its clones.
-  const freshnessTier = (postedAtMs: number): number =>
-    postedAtMs >= nowMs - 6 * 3_600_000 ? 0 : postedAtMs >= nowMs - 24 * 3_600_000 ? 1 : 2;
-  const orderedCandidates = [...params.candidates]
-    .sort((a, b) => {
-      const tierDiff = freshnessTier(a.postedAtMs) - freshnessTier(b.postedAtMs);
-      if (tierDiff !== 0) return tierDiff;
-      if (a.postedAtMs !== b.postedAtMs) {
-        return a.postedAtMs - b.postedAtMs;
-      }
-      if (a.itemKind !== b.itemKind) {
-        return a.itemKind === 'draft' ? -1 : 1;
-      }
-      return a.itemId.localeCompare(b.itemId);
-    })
-    .slice(0, Math.max(1, params.maxCandidates ?? params.candidates.length));
+  // Hard freshness gate: keep ONLY today's posts within the last 24 hours (latest 200 newest-first).
+  // Older posts stay inside rolling 7-day storyMemories for duplicate checks but are NEVER approved to post.
+  const freshPool: AgiCandidateItem[] = [];
+  const staleRejected: PreAgiRejectedItem[] = [];
+  for (const cand of params.candidates) {
+    const freshness = isFreshForTodayPublishing(cand.postedAtMs, nowMs, timezone);
+    if (!freshness.fresh) {
+      staleRejected.push({
+        candidate: cand,
+        verdict: 'reject_factual_error',
+        reason: `Stale / previous-day post (${freshness.postDateKey}, ${freshness.ageHours}h old) — only today's news (${freshness.todayDateKey}) within the last 24 hours may be posted. Kept in 7-day memory only.`,
+        correctnessIssue: 'Expired outside today/24h freshness window.',
+        matchedMemoryIds: [],
+        matchedOriginalRefs: [],
+      });
+      continue;
+    }
+    freshPool.push(cand);
+  }
+
+  // Take the latest 200 fresh candidates (newest-first), then sweep earliest-first internally so
+  // the original channel wins `originalPostRef` attribution when multiple channels copy the same story.
+  const capLimit = Math.max(1, Math.min(MAX_CANDIDATE_POOL_SIZE, params.maxCandidates ?? MAX_CANDIDATE_POOL_SIZE));
+  const latestFresh = [...freshPool]
+    .sort((a, b) => b.postedAtMs - a.postedAtMs || a.itemId.localeCompare(b.itemId))
+    .slice(0, capLimit);
+
+  const orderedCandidates = [...latestFresh].sort((a, b) => {
+    if (a.postedAtMs !== b.postedAtMs) {
+      return a.postedAtMs - b.postedAtMs;
+    }
+    if (a.itemKind !== b.itemKind) {
+      return a.itemKind === 'draft' ? -1 : 1;
+    }
+    return a.itemId.localeCompare(b.itemId);
+  });
 
   let workingMemories = getCurrentWeekMemories(params.storyMemories, nowMs);
   const approvedCandidates: AgiCandidateItem[] = [];
-  const rejectedItems: PreAgiRejectedItem[] = [];
+  const rejectedItems: PreAgiRejectedItem[] = [...staleRejected];
   const verificationsByItemId = new Map<string, PreAgiCandidateVerification>();
   let rejectedDuplicateCount = 0;
-  let rejectedCorrectnessCount = 0;
+  let rejectedCorrectnessCount = staleRejected.length;
   let enrichedMemoryCount = 0;
   let lastWarning: GeminiPoolStatus | undefined;
 
@@ -1301,14 +1325,19 @@ export async function runPreAgiVerificationLoop(params: {
     });
   }
 
+  // Deliver approved fresh candidates to AGI Director sorted strictly newest-first on top
+  const newestFirstApproved = [...approvedCandidates].sort(
+    (a, b) => b.postedAtMs - a.postedAtMs || a.itemId.localeCompare(b.itemId)
+  );
+
   return {
-    approvedCandidates,
+    approvedCandidates: newestFirstApproved,
     rejectedItems,
     verificationsByItemId,
     updatedMemories: workingMemories,
     stats: {
-      totalChecked: orderedCandidates.length,
-      approvedCount: approvedCandidates.length,
+      totalChecked: orderedCandidates.length + staleRejected.length,
+      approvedCount: newestFirstApproved.length,
       rejectedDuplicateCount,
       rejectedCorrectnessCount,
       enrichedMemoryCount,

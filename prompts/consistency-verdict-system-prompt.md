@@ -27,6 +27,7 @@ All verdict criteria, single-channel vs cross-channel logic, coach-speech linkin
   1. The **incoming post** (`channelHandle`, `originalText`, `englishText`, `amharicText`, `memorySummary`, `memoryEntities`, `memoryClaims`, `reportedBy`, `sourceKind`, `storyKey`).
   2. **Search-ranked weekly memories WITH full `originalText` attached** for top semantic/entity matches.
   3. **All remaining summaries from the current week (7 days)** so yesterday's or 4-day-old recycled news across channels is spotted immediately.
+- **Dedup Memory vs. Publish Eligibility**: The rolling **7-day memory** is strictly for **preventing repeats** — NEVER to approve or re-publish yesterday's news or `>= 24h`-old posts (such as 2-day-old match lineups). Only **today's fresh news (same EAT calendar day & `< 24h`)** is eligible for downstream publishing.
 - Always compare **who** (`entities`), **what claim** (`claims` / `summary` / attached `originalText`), **which Telegram channel** (`channelHandle`), **which primary journalist/outlet** (`reportedBy`), and **when** (`createdAt`).
 
 ### 3. Channel Awareness (Single-Channel vs Cross-Channel)

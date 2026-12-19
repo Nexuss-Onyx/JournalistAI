@@ -4,9 +4,11 @@ import type { DraftPost, NewsPost } from '../src/types';
 import { GeminiKeyPool } from './geminiKeyPool';
 import type { StoryMemoryRecord } from './storyMemory';
 import {
+  MAX_CANDIDATE_POOL_SIZE,
   buildCandidatePool,
   classifyStoryUrgencyAndDaypart,
   getTemporalContext,
+  isFreshForTodayPublishing,
   planAgiDecisionsDeterministically,
   runAgiAutonomousDirector,
   zonedWallClockToUtcMs,
@@ -317,4 +319,101 @@ test('runAgiAutonomousDirector falls back deterministically when Gemini key pool
   assert.equal(result.adminTitle, '𝙰𝚗𝚍𝚎𝚛 𝙷𝚎𝚛𝚎𝚛𝚊 ➋➊');
   assert.equal(result.usedFallback, true);
   assert.equal(result.decisions.length, 1);
+});
+
+test('isFreshForTodayPublishing allows only same EAT calendar day within 24 hours', () => {
+  const nowUtcMs = zonedWallClockToUtcMs(2026, 12, 19, 10, 0, 'Africa/Addis_Ababa');
+
+  // Same EAT day, 2h ago -> fresh
+  const todayFresh = isFreshForTodayPublishing(nowUtcMs - 2 * 3_600_000, nowUtcMs, 'Africa/Addis_Ababa');
+  assert.equal(todayFresh.fresh, true);
+  assert.equal(todayFresh.postDateKey, '2026-12-19');
+  assert.equal(todayFresh.todayDateKey, '2026-12-19');
+
+  // Previous EAT day, only 12h ago (22:00 yesterday) -> blocked as previous_day
+  const yesterdayEat = zonedWallClockToUtcMs(2026, 12, 18, 22, 0, 'Africa/Addis_Ababa');
+  const prevDay = isFreshForTodayPublishing(yesterdayEat, nowUtcMs, 'Africa/Addis_Ababa');
+  assert.equal(prevDay.fresh, false);
+  assert.equal(prevDay.reason, 'previous_day');
+
+  // Exactly 24h old -> blocked as older_than_24h
+  const older24h = isFreshForTodayPublishing(nowUtcMs - 24 * 3_600_000, nowUtcMs, 'Africa/Addis_Ababa');
+  assert.equal(older24h.fresh, false);
+  assert.equal(older24h.reason, 'older_than_24h');
+});
+
+test('classifyStoryUrgencyAndDaypart rejects 2-day-old / >12h Amharic Crystal Palace squad lineup', () => {
+  const nowUtcMs = zonedWallClockToUtcMs(2026, 12, 19, 14, 0, 'Africa/Addis_Ababa');
+  const temporal = getTemporalContext(nowUtcMs, { workingStartHour: 7, workingEndHour: 24 });
+
+  const oldLineup = classifyStoryUrgencyAndDaypart({
+    amharicText: 'የማንቸስተር ዩናይትድ ስብስብ ከክሪስታል ፓላስ ጋር ለሚደረገው ጨዋታ !!',
+    sourceText: 'Manchester United squad for Crystal Palace clash',
+    viewsCount: 4000,
+    averageViews: 1000,
+    ageMinutes: 14 * 60,
+    postedAtMs: nowUtcMs - 14 * 60_000 * 60,
+    temporal,
+  });
+  assert.equal(oldLineup.staleExpired, true);
+
+  const twoDayOldLineup = classifyStoryUrgencyAndDaypart({
+    amharicText: 'የማንቸስተር ዩናይትድ ስብስብ ከክሪስታል ፓላስ ጋር ለሚደረገው ጨዋታ !!',
+    sourceText: 'Manchester United squad for Crystal Palace clash',
+    viewsCount: 4000,
+    averageViews: 1000,
+    ageMinutes: 48 * 60,
+    postedAtMs: nowUtcMs - 48 * 3_600_000,
+    temporal,
+  });
+  assert.equal(twoDayOldLineup.staleExpired, true);
+});
+
+test('buildCandidatePool drops yesterday/2-day-old posts, sorts newest-first, and caps at latest 200', () => {
+  const nowUtcMs = zonedWallClockToUtcMs(2026, 12, 19, 18, 0, 'Africa/Addis_Ababa');
+  const posts: NewsPost[] = [];
+
+  // Stale posts: yesterday & 2 days ago
+  posts.push(
+    makePost({
+      id: 'yesterday-post',
+      originalText: 'Yesterday news update',
+      amharicText: 'የትላንት ዜና',
+      postedAtMs: zonedWallClockToUtcMs(2026, 12, 18, 23, 30, 'Africa/Addis_Ababa'),
+    }),
+    makePost({
+      id: 'two-days-old-lineup',
+      originalText: 'Crystal Palace match squad',
+      amharicText: 'የማንቸስተር ዩናይትድ ስብስብ ከክሪስታል ፓላስ ጋር ለሚደረገው ጨዋታ !!',
+      postedAtMs: nowUtcMs - 48 * 3_600_000,
+    })
+  );
+
+  // 210 fresh posts today (1 minute apart, deliberately inserted out of order)
+  for (let i = 0; i < 210; i++) {
+    posts.push(
+      makePost({
+        id: `fresh-${i}`,
+        originalText: `Unique fresh story number ${i} from Manchester United today`,
+        amharicText: `አዲስ የዛሬ ዜና ${i}`,
+        postedAtMs: nowUtcMs - (210 - i) * 60_000,
+      })
+    );
+  }
+
+  const pool = buildCandidatePool({
+    posts,
+    drafts: [],
+    nowMs: nowUtcMs,
+    timezone: 'Africa/Addis_Ababa',
+    maxCandidates: MAX_CANDIDATE_POOL_SIZE,
+  });
+
+  assert.equal(pool.length, 200);
+  assert.equal(pool[0].rawId, 'fresh-209', 'newest fresh post must be at index 0');
+  assert.equal(pool[199].rawId, 'fresh-10', 'oldest kept post must be the 200th newest');
+  assert.ok(pool.every((c) => c.rawId !== 'yesterday-post' && c.rawId !== 'two-days-old-lineup'));
+  for (let i = 1; i < pool.length; i++) {
+    assert.ok(pool[i - 1].postedAtMs >= pool[i].postedAtMs, 'pool must be sorted newest-first');
+  }
 });

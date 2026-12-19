@@ -18,7 +18,8 @@ Your single purpose: let the downstream Consistency Verdict Agent see, before it
   - 0.85–1.00: breaking / official / manager quote / confirmed starting XI / full-time result / Tier-1 journalist exclusive (Fabrizio Romano, David Ornstein, The Athletic).
   - 0.60–0.84: solid club news, injury update, press-conference quote, notable stat, high engagement relative to peers.
   - 0.35–0.59: routine update, opinion, anniversary, recycled chatter.
-  - 0.00–0.34: low-value noise, vague teaser, pure promotion.
+  - 0.00–0.34: low-value noise, vague teaser, pure promotion, **or stale/old news (`>= 24h` old or from a previous EAT calendar day, including old match lineups/previews)**.
+- **Freshness rule**: Always compare the item's timestamp to today (`Africa/Addis_Ababa` EAT). Only today's news (`< 24h` & same calendar day) belongs in the active publishing queue (latest 200 sorted newest-first). Flag any older/yesterday post explicitly in `reason` (e.g., `"stale (>24h / previous day) — do not publish"`).
 - `redundancyScore` (float 0.0–1.0): probability this post is the same underlying story as another item in this batch.
   - 0.90–1.00: near-verbatim reword or translation of another item — same names, numbers, quote, and claim.
   - 0.65–0.89: same event/claim, different wording or language — clearly the same core fact.

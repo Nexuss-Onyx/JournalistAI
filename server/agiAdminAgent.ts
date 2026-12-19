@@ -321,9 +321,60 @@ const TONIGHT_AFFINITY_PATTERNS = [
   /\bwin\b|\bdefeat\b|\bcomeback\b|ድል|ሽንፈት|ካምባክ/,
 ];
 
+export const MAX_CANDIDATE_AGE_MS = 24 * 60 * 60 * 1000;
+export const MAX_CANDIDATE_POOL_SIZE = 200;
+
+export function isFreshForTodayPublishing(
+  postedAtMs: number,
+  nowMs: number,
+  timezone = DEFAULT_WORKING_TIMEZONE
+): {
+  fresh: boolean;
+  reason?: 'older_than_24h' | 'previous_day';
+  ageHours: number;
+  postDateKey: string;
+  todayDateKey: string;
+} {
+  const safePosted = Number.isFinite(postedAtMs) && postedAtMs > 0 ? postedAtMs : nowMs;
+  const ageMs = nowMs - safePosted;
+  const ageHours = Math.max(0, Math.round((ageMs / 3_600_000) * 10) / 10);
+  const postClock = getZonedClockParts(safePosted, timezone);
+  const todayClock = getZonedClockParts(nowMs, timezone);
+  const pad2 = (n: number) => String(n).padStart(2, '0');
+  const postDateKey = `${postClock.year}-${pad2(postClock.month)}-${pad2(postClock.day)}`;
+  const todayDateKey = `${todayClock.year}-${pad2(todayClock.month)}-${pad2(todayClock.day)}`;
+
+  if (ageMs >= MAX_CANDIDATE_AGE_MS) {
+    return {
+      fresh: false,
+      reason: 'older_than_24h',
+      ageHours,
+      postDateKey,
+      todayDateKey,
+    };
+  }
+  if (postDateKey < todayDateKey) {
+    return {
+      fresh: false,
+      reason: 'previous_day',
+      ageHours,
+      postDateKey,
+      todayDateKey,
+    };
+  }
+  return {
+    fresh: true,
+    ageHours,
+    postDateKey,
+    todayDateKey,
+  };
+}
+
 const EXPIRY_PREMATCH_PATTERNS = [
   /predicted\s*(?:lineup|xi)|expected\s*xi|kickoff\s*(?:is|in)\s*(?:tonight|today|soon)/i,
+  /starting\s*xi|matchday\s*squad|line[\s-]?up|squad\s+(?:for|vs|against|announced)/i,
   /የሚገመተው\s*አሰላለፍ|ዛሬ\s*ምሽት\s*የሚደረገው\s*ጨዋታ/,
+  /ስብስብ|አሰላለፍ|ለሚደረገው\s*ጨዋታ/,
 ];
 
 export function classifyStoryUrgencyAndDaypart(params: {
@@ -333,6 +384,7 @@ export function classifyStoryUrgencyAndDaypart(params: {
   viewsCount: number;
   averageViews: number;
   ageMinutes: number;
+  postedAtMs?: number;
   temporal: AgiTemporalContext;
 }): {
   urgency: AgiUrgency;
@@ -343,9 +395,15 @@ export function classifyStoryUrgencyAndDaypart(params: {
   const isVeryFresh = params.ageMinutes <= 180;
   const isBreakingText = BREAKING_PATTERNS.some((re) => re.test(combined));
   const isStalePrematch =
-    params.ageMinutes > 18 * 60 && EXPIRY_PREMATCH_PATTERNS.some((re) => re.test(combined));
+    params.ageMinutes > 12 * 60 && EXPIRY_PREMATCH_PATTERNS.some((re) => re.test(combined));
+  const isNotToday =
+    typeof params.postedAtMs === 'number' &&
+    params.postedAtMs > 0 &&
+    !isFreshForTodayPublishing(params.postedAtMs, params.temporal.nowMs, params.temporal.timezone)
+      .fresh;
 
-  if (isStalePrematch || params.ageMinutes > 72 * 60) {
+  // Hard today / last-24-hours freshness gate (no yesterday posts, no 2-day-old lineups!)
+  if (isNotToday || isStalePrematch || params.ageMinutes >= 24 * 60) {
     return {
       urgency: 'low',
       preferredDaypart: 'off_hours',
@@ -518,12 +576,17 @@ export function buildCandidatePool(params: {
   nowMs: number;
   publishedIds?: Set<string>;
   publishedFingerprints?: Set<string>;
+  timezone?: string;
+  maxCandidates?: number;
 }): AgiCandidateItem[] {
   const candidates: AgiCandidateItem[] = [];
   const draftSourceIds = new Set<string>();
   const draftBodyKeys = new Set<string>();
   const pubIds = params.publishedIds;
   const pubFps = params.publishedFingerprints;
+  const timezone = params.timezone || DEFAULT_WORKING_TIMEZONE;
+  const maxCandidates = Math.max(1, params.maxCandidates ?? MAX_CANDIDATE_POOL_SIZE);
+  const postById = new Map(params.posts.map((p) => [p.id, p]));
 
   const isAlreadyPublishedEntry = (
     ids: Array<string | null | undefined>,
@@ -567,7 +630,12 @@ export function buildCandidatePool(params: {
       continue;
     }
 
-    const postedAtMs = draft.updatedAt || params.nowMs;
+    const linkedSource = draft.sourcePostId ? postById.get(draft.sourcePostId) : undefined;
+    const postedAtMs = linkedSource?.postedAtMs || draft.updatedAt || params.nowMs;
+    if (!isFreshForTodayPublishing(postedAtMs, params.nowMs, timezone).fresh) {
+      continue;
+    }
+
     candidates.push({
       itemId: `draft:${draft.id}`,
       itemKind: 'draft',
@@ -598,6 +666,10 @@ export function buildCandidatePool(params: {
     }
 
     const postedAtMs = post.postedAtMs || params.nowMs;
+    if (!isFreshForTodayPublishing(postedAtMs, params.nowMs, timezone).fresh) {
+      continue;
+    }
+
     candidates.push({
       itemId: `post:${post.id}`,
       itemKind: 'post',
@@ -616,7 +688,10 @@ export function buildCandidatePool(params: {
     });
   }
 
-  return candidates;
+  // Always keep latest 200 fresh today posts sorted newest-first on top
+  return candidates
+    .sort((a, b) => b.postedAtMs - a.postedAtMs || a.itemId.localeCompare(b.itemId))
+    .slice(0, maxCandidates);
 }
 
 export function checkCandidateAgainst7DayMemory(params: {
@@ -732,6 +807,7 @@ export function planAgiDecisionsDeterministically(params: {
       viewsCount: cand.viewsCount,
       averageViews: params.averageViews,
       ageMinutes: cand.ageMinutes,
+      postedAtMs: cand.postedAtMs,
       temporal,
     });
 
@@ -744,7 +820,7 @@ export function planAgiDecisionsDeterministically(params: {
         preferredDaypart: 'off_hours',
         scheduledForMs: null,
         queueOrder: 0,
-        reasoning: `Temporally expired story (${Math.round(cand.ageMinutes / 60)}h old) — suppressed to keep channel current.`,
+        reasoning: `Yesterday's or expired story (${Math.round(cand.ageMinutes / 60)}h old) — only today's news within the last 24 hours is eligible; kept in 7-day memory to prevent repeats.`,
       });
       continue;
     }
@@ -1098,6 +1174,8 @@ export async function runAgiAutonomousDirector(params: {
       nowMs,
       publishedIds: params.publishedIds,
       publishedFingerprints: params.publishedFingerprints,
+      timezone: temporal.timezone,
+      maxCandidates: MAX_CANDIDATE_POOL_SIZE,
     });
   const averageViews = computeFeedAverageViews(params.posts);
   const effectiveLastPublished = Math.max(

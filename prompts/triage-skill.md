@@ -22,6 +22,7 @@ Add +0.10 for each of these signals, cap at 1.0:
 - Views clearly above the batch average
 
 Subtract 0.10 for vague teasers, unclear sourcing, or pure speculation with no named journalist.
+If a post is **from a previous EAT calendar day or `>= 24 hours` old** (e.g., a 2-day-old lineup or expired preview), cap priority at `0.15` and prefix `reason` with `"STALE (>24h / previous day): "`. Only today's news (`< 24h` & same EAT day) should be queued for publishing.
 
 ## Step 4 — Assign redundancy score
 

@@ -304,7 +304,7 @@ test('runPreAgiVerificationLoop orders 18-channel candidates oldest-first, passe
   assert.equal(loopResult.stats.rejectedDuplicateCount, 1);
   assert.deepEqual(
     loopResult.approvedCandidates.map((c) => c.rawId),
-    ['tg_mufc-101', 'utd_plug-222']
+    ['utd_plug-222', 'tg_mufc-101']
   );
   assert.equal(loopResult.rejectedItems.length, 1);
   assert.equal(loopResult.rejectedItems[0].candidate.rawId, 'ch_late-555');
@@ -365,4 +365,74 @@ test('runPreAgiCandidateVerification catches already-published drafts and cites 
   assert.equal(verification.verdict, 'reject_duplicate');
   assert.equal(verification.matchedOriginalRefs[0]?.postId, 'tg_mufc-101');
   assert.equal(verification.matchedOriginalRefs[0]?.publishedTelegramMessageId, 888);
+});
+
+test('runPreAgiVerificationLoop rejects previous-day and 2-day-old lineup posts while returning fresh ones newest-first', async () => {
+  const pool = new GeminiKeyPool([]);
+  // 2026-12-19 15:00 EAT
+  const nowMs = Date.UTC(2026, 11, 19, 12, 0, 0);
+
+  const staleLineup = makeCandidate({
+    itemId: 'post:old-palace-lineup',
+    rawId: 'old-palace-lineup',
+    sourcePostId: 'old-palace-lineup',
+    postedAtMs: nowMs - 48 * 3_600_000,
+    sourceText: 'Manchester United squad for Crystal Palace match',
+    amharicText: 'የማንቸስተር ዩናይትድ ስብስብ ከክሪስታል ፓላስ ጋር ለሚደረገው ጨዋታ !!',
+  });
+
+  const yesterdayPost = makeCandidate({
+    itemId: 'post:yesterday-23eat',
+    rawId: 'yesterday-23eat',
+    sourcePostId: 'yesterday-23eat',
+    // 2026-12-18 23:00 EAT (16h ago, but previous calendar day in EAT!)
+    postedAtMs: Date.UTC(2026, 11, 18, 20, 0, 0),
+    sourceText: 'Bruno Fernandes spoke after training yesterday night',
+    amharicText: 'ብሩኖ ፈርናንዴዝ ትላንት ምሽት ተናግሯል',
+  });
+
+  const freshOlder = makeCandidate({
+    itemId: 'post:today-1',
+    rawId: 'today-1',
+    sourcePostId: 'today-1',
+    postedAtMs: nowMs - 2 * 3_600_000,
+    sourceText: 'Kobbie Mainoo completes full Carrington training session today.',
+    amharicText: 'ኮቢ ማይኖ ዛሬ በካሪንግተን ሙሉ ልምምድ አድርጓል።',
+  });
+
+  const freshNewer = makeCandidate({
+    itemId: 'post:today-2',
+    rawId: 'today-2',
+    sourcePostId: 'today-2',
+    postedAtMs: nowMs - 15 * 60_000,
+    sourceText: 'David Ornstein reports Manchester United monitoring Sporting wing-back.',
+    amharicText: 'ዴቪድ ኦርንስታይን ማንቸስተር ዩናይትድ የስፖርቲንግ ተጫዋችን እየተከታተለ መሆኑን ዘግቧል።',
+  });
+
+  const result = await runPreAgiVerificationLoop({
+    pool,
+    candidates: [staleLineup, freshOlder, yesterdayPost, freshNewer],
+    storyMemories: [],
+    posts: [
+      makeSourcePost({ id: 'old-palace-lineup', postedAtMs: staleLineup.postedAtMs, originalText: staleLineup.sourceText, amharicText: staleLineup.amharicText }),
+      makeSourcePost({ id: 'yesterday-23eat', postedAtMs: yesterdayPost.postedAtMs, originalText: yesterdayPost.sourceText, amharicText: yesterdayPost.amharicText }),
+      makeSourcePost({ id: 'today-1', postedAtMs: freshOlder.postedAtMs, originalText: freshOlder.sourceText, amharicText: freshOlder.amharicText }),
+      makeSourcePost({ id: 'today-2', postedAtMs: freshNewer.postedAtMs, originalText: freshNewer.sourceText, amharicText: freshNewer.amharicText }),
+    ],
+    drafts: [],
+    nowMs,
+    timezone: 'Africa/Addis_Ababa',
+  });
+
+  assert.equal(result.stats.approvedCount, 2);
+  assert.equal(result.stats.rejectedCorrectnessCount, 2);
+  assert.equal(result.stats.totalChecked, 4);
+  assert.deepEqual(
+    result.approvedCandidates.map((c) => c.rawId),
+    ['today-2', 'today-1']
+  );
+  assert.deepEqual(
+    result.rejectedItems.map((r) => r.candidate.rawId).sort(),
+    ['old-palace-lineup', 'yesterday-23eat']
+  );
 });

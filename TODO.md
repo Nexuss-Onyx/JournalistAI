@@ -55,19 +55,20 @@ Most items below require **substantial, high-precision markdown upgrades** (syst
 - [x] Add semantic meaning & comprehensibility accuracy checks to the factual gate (flag posts where bad literal calques invert or obscure the meaning, such as `ሰልፍ` for "run of games", `ከቀመስህ` for "conceding goals", `ክፍል` for "league", or garbled modifiers)
 - [x] **Item 4 — Editorial Eligibility ("What NOT to Post")**: reject off-topic politics (`ኔታንያሁ`), sourceless blogger POV (`አሊቤክ ሳብዴኖቭ`), stale live-match fragments (`27ኛው ደቂቃ... 0:0`), and senseless holiday/engagement fluff (`«የገና ዛፍን እወዳለሁ?...»`)
 - [x] **Item 4 — Non-blocking foreign-script warning & resend**: detect letters outside English (ASCII Latin) and Amharic (Ethiopic) at final polish without blocking, trigger one warning resend, and attach `scriptWarning` if any remain
-- [ ] Strengthen today-only freshness and noise-filtering checks
+- [x] Strengthen today-only freshness (`<24h` & same EAT day, latest 200 newest-first, 7-day memory dedup-only) and noise-filtering checks
 
 ### 1.6 Consistency Verdict System Prompt & Skill (`prompts/consistency-verdict-{system-prompt,skill}.md`)
-- [ ] Today-only dedup, link separated coach statements, reject redundant sources
+- [x] Clarify 7-day memory is strictly for dedup/no-repeats while only today's fresh news (`<24h` & same EAT day) is eligible for publishing; link separated coach statements, reject redundant sources
 
 ### 1.7 AGI Admin System Prompt & Skill (`prompts/agi-admin-{system-prompt,skill}.md`)
-- [ ] Man Utd fan admin persona (`𝙰𝚗𝚍𝚎𝚛 𝙷𝚎𝚛𝚎𝚛𝚊 ➋➊`); Ethiopian time (EAT + 6-hour clock) awareness
+- [x] Man Utd fan admin persona (`𝙰𝚗𝚍𝚎𝚛 𝙷𝚎𝚛𝚎𝚛𝚊 ➋➊`); Ethiopian time (EAT + 6-hour clock) awareness
 - [ ] Block all autonomous posting 00:00–01:00 EAT inside skill/prompt
-- [ ] Today-only news enforcement & notice window
+- [x] Today-only news enforcement (`<24h` & same EAT calendar day, latest 200 sorted newest-first, 7-day memory kept for zero repeats, reject 2-day-old Crystal Palace `ስብስብ` lineup)
+- [x] Single-post-ID + content-fingerprint + in-flight publish guard (`server/publishGuard.ts`) wired across all 5 publishing paths
 - [ ] Self-aware coherent editing/merging/interconnecting of posts
 
 ### 1.8 Triage System Prompt & Skill (`prompts/triage-{system-prompt,skill}.md`)
-- [ ] Cluster today's posts only; flag stale/old news (> 24 hours)
+- [x] Prioritize today's posts only; flag stale/old news (`>= 24h` or previous EAT calendar day)
 
 ---
 

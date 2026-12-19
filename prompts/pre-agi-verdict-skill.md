@@ -46,12 +46,13 @@ Before approving any candidate for the AGI Director:
    - Is any quoted speech preserved accurately without inventing claims?
    - If `originalText` is short/medium, did the processed Amharic drop a crucial negation (e.g. `"unlikely"` turned into `"will"`) or flip win/loss?
    - **Whole-Meaning / Calque & Mixed-Script Corruption Check**: Does any Amharic word or phrase seriously distort the football fact, leak foreign script (`ከቦርንማوث` instead of `ከቦርንማውዝ`), use wrong tense/causative/terminology (`መስቀል` for crosses instead of `ክሮስ`, `ፈቃደኛ አልሆነም` instead of `ፈቃደኛ አይደለም`, `ሊወጣ` instead of `ሊያወጣ`, `በቂ ጨካኝ` instead of `ክሊኒካል`), misspell key players/clubs/owners/venues (`ኮንሳ` not `ኳንሳህ`, `ሪቻርልሰን` not `ሪሻርሊሶን`, `ማትያስ` not `ማቴኡስ`, `ግሌዘሮች` not `ግላይዘሮች`, `INEOS` not `አይኤንኢኦኤስ`, `በርናባው` not `በርናቤኡ`), or make the post unreadable (`ሰልፍ`, `ግቦች ከቀመስህ`, `ታችኛው ክፍል`, `የከፍተኛ ከ18 ዓመት በታች`, `ጁንገሉ`, `ለወረድ`)?
-   - **What NOT to Post Eligibility Gate**:
-     1. **Off-topic politics** (politicians/wars unrelated to Man United or football, e.g., Netanyahu) -> REJECT.
-     2. **Sourceless / ineligible blogger POV** (e.g., `Alibek Sabdenov`, random admin takes without a valid football speaker or concrete data) -> REJECT.
-     3. **Stale / fragmentary live-match text** (bare `"27ኛው ደቂቃ፦ ... 0:0"` or bare `"ከሜዳ ወጣ"` after the match / older than ~20m) -> REJECT.
-     4. **Senseless engagement / incoherent holiday fluff** (e.g., Christmas tree poll `«የገና ዛፍን እወዳለሁ? የገና ዛፍን እወዳለሁን?!»`) -> REJECT.
-2. If any critical factual distortion, severe garbled translation, or What-NOT-to-Post violation is detected -> `correctnessPassed: false`, `verdict: "reject_factual_error"`.
+   - **What NOT to Post & Today-Only Freshness Gate**:
+     1. **Yesterday's / Stale News (`>= 24h` OR previous EAT calendar day)**: Reject immediately (even if brand-new in memory!). Keep the **7-day rolling week** in memory strictly to catch repeats—never to pass yesterday's news or 2-day-old lineups (`የማንቸስተር ዩናይትድ ስብስብ ከክሪስታል ፓላስ ጋር ለሚደረገው ጨዋታ !!`). After earliest-first dedup attribution across up to the latest 200 fresh items, hand approved candidates to the AGI Director **newest-first**.
+     2. **Off-topic politics** (politicians/wars unrelated to Man United or football, e.g., Netanyahu) -> REJECT.
+     3. **Sourceless / ineligible blogger POV** (e.g., `Alibek Sabdenov`, random admin takes without a valid football speaker or concrete data) -> REJECT.
+     4. **Stale / fragmentary live-match text** (bare `"27ኛው ደቂቃ፦ ... 0:0"` or bare `"ከሜዳ ወጣ"` after the match / older than ~20m) -> REJECT.
+     5. **Senseless engagement / incoherent holiday fluff** (e.g., Christmas tree poll `«የገና ዛፍን እወዳለሁ? የገና ዛፍን እወዳለሁን?!»`) -> REJECT.
+2. If any critical factual distortion, severe garbled translation, or Freshness / What-NOT-to-Post violation is detected -> `correctnessPassed: false`, `verdict: "reject_factual_error"`.
 
 ---
 

@@ -45,8 +45,9 @@ Follow all verification matrices and cross-channel criteria in:
 - **Distinct Coach Press Conference / Interview Quote or Status Progression**:
   - -> `link_continuation` sharing the same `storyThreadId`.
 
-### 5. Editorial Eligibility — What NOT to Post (Block BEFORE AGI Director)
-Even when not a duplicate, **block (`reject_factual_error` / `correctnessPassed: false`)** any candidate that violates channel quality standards:
+### 5. Editorial Eligibility & Today-Only Freshness — What NOT to Post (Block BEFORE AGI Director)
+Even when not a duplicate, **block (`reject_factual_error` / `correctnessPassed: false`)** any candidate that violates freshness or channel quality standards:
+- **Yesterday's / Stale News (`>= 24h` OR Previous EAT Calendar Day)**: Only **today's news (same `Africa/Addis_Ababa` calendar day AND within the last 24 hours)** may pass to the AGI Director (up to the **latest 200 fresh posts**, handed off **newest-first** after earliest-first internal dedup). Keep the rolling **7-day week** in hidden memory strictly to prevent repeats—NEVER approve yesterday's posts or 2-day-old match lineups (e.g., `የማንቸስተር ዩናይትድ ስብስብ ከክሪስታል ፓላስ ጋር ለሚደረገው ጨዋታ !!`).
 - **Off-Topic Politics**: Reject political statements unrelated to Manchester United or football (e.g., Eric Cantona mentioning Netanyahu). Club ownership/stadium politics tied to Man United is OK.
 - **Sourceless / Uneligible Opinion POV**: Reject vague blogger/admin opinions without a credible speaker (player, coach, club legend, Tier-1 journalist, verified pundit, official club) or concrete reporting/stats (e.g., random blogger `Alibek Sabdenov`, or sourceless `#ጥሩ_እይታ` posts).
 - **Stale / Disconnected Live Match Text Fragments**: Reject minute-by-minute snippets (`27ኛው ደቂቃ፦ ... 0:0`, bare `"ከሜዳ ወጣ !!"`) once the match is over or more than ~20 minutes old (especially 1–2 days old!).

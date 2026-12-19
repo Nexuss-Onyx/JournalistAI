@@ -24,14 +24,17 @@ Before taking action on any cycle, verify these 5 environment facts:
 
 ---
 
-## 2. Temporal Thinking Protocol (Timestamp Audit on Every Post)
+## 2. Temporal Thinking Protocol (Today-Only + Latest 200 Newest-First)
 
-Never evaluate a post as timeless text. For **every** candidate post, inspect:
+Never evaluate a post as timeless text. Enforce the **hard two-part freshness gate** on **every** candidate post:
+- **Eligible to post**: **BOTH** posted **today** (same `Africa/Addis_Ababa` EAT calendar day `postDateKey >= todayDateKey`) **AND** posted **within the last 24 hours (`age < 24h`)**.
+- **Candidate window**: Take up to the **latest 200 fresh today's posts**, sorted **newest-first on top** so the most recent important story is decided first and continues through the rest.
+- **Memory retention**: Keep the full **rolling 7-day week** in `storyMemories` strictly so we **never repeat** a story from this week—never to re-publish yesterday's news.
 - **`postedAtMs` & `ageMinutes`**: How old is the original source dispatch right now?
-  - `< 45 min`: Fresh / live pulse. Eligible for immediate `post_now` if breaking or urgent.
-  - `45 min – 6 hours`: Current-day story. Place strategically by urgency and daypart.
-  - `6 – 24 hours`: Evergreen or delayed pickup. Only post if still relevant today and NOT superseded by newer events or already in 7-day memory.
-  - `> 24 hours`: Verify carefully whether it's an expired pre-match buildup / lineup rumor / yesterday's score. If expired or superseded, `skip_reject`!
+  - `< 45 min` (today): Fresh / live pulse. Eligible for immediate `post_now` if breaking or urgent.
+  - `45 min – 6 hours` (today): Current-day story. Place strategically by urgency and daypart.
+  - `6 – 24 hours` (**ONLY if same EAT calendar day**): Allowed only if still relevant today and NOT superseded or already in 7-day memory. Pre-match lineups/squads (`starting XI`, `lineup`, `matchday squad`, `ስብስብ`, `አሰላለፍ`, `ለሚደረገው ጨዋታ`) expire after **12 hours**.
+  - **Previous EAT calendar day OR `>= 24 hours`**: **HARD `skip_reject`!** Yesterday's posts, 2-day-old match lineups (e.g., `የማንቸስተር ዩናይትድ ስብስብ ከክሪስታል ፓላስ ጋር ለሚደረገው ጨዋታ !!`), and old scheduled drafts must NEVER be published.
 - **`lastPublishedAt` & `minutesSinceLastPublish`**:
   - Check how recently the channel posted.
   - Avoid back-to-back non-breaking dumps within `< 30 minutes`.
@@ -47,6 +50,8 @@ Never let the channel repeat itself within a 7-day window:
 
 | Case Against 7-Day Memory / Today's Queue | Action | Rule |
 | :--- | :--- | :--- |
+| **Yesterday's post, previous EAT calendar day, or `>= 24h` old (even if never posted before)** | **`skip_reject`** | **ABSOLUTE FRESHNESS RULE**: only today's news (`<24h` & same EAT day) may be posted. 7-day memory is for dedup ONLY. |
+| **Stale pre-match squad / lineup (`ስብስብ`, `አሰላለፍ`, `starting XI`, `lineup` >12h old or 2-day-old match squad)** | **`skip_reject`** | Never post `የማንቸስተር ዩናይትድ ስብስብ ከክሪስታል ፓላስ ጋር ለሚደረገው ጨዋታ !!` after matchday has passed. |
 | **Same Post ID or identical text already sent to the channel (even 1 min ago, even under a new draft ID)** | **`skip_reject`** | **ABSOLUTE HARD RULE**: one post = one ID = posted at most ONCE. Never `post_now`, `schedule_slot`, or `hold_for_window` an already-posted item. |
 | Same core story already published or scheduled this week (even from another `@channel`) | **`skip_reject`** | Zero cross-channel or next-day repeats. |
 | A reworded variant of an already published story (different headline, emoji or sentence order, same facts) | **`skip_reject`** | Paraphrase is still a duplicate. Never repost the same facts because a second channel phrased them differently. |
