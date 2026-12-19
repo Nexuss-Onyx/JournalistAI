@@ -202,6 +202,23 @@ class DiskStorageBackend {
         if (rec) map.set(sessionId, rec);
       }
     }
+    try {
+      const sidecar = path.join(path.dirname(this.filePath), 'client-sessions.json');
+      if (fs.existsSync(sidecar)) {
+        const rawSidecar = fs.readFileSync(sidecar, 'utf-8');
+        if (rawSidecar.trim()) {
+          const parsedSidecar = JSON.parse(rawSidecar) as Record<string, unknown>;
+          if (parsedSidecar && typeof parsedSidecar === 'object') {
+            for (const [sessionId, raw] of Object.entries(parsedSidecar)) {
+              const rec = normalizeClientSessionRecord(sessionId, raw);
+              if (rec) map.set(sessionId, rec);
+            }
+          }
+        }
+      }
+    } catch {
+      // Sidecar read is best-effort.
+    }
     this.clientSessionsCache = map;
     return map;
   }

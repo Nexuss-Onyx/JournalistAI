@@ -101,3 +101,32 @@ test('session backup token encrypts, decrypts, rejects tampered/wrong secrets, a
   assert.equal(extractCookieValue(header, 'missing'), null);
 });
 
+test('normalizePersistedAppState unwraps PersistedDataFile appState envelope from Wasmer disk storage', () => {
+  const wrapped = {
+    version: 1,
+    updatedAt: 99999,
+    publishClaims: { 'chan:post-1': { state: 'sent', claimed_at: 88888, message_id: 42 } },
+    appState: {
+      version: 1,
+      telegramSession: {
+        runtimeSessionString: 'restored-from-envelope',
+        invalidatedSessionHashes: [],
+        sessionWiped: false,
+        loggedOutManually: false,
+        cachedOwnerProfile: null,
+        updatedAt: 99999,
+      },
+      workspace: {
+        admins: [],
+        channels: [],
+        posts: [],
+        drafts: [],
+        updatedAt: 99999,
+      },
+      storyMemories: [],
+    },
+  };
+  const restored = normalizePersistedAppState(wrapped);
+  assert.equal(restored.telegramSession.runtimeSessionString, 'restored-from-envelope');
+  assert.equal(restored.workspace.updatedAt, 99999);
+});

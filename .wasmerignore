@@ -10,3 +10,4 @@ server.js
 *.log
 .anybuild/
 .git/
+env.txt

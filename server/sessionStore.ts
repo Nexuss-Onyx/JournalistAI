@@ -67,7 +67,9 @@ export function normalizePersistedAppState(raw: unknown): PersistedAppState {
   if (!raw || typeof raw !== 'object') {
     return base;
   }
-  const obj = raw as Partial<PersistedAppState>;
+  const envelope = raw as Partial<PersistedAppState> & { appState?: Partial<PersistedAppState> };
+  const obj: Partial<PersistedAppState> =
+    envelope.appState && typeof envelope.appState === 'object' ? envelope.appState : envelope;
   const rawTg = obj.telegramSession;
   if (rawTg && typeof rawTg === 'object') {
     base.telegramSession = {
@@ -255,6 +257,7 @@ function resolveDefaultStorePath(): string {
 
 export class PersistentSessionStore {
   private filePath: string;
+  private usesCustomFilePath: boolean;
   private state: PersistedAppState;
   private writeQueue: Promise<void> = Promise.resolve();
   private loaded = false;
@@ -262,6 +265,7 @@ export class PersistentSessionStore {
   private lastRemoteHydratedAt = 0;
 
   constructor(customFilePath?: string) {
+    this.usesCustomFilePath = Boolean(customFilePath);
     this.filePath = customFilePath ? path.resolve(customFilePath) : resolveDefaultStorePath();
     this.state = createEmptyPersistedAppState();
   }
@@ -390,17 +394,16 @@ export class PersistentSessionStore {
           await fs.promises.rename(tmpPath, targetPath);
         };
 
-        try {
-          await tryWriteTo(this.filePath);
-        } catch {
-          const fallbackPath = path.join(os.tmpdir(), 'journalist-ai-state.json');
-          if (fallbackPath !== this.filePath) {
+        if (this.usesCustomFilePath) {
+          await tryWriteTo(this.filePath).catch(() => {});
+        } else {
+          const savedToDisk = await diskStorage.saveAppState(stateToPersist).catch(() => false);
+          if (!savedToDisk) {
+            const fallbackPath = path.join(os.tmpdir(), 'journalist-ai-state.json');
             this.filePath = fallbackPath;
             await tryWriteTo(fallbackPath).catch(() => {});
           }
         }
-
-        await diskStorage.saveAppState(stateToPersist).catch(() => false);
 
         const kv = resolveRemoteKvConfig();
         if (kv) {
